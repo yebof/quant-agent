@@ -572,8 +572,9 @@ class TradingPipeline:
                 mv = parked.market_value
                 if isinstance(mv, (int, float)) and math.isfinite(mv) and mv > 0:
                     cash = cash + mv
-        # Core beta sleeve: same contract — hidden from exposure math (it
-        # shrinks 1:1 as single names deploy) and credited as FUNDABLE cash
+        # Core beta sleeve: same contract — hidden from exposure math (its
+        # target falls by regime fraction × 1pp per pp of single names
+        # deployed) and credited as FUNDABLE cash
         # (ExecutionStage sells it, after the T-bills, before BUYs submit).
         core = self._core_beta()
         if core is not None:
@@ -3775,7 +3776,9 @@ class TradingPipeline:
             "worst": moves[:3],
         }
 
-    def _build_recent_missed_lessons(self, lookback_days: int = 14) -> str:
+    def _build_recent_missed_lessons(
+        self, lookback_days: int = 14, symbols_bars: dict | None = None,
+    ) -> str:
         """PM L3d memory: themes that evening flagged ≥ 2 times as missed.
 
         Reads `insights.missed_opportunities_json` for the last N days, skips
@@ -3786,10 +3789,21 @@ class TradingPipeline:
         sees "nuclear/power keeps showing up — am I blind to it?" before
         deciding today's positions.
 
+        Audit 2026-12 (#20): flags are reported in two groups — up-move
+        misses (the name had already run ≥ 8%) and value_entry_missed
+        (dip-buy on a pullback) — because they are different signals with
+        different forward behaviour. When `symbols_bars` (the morning's
+        already-fetched universe bars, incl. SPY) is supplied, each shown
+        symbol carries its realized move since its first flag, absolute and
+        vs SPY, so the PM sees whether the "miss" kept running or faded
+        (since 9/23 flagged names did −6.6pp vs SPY over 20d). No fetches
+        here: symbols without bars just omit the outcome.
+
         Empty string when there's nothing worth surfacing — PM's L3d section
         then shows a default "no recurring missed themes" note.
         """
         import json as _json
+        from datetime import date as _date
         try:
             rows = self.db.get_recent_insights(limit=lookback_days + 5)
         except Exception as e:
@@ -3806,9 +3820,12 @@ class TradingPipeline:
             "trend_timing_miss", "theme_blindspot", "fundamentals_mispricing",
             "value_entry_missed",
         }
-        theme_dates: dict[str, set[str]] = {}
-        theme_symbols: dict[str, list[str]] = {}
-        theme_lessons: dict[str, str] = {}  # most recent lesson text per theme
+        # Grouping keys are (kind, key): "dip" for value_entry_missed (a
+        # DOWN-move dip-buy flag by definition), "up" for the rest.
+        theme_dates: dict[tuple, set[str]] = {}
+        theme_symbols: dict[tuple, list[str]] = {}
+        theme_lessons: dict[tuple, str] = {}  # most recent lesson text per theme
+        first_flag: dict[tuple, dict[str, str]] = {}  # {gkey: {sym: oldest date}}
         for row in rows[:lookback_days]:
             row_date = row.get("date") or ""
             raw = row.get("missed_opportunities_json")
@@ -3836,6 +3853,7 @@ class TradingPipeline:
                 cat = m.get("miss_category")
                 if cat not in real_miss_cats:
                     continue
+                kind = "dip" if cat == "value_entry_missed" else "up"
                 theme = (m.get("theme_if_any") or "").strip()
                 sym = (m.get("symbol") or "").strip().upper()
                 # DUAL grouping keys. RC4 (2026-07-16): theme_if_any is LLM
@@ -3855,22 +3873,26 @@ class TradingPipeline:
                 if not keys:
                     continue
                 for key in keys:
-                    theme_dates.setdefault(key, set()).add(row_date)
-                    theme_symbols.setdefault(key, []).append(sym)
+                    gkey = (kind, key)
+                    theme_dates.setdefault(gkey, set()).add(row_date)
+                    theme_symbols.setdefault(gkey, []).append(sym)
+                    if sym and row_date:
+                        firsts = first_flag.setdefault(gkey, {})
+                        if sym not in firsts or row_date < firsts[sym]:
+                            firsts[sym] = row_date
                     # Rows are newest-first; first lesson seen is freshest.
-                    if key not in theme_lessons:
+                    if gkey not in theme_lessons:
                         lesson = (m.get("lesson") or "").strip()
                         if lesson:
-                            theme_lessons[key] = lesson[:200]
+                            theme_lessons[gkey] = lesson[:200]
         # Keep themes seen in ≥ 2 distinct EPISODES (audit round 2): the
         # missed-ops digest uses a rolling 5-session window, so one big
         # single-day move re-emits the same miss on ~5 consecutive evenings —
         # "≥2 distinct dates" was auto-satisfied by every one-off spike.
         # Dates within 5 days of the previous date collapse into one episode.
         def _episodes(dates: set[str]) -> int:
-            from datetime import date as _d
             parsed = sorted(
-                _d.fromisoformat(x) for x in dates
+                _date.fromisoformat(x) for x in dates
                 if isinstance(x, str) and len(x) >= 10
             ) if dates else []
             if not parsed:
@@ -3895,22 +3917,77 @@ class TradingPipeline:
         if not recurring:
             return ""
         # Sort by occurrence count desc, then key alpha for determinism.
-        recurring.sort(key=lambda x: (-x[1], x[0]))
-        lines: list[str] = []
-        for key, n_days in recurring[:5]:
-            syms = theme_symbols.get(key, [])
-            uniq = sorted(set(syms))
+        recurring.sort(key=lambda x: (-x[1], x[0][1], x[0][0]))
+
+        bars_map = symbols_bars if isinstance(symbols_bars, dict) else {}
+
+        def _close_on_or_before(sym: str, d: _date):
+            bars = bars_map.get(sym)
+            if not isinstance(bars, list) or not bars:
+                return None, None
+            ref = None
+            for b in bars:
+                bd = getattr(b, "date", None)
+                if isinstance(bd, _date) and bd <= d:
+                    ref = b
+            last = bars[-1]
+            ref_c = getattr(ref, "close", None) if ref is not None else None
+            last_c = getattr(last, "close", None)
+            if not (isinstance(ref_c, (int, float)) and ref_c > 0
+                    and isinstance(last_c, (int, float)) and last_c > 0):
+                return None, None
+            return float(ref_c), float(last_c)
+
+        def _since_flag(sym: str, d0: str) -> str:
+            try:
+                d = _date.fromisoformat(d0[:10])
+            except (TypeError, ValueError):
+                return ""
+            ref, last = _close_on_or_before(sym, d)
+            if ref is None:
+                return ""
+            move = (last / ref - 1.0) * 100.0
+            out = f"{sym} {move:+.1f}%"
+            s_ref, s_last = _close_on_or_before("SPY", d)
+            if s_ref is not None:
+                spy_move = (s_last / s_ref - 1.0) * 100.0
+                out += f" ({move - spy_move:+.1f}pp vs SPY)"
+            return out + f" since {d0[:10]}"
+
+        def _render(gkey: tuple, n_days: int) -> str:
+            syms = theme_symbols.get(gkey, [])
+            uniq = sorted(set(x for x in syms if x))
             sym_tally = ", ".join(
                 f"{s}×{syms.count(s)}" if syms.count(s) > 1 else s
                 for s in uniq[:6]
             )
-            lesson = theme_lessons.get(key, "")
-            label = key[4:] if key.startswith("sym:") else key
+            label = gkey[1][4:] if gkey[1].startswith("sym:") else gkey[1]
             line = f"- {label}: {n_days} days (symbols: {sym_tally})"
+            firsts = first_flag.get(gkey, {})
+            outcomes = [
+                o for o in (_since_flag(s, firsts[s]) for s in uniq[:6] if s in firsts)
+                if o
+            ]
+            if outcomes:
+                line += f" — realized since first flag: {'; '.join(outcomes)}"
+            lesson = theme_lessons.get(gkey, "")
             if lesson:
                 line += f' — latest lesson: "{lesson}"'
-            lines.append(line)
-        return "\n".join(lines)
+            return line
+
+        sections: list[str] = []
+        for kind, heading in (
+            ("up", "Up-move misses (name had already run ≥8% when flagged — "
+                   "chasing risk):"),
+            ("dip", "Dip-buy misses (value_entry_missed — a pullback entry "
+                    "that was not taken):"),
+        ):
+            group = [(k, n) for k, n in recurring if k[0] == kind][:4]
+            if group:
+                sections.append(
+                    heading + "\n" + "\n".join(_render(k, n) for k, n in group)
+                )
+        return "\n\n".join(sections)
 
     def _persist_evening_replay_inputs(
         self,
@@ -5010,12 +5087,22 @@ class TradingPipeline:
                 if weight > 12 and pnl_pct > 10:
                     f.positions_drift_flagged += 1
 
-        # Signal freshness
-        ages = [a.signal_age_days for a in analyses if a.signal_age_days is not None]
+        # Signal freshness — over ACTIONABLE ratings only. signal_age_days is
+        # "days since the rating last changed", so including neutrals turned
+        # 133 long-standing neutrals into "130/134 stale, median 78d" and the
+        # PM cited it as a reason not to deploy. Neutrals are counted, not aged.
+        _buy = {"buy", "strong_buy"}
+        _sell = {"sell", "strong_sell"}
+        actionable = [a for a in analyses if a.rating in _buy or a.rating in _sell]
         f.tech_signals_count = len(analyses)
+        f.tech_actionable_count = len(actionable)
+        f.tech_buy_count = sum(1 for a in actionable if a.rating in _buy)
+        f.tech_sell_count = sum(1 for a in actionable if a.rating in _sell)
+        f.tech_neutral_count = sum(1 for a in analyses if a.rating == "neutral")
+        ages = [a.signal_age_days for a in actionable if a.signal_age_days is not None]
         if ages:
-            f.tech_signals_median_age_days = int(statistics.median(ages))
-            f.tech_signals_stale_count = sum(1 for a in ages if a >= 8)
+            f.tech_actionable_median_age_days = int(statistics.median(ages))
+            f.tech_actionable_stale_count = sum(1 for a in ages if a >= 8)
 
         # System perf
         f.rolling_5d_pct = recent_performance.get("rolling_5d_pct")

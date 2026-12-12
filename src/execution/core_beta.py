@@ -23,7 +23,8 @@ Design contract:
      - `fund_buys(ctx, planned_notional)` before the BUY phase: after the
        T-bill sweep has been unparked, sell just enough of the sleeve that
        raw cash covers the planned single-name BUYs. Single names always
-       have priority — the sleeve shrinks 1:1 as the PM deploys.
+       have priority — in steady state the sleeve target falls by regime
+       fraction × 1pp per pp the PM deploys (1:1 only in risk-on).
 
 2. The vehicle (default SPY) is hidden from every LLM position view and
    its market value is credited as FUNDABLE CASH to the PM / RM /
@@ -117,11 +118,24 @@ class CoreBetaSleeve:
         _, core = self.split_positions(positions)
         mv = self.core_value(positions)
         if core is None or mv <= 0:
+            # Audit 2026-12 #36: the old text said the sleeve "shrinks 1:1 as
+            # single names are bought" and mentioned risk-on only. BUYs are
+            # funded from T-bills first, and in steady state each pp of
+            # single names lowers the sleeve target by fraction × 1pp.
+            fractions = ", ".join(
+                f"{r} {v:g}" for r, v in (
+                    (r, self.regime_fraction(r))
+                    for r in ("risk-on", "neutral", "transitional", "risk-off")
+                ) if v is not None
+            )
+            frac_txt = f" (fraction: {fractions})" if fractions else ""
             return (
                 f"Core beta sleeve ({self.symbol}, rule-managed): currently empty. "
-                "It auto-fills the deployment gap with index beta when macro is "
-                "risk-on and shrinks 1:1 as single names are bought — do NOT "
-                f"propose {self.symbol} yourself; its value counts as fundable cash."
+                f"It fills fraction × the single-name deployment gap with index "
+                f"beta{frac_txt}; each 1pp of single names lowers its target by "
+                "fraction × 1pp, and your BUYs are funded from T-bills before "
+                f"the sleeve — do NOT propose {self.symbol} yourself; its value "
+                "counts as fundable cash."
             )
         pct = (mv / total_value * 100) if _finite_pos(total_value) else 0.0
         return (

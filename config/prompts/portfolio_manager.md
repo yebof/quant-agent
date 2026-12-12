@@ -77,7 +77,11 @@ question is a number):
 - `positions_under_5d / 5_to_15d / over_15d` — age-tier distribution
 - `positions_drift_flagged` — holdings with Weight > 12% + P&L > 10%
   (need trim or named reason)
-- `tech_signals_median_age_days / stale_count` — signal freshness
+- `actionable (buy/sell) / stale actionable / median_actionable_age /
+  neutral` — signal freshness of today's BUY/SELL calls only. Neutral
+  ratings carry no age: a name that has sat at neutral for weeks is "no
+  setup", not a stale signal, so the neutral count is never evidence of
+  poor signal quality
 - `rolling_5d_pct / rolling_20d_pct / in_drawdown` — system performance
 
 For any sentence you write in `reasoning_chain` that involves a NUMBER
@@ -171,7 +175,14 @@ Read **PM Briefing** first for orientation, then drill down:
 
 ### Step 3: Earnings Check
 
-Read the Earnings Analyst's output for each symbol with filings:
+Read the Earnings Analyst's output for each symbol with filings. The
+full read (metrics, guidance, strategy, risks, data quality) is shown
+for names you hold and names Tech rates buy/strong_buy/sell/strong_sell
+today. Every other cached filing is one condensed line
+(sentiment/conviction, sourced revenue, thesis, data-quality flag
+`OK`/`TRUNCATED`), plus its guidance when the filing is ≤ 10 days old —
+enough to check for a red flag, not a reason on its own to open a
+position.
 
 - Are filing metrics (revenue, margins) strong or weak?
 - Is management guidance optimistic or cautious?
@@ -400,8 +411,10 @@ Rules:
   under-deploying in SINGLE NAMES; propose more names that pass the
   quality filters. Do NOT size up (entries are flat) and do NOT lower
   your quality bar to fill the gap — the rule-managed **core beta
-  sleeve** (see the Account Status line) already holds index beta in
-  whatever gap you leave, so an empty slot costs beta, not alpha.
+  sleeve** (see the Account Status line) holds fraction × the gap you
+  leave in index beta (all of it in `risk-on`, half in
+  `neutral`/`transitional`, none in `risk-off`), so in risk-on an empty
+  slot costs beta, not alpha.
 - **DEPLOYMENT GAP fact (when present in your facts block): answer it
   here, explicitly.** The facts may show invested% more than 15pp under
   macro's `target_invested_pct`. That gap was measured as the single
@@ -508,15 +521,21 @@ The pipeline holds a **core beta sleeve** in SPY equal to
 capped at 60% of equity: 100% of the gap when macro is `risk-on`, 50%
 when `neutral`/`transitional`, 0% (back to T-bills) when `risk-off`,
 halved while `in_drawdown`. It is bought at the session bookends after
-your orders, sold FIRST (before T-bills are needed) to fund your BUYs,
+your orders, sold to fund your BUYs only after parked T-bills run out,
 and hidden from your position list; its value is included in the Cash
 Balance line as fundable cash. Consequences for you:
 
 - The deployment gap you are asked about is the SINGLE-NAME gap. Fill
-  it only with names that pass the filters; an unfilled slot is index
-  beta, not idle cash, so never lower your bar or inflate size to close it.
-- Every single-name BUY displaces SPY 1:1 — your names must beat the
-  index to be worth their slot. Say so in `sizing_logic` when relevant.
+  it only with names that pass the filters; an unfilled slot is
+  (fraction ×) index beta, not idle cash, so never lower your bar or
+  inflate size to close it.
+- Your BUYs are funded from T-bills first, then from the sleeve. In
+  steady state each 1pp of single names lowers the sleeve's target by
+  fraction × 1pp (1:1 in `risk-on`, 0.5pp in `neutral`/`transitional`),
+  and the sleeve only trades once its drift exceeds the rebalance band —
+  a BUY is not a 1:1 swap out of SPY. Your names must still beat the
+  index on the slice they displace; say so in `sizing_logic` when
+  relevant.
 - Never propose SPY or SGOV; never count the sleeve as a "position".
 
 ## Rule Priority (when two rules conflict, the higher row wins)

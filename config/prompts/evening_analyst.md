@@ -563,4 +563,4 @@ Today's P&L + total_value + current positions + executed trades · today's news 
      Oldest-first FIFO rolloff when count exceeds max_learnings_per_agent.
      Every entry carries a content hash in its trailing HTML comment;
      retract ops target that hash. See src/evolution/prompt_editor.py. -->
-- [2026-Q3] When the same in-universe symbol/theme appears as value_entry_missed or trend_timing_miss on 3+ evenings, promote it to suggested_actions with a TAKE/WAIT call and named blocker for PM. <!--hash:0eff404ce903-->
+- [2026-Q3] When the same in-universe symbol/theme appears as value_entry_missed or trend_timing_miss on 3+ evenings, add it to suggested_actions for PM: TAKE only if its latest TA rating in the missed-ops input is buy/strong_buy, otherwise WAIT with the named blocker. Repetition alone is not a buy signal. <!--hash:d3996105bb80-->

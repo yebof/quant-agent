@@ -565,3 +565,41 @@ def test_notifier_labels_rule_managed_orders():
     ]}
     text = format_session_result("morning", result, 12.0) or ""
     assert "📐CORE+" in text and "🏦SWEEP+" in text
+
+
+def test_empty_note_states_fraction_funding_not_one_to_one():
+    """Audit 2026-12 #36: the empty-sleeve note claimed the sleeve "shrinks
+    1:1" (true only in risk-on) and ignored that BUYs are funded from
+    T-bills first. It must describe fraction × 1pp per pp of single names."""
+    p = _pipeline()
+    note = p.core_beta_sleeve.note([NVDA], 100_000.0)
+    assert "empty" in note
+    assert "1:1" not in note
+    assert "fraction × 1pp" in note
+    assert "T-bills before the sleeve" in note
+    assert "transitional 0.5" in note and "risk-on 1" in note
+
+
+def test_pm_prompt_core_beta_funding_is_accurate():
+    from pathlib import Path
+    text = (Path(__file__).resolve().parent.parent
+            / "config/prompts/portfolio_manager.md").read_text()
+    section = text.split("## Core beta sleeve (rule-managed, not yours)", 1)[1]
+    section = section.split("\n## ", 1)[0]
+    assert "displaces SPY 1:1" not in section
+    assert "sold FIRST (before T-bills" not in section
+    assert "funded from T-bills first, then from the sleeve" in section
+    assert "fraction × 1pp" in section
+    # Review: the cash-ceiling bullet must not claim the sleeve holds the
+    # whole gap in every regime.
+    assert "already holds index beta in\n  whatever gap you leave" not in text
+    assert "holds fraction × the gap you\n  leave in index beta" in text
+
+
+def test_core_beta_code_comments_do_not_claim_one_to_one():
+    from pathlib import Path
+    root = Path(__file__).resolve().parent.parent
+    assert "shrinks 1:1 as single names deploy" not in (
+        root / "src/pipeline.py").read_text()
+    assert "the sleeve shrinks 1:1 as the PM deploys" not in (
+        root / "src/execution/core_beta.py").read_text()

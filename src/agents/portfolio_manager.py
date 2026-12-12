@@ -1,5 +1,6 @@
 import json
 import logging
+from datetime import date
 from pathlib import Path
 
 from pydantic import ValidationError
@@ -10,10 +11,232 @@ from src.models import (
     TechAnalysisResult,
 )
 from src.risk.rules import _gross_multiplier
+from src.trading_calendar import et_today
 
 logger = logging.getLogger(__name__)
 
 PROMPT_PATH = Path(__file__).parent.parent.parent / "config" / "prompts" / "portfolio_manager.md"
+
+
+# ---------------------------------------------------------------------------
+# Earnings section rendering (tiered)
+# ---------------------------------------------------------------------------
+
+_ACTIONABLE_TECH_RATINGS = frozenset({"buy", "strong_buy", "sell", "strong_sell"})
+# A filing this many calendar days old (or newer) on a name that is not held
+# and has no actionable Tech rating gets the "recent" tier: the condensed line
+# plus its guidance. Full blocks are reserved for names the PM can act on
+# today — in earnings season the recency arm alone used to put 44-66 full
+# blocks (~200-275k chars) into the PM input.
+EARNINGS_FULL_BLOCK_MAX_AGE_DAYS = 10
+# Free-text paragraphs inside a full block (strategy_consistency,
+# data_quality) were 1-3k chars each and mostly truncation caveats.
+EARNINGS_FREE_TEXT_CAP = 300
+EARNINGS_COMPACT_THESIS_CAP = 120
+# Per-field caps inside a full block (real cache p90: guidance ~580,
+# competitive ~480, initiative ~290, risk item ~340 chars) — trims tails only.
+EARNINGS_FULL_GUIDANCE_CAP = 600
+# Each filing metric (revenue, YoY, margins, EPS) leads with the headline
+# figure, then a derivation paragraph; ~1k chars per block before this cap.
+EARNINGS_FULL_METRIC_CAP = 160
+EARNINGS_FULL_ITEM_CAP = 300
+# Guidance line attached to a recent-tier condensed line.
+EARNINGS_RECENT_GUIDANCE_CAP = 300
+
+
+def _cap(text, n: int) -> str:
+    text = "" if text is None else str(text).strip()
+    return text if len(text) <= n else text[: n - 1].rstrip() + "…"
+
+
+def _is_sourced(value) -> bool:
+    if value is None:
+        return False
+    v = str(value).strip()
+    return bool(v) and v.upper() not in ("N/A", "NA", "NONE", "UNKNOWN") \
+        and "UNSOURCED" not in v.upper()
+
+
+def _earnings_truncated(analysis: dict) -> bool:
+    """True when the filing read was degraded by truncation."""
+    dq = str(analysis.get("data_quality") or "").lower()
+    if "truncat" in dq or "effectively unread" in dq:
+        return True
+    rev = analysis.get("revenue") or {}
+    prof = analysis.get("profitability") or {}
+    fields = [rev.get("total"), rev.get("yoy_growth"),
+              prof.get("gross_margin"), prof.get("operating_margin"),
+              prof.get("eps")]
+    return any("UNSOURCED:truncated" in str(f) for f in fields if f is not None)
+
+
+def _filing_age_days(filing_date, as_of: date) -> int | None:
+    try:
+        fd = date.fromisoformat(str(filing_date)[:10])
+    except (TypeError, ValueError):
+        return None
+    return (as_of - fd).days
+
+
+def _fmt_earnings_queued(ea: dict) -> str:
+    # Verbatim: PM prompt Step 3's 5% hard cap keys off this exact tag.
+    sym = ea.get("symbol", "?")
+    return (
+        f"### {sym} — {ea.get('form_type', '?')} ({ea.get('filing_date', '?')}) "
+        f"[JUST FILED — analysis in progress, not yet ready for this run]\n"
+        f"- Discount any prior-quarter cached data for {sym} accordingly. "
+        f"New filing's numbers and guidance will be available next session."
+    )
+
+
+def _m(section: dict, key: str) -> str:
+    return _cap(section.get(key, "N/A"), EARNINGS_FULL_METRIC_CAP)
+
+
+def _fmt_earnings_full(ea: dict, analysis: dict) -> str:
+    sym = ea.get("symbol", "?")
+    impl = analysis.get("investment_implications", {}) or {}
+    rev = analysis.get("revenue", {}) or {}
+    prof = analysis.get("profitability", {}) or {}
+    guidance = _cap(analysis.get("guidance", "N/A"), EARNINGS_FULL_GUIDANCE_CAP)
+    filing_label = f"{ea.get('form_type', '?')} ({ea.get('filing_date', '?')})"
+    source_note = " [from cache]" if not ea.get("is_new") else " [new filing]"
+
+    strat = analysis.get("strategic_direction", {}) or {}
+    initiatives = strat.get("key_initiatives", [])
+    initiatives_text = (
+        "; ".join(_cap(i, EARNINGS_FULL_ITEM_CAP) for i in initiatives[:3])
+        if initiatives else "not disclosed"
+    )
+    competitive = _cap(strat.get("competitive_positioning", "not disclosed"),
+                       EARNINGS_FULL_ITEM_CAP)
+
+    # Risk flags (structured or legacy list)
+    risks = analysis.get("risk_flags", {})
+    if isinstance(risks, dict):
+        strat_risks = risks.get("strategic_risks", [])
+        ops_risks = risks.get("operational_risks", [])
+        strat_risks_text = (
+            "; ".join(_cap(r, EARNINGS_FULL_ITEM_CAP) for r in strat_risks[:2])
+            if strat_risks else "none flagged"
+        )
+        ops_risks_text = (
+            "; ".join(_cap(r, EARNINGS_FULL_ITEM_CAP) for r in ops_risks[:2])
+            if ops_risks else "none flagged"
+        )
+        risk_line = f"- Strategic risks: {strat_risks_text}\n- Operational risks: {ops_risks_text}"
+    else:
+        legacy = (
+            "; ".join(_cap(r, EARNINGS_FULL_ITEM_CAP) for r in risks[:3])
+            if risks else "none flagged"
+        )
+        risk_line = f"- Risk flags: {legacy}"
+
+    consistency = analysis.get("strategy_consistency", "")
+    consistency_line = (
+        f"\n- Strategy consistency: {_cap(consistency, EARNINGS_FREE_TEXT_CAP)}"
+        if consistency else ""
+    )
+    data_quality = _cap(analysis.get("data_quality", "N/A"), EARNINGS_FREE_TEXT_CAP)
+
+    return (
+        f"### {sym} — {filing_label}{source_note}\n"
+        f"- Filing metrics: Revenue {_m(rev, 'total')} (YoY: {_m(rev, 'yoy_growth')}), "
+        f"Gross margin {_m(prof, 'gross_margin')}, Operating margin {_m(prof, 'operating_margin')}, "
+        f"EPS {_m(prof, 'eps')}\n"
+        f"- Filing guidance: {guidance}\n"
+        f"- Strategy: {initiatives_text}\n"
+        f"- Competitive positioning: {competitive}\n"
+        f"{risk_line}{consistency_line}\n"
+        f"- Analyst synthesis: {impl.get('sentiment', 'N/A')} ({impl.get('conviction', 'N/A')}) — {impl.get('key_thesis', 'N/A')}\n"
+        f"- Data quality: {data_quality}"
+    )
+
+
+def _fmt_earnings_compact(ea: dict, analysis: dict) -> str:
+    sym = ea.get("symbol", "?")
+    impl = analysis.get("investment_implications", {}) or {}
+    rev = analysis.get("revenue", {}) or {}
+    parts = [
+        f"- {sym} — {ea.get('form_type', '?')} ({ea.get('filing_date', '?')}): "
+        f"{impl.get('sentiment', '?')} ({impl.get('conviction', '?')})"
+    ]
+    if _is_sourced(rev.get("total")):
+        rev_txt = f"Rev {_cap(rev.get('total'), 40)}"
+        if _is_sourced(rev.get("yoy_growth")):
+            rev_txt += f" (YoY {_cap(rev.get('yoy_growth'), 30)})"
+        parts.append(rev_txt)
+    thesis = _cap(impl.get("key_thesis"), EARNINGS_COMPACT_THESIS_CAP)
+    if thesis:
+        parts.append(thesis)
+    parts.append(f"data: {'TRUNCATED' if _earnings_truncated(analysis) else 'OK'}")
+    return " | ".join(parts)
+
+
+def _fmt_earnings_recent(ea: dict, analysis: dict) -> str:
+    line = _fmt_earnings_compact(ea, analysis)
+    guidance = analysis.get("guidance")
+    if _is_sourced(guidance):
+        line += f"\n  Guidance: {_cap(guidance, EARNINGS_RECENT_GUIDANCE_CAP)}"
+    return line
+
+
+def _render_earnings_section(
+    earnings_analyses: list[dict] | None,
+    *,
+    full_symbols: set[str],
+    as_of: date,
+) -> str:
+    """Tiered earnings render for the PM prompt.
+
+    (a) queued / JUST FILED placeholders — verbatim, always.
+    (b) full block — held symbols, symbols with an actionable Tech rating
+        today, and newly analyzed filings; the free-text fields are capped.
+    (c) recent — any other filing ≤ EARNINGS_FULL_BLOCK_MAX_AGE_DAYS old:
+        the condensed line plus a capped guidance line.
+    (d) one condensed line for everything else.
+    """
+    if not earnings_analyses:
+        return "## Earnings Analysis\nNo recent earnings filings available."
+    full_items: list[str] = []
+    recent_items: list[str] = []
+    compact_items: list[str] = []
+    for ea in earnings_analyses:
+        if not isinstance(ea, dict):
+            continue
+        if ea.get("queued") and not ea.get("analysis"):
+            full_items.append(_fmt_earnings_queued(ea))
+            continue
+        analysis = ea.get("analysis")
+        if not analysis:
+            continue
+        sym = ea.get("symbol", "?")
+        age = _filing_age_days(ea.get("filing_date"), as_of)
+        recent = age is not None and age <= EARNINGS_FULL_BLOCK_MAX_AGE_DAYS
+        if sym in full_symbols or ea.get("is_new"):
+            full_items.append(_fmt_earnings_full(ea, analysis))
+        elif recent:
+            recent_items.append(_fmt_earnings_recent(ea, analysis))
+        else:
+            compact_items.append(_fmt_earnings_compact(ea, analysis))
+    if not full_items and not recent_items and not compact_items:
+        return "## Earnings Analysis\nNo recent earnings filings available."
+    out = "## Earnings Analysis (from SEC Filings)"
+    if full_items:
+        out += "\n\n" + "\n\n".join(full_items)
+    if recent_items:
+        out += (
+            f"\n\n### Recent filings (condensed — not held, no actionable Tech "
+            f"rating today, filed ≤ {EARNINGS_FULL_BLOCK_MAX_AGE_DAYS} days ago)\n"
+            + "\n".join(recent_items)
+        )
+    if compact_items:
+        out += (
+            f"\n\n### Other cached filings (condensed — not held, no actionable "
+            f"Tech rating today, filed > {EARNINGS_FULL_BLOCK_MAX_AGE_DAYS} days ago)\n"
+            + "\n".join(compact_items)
+        )
+    return out
 
 
 class PortfolioManagerAgent(BaseAgent):
@@ -221,65 +444,18 @@ Overall sentiment: {news_intel.market_sentiment} (confidence: {news_intel.confid
         else:
             news_section = "## News Intelligence\nNo news data available."
 
-        # Format earnings analysis section
-        if earnings_analyses:
-            earnings_items = []
-            for ea in earnings_analyses:
-                sym = ea.get("symbol", "?")
-                # Queued placeholder — new filing dropped today, LLM still analyzing.
-                if ea.get("queued") and not ea.get("analysis"):
-                    earnings_items.append(
-                        f"### {sym} — {ea.get('form_type', '?')} ({ea.get('filing_date', '?')}) "
-                        f"[JUST FILED — analysis in progress, not yet ready for this run]\n"
-                        f"- Discount any prior-quarter cached data for {sym} accordingly. "
-                        f"New filing's numbers and guidance will be available next session."
-                    )
-                    continue
-                analysis = ea.get("analysis")
-                if not analysis:
-                    continue
-                impl = analysis.get("investment_implications", {})
-                rev = analysis.get("revenue", {})
-                prof = analysis.get("profitability", {})
-                guidance = analysis.get("guidance", "N/A")
-                filing_label = f"{ea.get('form_type', '?')} ({ea.get('filing_date', '?')})"
-                source_note = " [from cache]" if not ea.get("is_new") else " [new filing]"
-
-                # Strategic direction
-                strat = analysis.get("strategic_direction", {})
-                initiatives = strat.get("key_initiatives", [])
-                initiatives_text = "; ".join(initiatives[:3]) if initiatives else "not disclosed"
-                competitive = strat.get("competitive_positioning", "not disclosed")
-
-                # Risk flags (structured or legacy list)
-                risks = analysis.get("risk_flags", {})
-                if isinstance(risks, dict):
-                    strat_risks = risks.get("strategic_risks", [])
-                    ops_risks = risks.get("operational_risks", [])
-                    strat_risks_text = "; ".join(strat_risks[:2]) if strat_risks else "none flagged"
-                    ops_risks_text = "; ".join(ops_risks[:2]) if ops_risks else "none flagged"
-                    risk_line = f"- Strategic risks: {strat_risks_text}\n- Operational risks: {ops_risks_text}"
-                else:
-                    risk_line = f"- Risk flags: {'; '.join(risks[:3]) if risks else 'none flagged'}"
-
-                consistency = analysis.get("strategy_consistency", "")
-                consistency_line = f"\n- Strategy consistency: {consistency}" if consistency else ""
-
-                earnings_items.append(
-                    f"### {sym} — {filing_label}{source_note}\n"
-                    f"- Filing metrics: Revenue {rev.get('total', 'N/A')} (YoY: {rev.get('yoy_growth', 'N/A')}), "
-                    f"Gross margin {prof.get('gross_margin', 'N/A')}, Operating margin {prof.get('operating_margin', 'N/A')}, "
-                    f"EPS {prof.get('eps', 'N/A')}\n"
-                    f"- Filing guidance: {guidance}\n"
-                    f"- Strategy: {initiatives_text}\n"
-                    f"- Competitive positioning: {competitive}\n"
-                    f"{risk_line}{consistency_line}\n"
-                    f"- Analyst synthesis: {impl.get('sentiment', 'N/A')} ({impl.get('conviction', 'N/A')}) — {impl.get('key_thesis', 'N/A')}\n"
-                    f"- Data quality: {analysis.get('data_quality', 'N/A')}"
-                )
-            earnings_section = "## Earnings Analysis (from SEC Filings)\n\n" + "\n\n".join(earnings_items)
-        else:
-            earnings_section = "## Earnings Analysis\nNo recent earnings filings available."
+        # Format earnings analysis section — tiered (audit 2026-12 #8). The
+        # verbatim dump of every cached filing was 87% of the PM input
+        # (615k of 706k chars, ~$1/call). Full blocks are kept only for
+        # names the PM can act on today: held positions, actionable Tech
+        # ratings, and filings ≤ 10 days old. Everything else is one line.
+        full_symbols = {p.symbol for p in positions} | {
+            a.symbol for a in analyses if a.rating in _ACTIONABLE_TECH_RATINGS
+        }
+        as_of = kwargs.get("as_of_date") or et_today()
+        earnings_section = _render_earnings_section(
+            earnings_analyses, full_symbols=full_symbols, as_of=as_of,
+        )
 
         invested = total_value - cash_balance
         invested_pct = (invested / total_value * 100) if total_value else 0
@@ -408,9 +584,11 @@ Overall sentiment: {news_intel.market_sentiment} (confidence: {news_intel.confid
         missed_lessons_section = (
             f"## Recurring Missed Themes (last 14d — themes evening repeatedly "
             f"flagged as misses)\n{recent_missed_lessons}\n\n"
-            "If a theme has appeared 2+ times here, it's a coverage or "
-            "timing blind-spot, not random noise. Take a fresh look at it "
-            "today before it runs further away."
+            "Verify each name against today's Tech/News. Recurrence alone is "
+            "not a buy signal — measured forward, flagged names showed no "
+            "edge over SPY and often mean-reverted after the flag. Check the "
+            "realized move since the first flag (shown per name) before "
+            "acting on any of them."
             if recent_missed_lessons else
             "## Recurring Missed Themes\n(no recurring missed themes in the "
             "last 14 days)"
