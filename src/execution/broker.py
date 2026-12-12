@@ -1152,7 +1152,9 @@ class AlpacaBroker:
             "filled_at": _utc_sql_timestamp(getattr(order, "filled_at", None)),
         }
 
-    def list_filled_sell_orders(self, after, limit: int = 500) -> list[dict] | None:
+    def list_filled_sell_orders(
+        self, after, limit: int = 500, max_pages: int = 10,
+    ) -> list[dict] | None:
         """Broker-confirmed FILLED sell orders submitted since `after`.
 
         Feeds the broker_stop_exits ledger (audit 2026-12 #13): stops the
@@ -1162,15 +1164,39 @@ class AlpacaBroker:
         order_type}], or None when the query FAILED (so the caller can tell
         "nothing filled" from "couldn't ask"). Read-only.
         """
+        # Paginated (integration review 2026-12): a single page is capped at
+        # `limit` (Alpaca max 500) newest-first, and the one-year first-run
+        # backfill also returns every cancelled protective stop — so walk
+        # backwards with `until` = oldest submitted_at of the previous page
+        # until a short page. Bounded by max_pages.
         try:
             from alpaca.trading.requests import GetOrdersRequest
 
-            orders = self.client.get_orders(
-                filter=GetOrdersRequest(
-                    status=QueryOrderStatus.CLOSED, side=OrderSide.SELL,
-                    after=after, limit=limit, nested=True,
+            orders: list = []
+            until = None
+            for _page in range(max_pages):
+                page = self.client.get_orders(
+                    filter=GetOrdersRequest(
+                        status=QueryOrderStatus.CLOSED, side=OrderSide.SELL,
+                        after=after, until=until, limit=limit, nested=True,
+                    )
+                ) or []
+                orders.extend(page)
+                if len(page) < limit:
+                    break
+                stamps = [getattr(o, "submitted_at", None) for o in page]
+                stamps = [t for t in stamps if t is not None]
+                if not stamps:
+                    break
+                oldest = min(stamps)
+                if until is not None and oldest >= until:
+                    break  # no progress — avoid looping on identical pages
+                until = oldest
+            else:
+                logger.warning(
+                    "list_filled_sell_orders: stopped after %d pages of %d — "
+                    "older sell orders not scanned", max_pages, limit,
                 )
-            )
         except Exception as exc:
             logger.warning("list_filled_sell_orders failed: %s", exc)
             return None
@@ -1186,7 +1212,16 @@ class AlpacaBroker:
         out: list[dict] = []
         seen: set[str] = set()
         for o in flat:
-            if _val(o, "side") != "sell" or _val(o, "status") != "filled":
+            if _val(o, "side") != "sell":
+                continue
+            status = _val(o, "status")
+            # A stop can sell part of the position while pending_cancel and
+            # then end canceled/expired/replaced with filled_qty>0 (the
+            # settle-wait path handles exactly this) — those shares left the
+            # account too, so they count as an exit of filled_qty.
+            if status != "filled" and status not in (
+                "canceled", "cancelled", "expired", "replaced",
+            ):
                 continue
             oid = str(getattr(o, "id", "") or "")
             if not oid or oid in seen:
@@ -1198,6 +1233,15 @@ class AlpacaBroker:
             except (TypeError, ValueError):
                 continue
             filled_at = _utc_sql_timestamp(getattr(o, "filled_at", None))
+            if not filled_at and status != "filled":
+                # partially filled then cancelled: Alpaca may leave filled_at
+                # empty — the shares were gone by the time it went terminal
+                filled_at = _utc_sql_timestamp(
+                    getattr(o, "canceled_at", None)
+                    or getattr(o, "expired_at", None)
+                    or getattr(o, "replaced_at", None)
+                    or getattr(o, "updated_at", None)
+                )
             if qty <= 0 or px <= 0 or not filled_at:
                 continue
             out.append({

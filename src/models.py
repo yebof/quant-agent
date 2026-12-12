@@ -479,11 +479,14 @@ class MacroAnalysis(BaseModel):
     def _fill_missing_summary(self) -> "MacroAnalysis":
         if (self.summary or "").strip():
             return self
-        basis = (self.position_guidance.reasoning or "").strip() or (
-            self.shift_reason or ""
-        ).strip()
+        # Deliberately WITHOUT confidence / shift_reason: macro_analyst's
+        # _apply_sanity_checks runs after construction and may force
+        # confidence to low / clear the shift, and a summary baked from the
+        # raw LLM values would then contradict the gated fields (PM shows
+        # both on one line; macro_store keeps it as tomorrow's prior).
+        basis = (self.position_guidance.reasoning or "").strip()
         built = (
-            f"Regime {self.regime} ({self.confidence} confidence), equity "
+            f"Regime {self.regime}, equity "
             f"outlook {self.equity_outlook}; target invested "
             f"{self.position_guidance.target_invested_pct:g}%."
         )

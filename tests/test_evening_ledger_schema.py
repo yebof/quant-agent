@@ -114,11 +114,15 @@ def test_macro_missing_summary_builds_fallback(caplog):
     assert any("missing summary" in r.message for r in caplog.records)
 
 
-def test_macro_empty_summary_falls_back_to_shift_reason():
+def test_macro_empty_summary_uses_structured_fields_only():
+    """Blank summary + no guidance reasoning: the fallback is the structured
+    line only — shift_reason is NOT used (sanity checks may clear it after
+    construction)."""
     payload = _macro_payload(summary="  ", shift_reason="Curve re-steepened")
     payload["position_guidance"]["reasoning"] = ""
     m = MacroAnalysis(**payload)
-    assert "Curve re-steepened" in m.summary
+    assert "Curve re-steepened" not in m.summary
+    assert m.summary.startswith("Regime risk-on, equity outlook bullish")
 
 
 def test_macro_explicit_summary_preserved():
@@ -956,3 +960,60 @@ def test_run_evening_wires_stop_exits_reconciliation_and_tape_grades(monkeypatch
     assert "sweep_note" in kw
     p._attach_tape_grades.assert_called_once()
     assert p._attach_tape_grades.call_args.args[1] == sells
+
+
+@patch("src.execution.broker.TradingClient")
+def test_broker_list_filled_sell_orders_keeps_partial_fill_then_cancel(mock_tc_cls):
+    """A protective stop that sold shares while pending_cancel and then went
+    canceled is still an exit of filled_qty (integration review 2026-12)."""
+    from src.execution.broker import AlpacaBroker
+    client = MagicMock()
+    mock_tc_cls.return_value = client
+    t = datetime(2026, 12, 10, 10, 1, 37, tzinfo=ET)
+    partial = _order("pc1", "NEE", status="canceled", qty=4, px=71.5, filled_at=None)
+    partial.canceled_at = t
+    client.get_orders.return_value = [
+        partial,
+        _order("pc2", "GME", status="canceled", qty=0, filled_at=None),  # nothing sold
+    ]
+    b = AlpacaBroker(api_key="k", secret_key="s", paper=True)
+    out = b.list_filled_sell_orders(datetime(2026, 9, 1, tzinfo=timezone.utc))
+    assert [o["order_id"] for o in out] == ["pc1"]
+    assert out[0]["qty"] == 4.0
+    assert out[0]["filled_at"] == "2026-12-10 15:01:37"
+
+
+@patch("src.execution.broker.TradingClient")
+def test_broker_list_filled_sell_orders_paginates_past_limit(mock_tc_cls):
+    from src.execution.broker import AlpacaBroker
+    client = MagicMock()
+    mock_tc_cls.return_value = client
+    base = datetime(2026, 12, 10, 10, 0, 0, tzinfo=ET)
+
+    def mk(i):
+        o = _order(f"o{i}", "XLP", qty=1, px=80.0, filled_at=base)
+        o.submitted_at = base.replace(minute=0) - timedelta(hours=i)
+        return o
+
+    page1 = [mk(i) for i in range(3)]
+    page2 = [mk(i) for i in range(3, 5)]
+    client.get_orders.side_effect = [page1, page2]
+    b = AlpacaBroker(api_key="k", secret_key="s", paper=True)
+    out = b.list_filled_sell_orders(datetime(2026, 1, 1, tzinfo=timezone.utc), limit=3)
+    assert [o["order_id"] for o in out] == [f"o{i}" for i in range(5)]
+    assert client.get_orders.call_count == 2
+    second = client.get_orders.call_args_list[1].kwargs["filter"]
+    assert second.until == page1[-1].submitted_at
+
+
+def test_macro_fallback_summary_omits_confidence_and_shift_reason():
+    """Built before _apply_sanity_checks may force confidence low / clear the
+    shift — the summary must not carry the raw LLM values (integration
+    review 2026-12: PM saw 'Confidence: low ... (high confidence)')."""
+    m = MacroAnalysis(**_macro_payload(
+        confidence="high", regime_shift=True,
+        shift_reason="VIX spike above 30 with HY widening",
+    ))
+    assert "confidence" not in m.summary.lower()
+    assert "VIX spike" not in m.summary
+    assert "risk-on" in m.summary and "Credit tight" in m.summary

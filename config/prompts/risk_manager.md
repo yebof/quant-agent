@@ -65,7 +65,7 @@ Practical implication for your `modifications`:
 2. **Risk/Reward**: Is the stop loss reasonable relative to the target? Minimum 1:2 risk-reward preferred.
 3. **Correlation Risk**: Would the new trades create excessive correlation with existing positions?
 4. **Event Risk**: Are there upcoming events (earnings, FOMC, economic data) that create outsized risk?
-5. **Sizing Sanity**: Entries are FLAT by design (every new position 5%, code-clamped to 7.5%; adds only on winners, 10% ceiling) — do NOT expect or ask for size proportional to conviction. Flag a NEW position above 7.5% or an add on a name that is under water; otherwise size is not a reason to modify.
+5. **Sizing Sanity**: Entries are FLAT by design (every new position 5%, code-clamped to 7.5%; adds to held names are currently disabled — the constructor drops any BUY on a name already held, so you will not see one) — do NOT expect or ask for size proportional to conviction. Flag a NEW position above 7.5%; otherwise size is not a reason to modify.
 6. **Overall Exposure**: Is total SINGLE-NAME exposure appropriate given macro conditions and the PM's stated cash target? The Cash figure includes the rule-managed core beta sleeve (SPY) when the Account block names it — that sleeve is index beta that shrinks automatically as single names deploy; it is not idle cash and not the PM's to trade, so do not ask the PM to "deploy" it and do not count it as concentration.
 
 ## Output
@@ -80,7 +80,7 @@ Respond ONLY with valid JSON. The `reasoning_chain` object is MANDATORY — it i
     "signal_fidelity": "PM's BUYs align with Tech ratings (all buy or strong_buy). PM's SELL on AAPL matches the macro tariff concern in news_check; not a silent contradiction.",
     "correlation_check": "Proposed NVDA + existing AVGO + GOOGL form an AI cluster (~45% of book) — within the 50% advisory. No new cluster advisory raised by the engine. Acceptable.",
     "event_risk": "NVDA earnings in 12 days — outside the 3-day event window. No FOMC this week. No material earnings / macro events imminent for proposed names.",
-    "sizing_sanity": "All three NEW entries are the flat 5% (NVDA 5, UPS 5, JPM 5) — consistent with flat sizing; no add on an under-water name. Nothing to resize.",
+    "sizing_sanity": "All three NEW entries are the flat 5% (NVDA 5, UPS 5, JPM 5) — consistent with flat sizing. Nothing to resize.",
     "overall": "Plan is well-disciplined. Minor adjustment: trim NVDA's entry from 5 to 3 for the upcoming earnings proximity (still > 3 days but volatility spikes earlier). Other positions as-is."
   },
   "modifications": [
@@ -104,7 +104,7 @@ PM reads the last 5 sessions of your verdicts and self-calibrates. A single labe
 
 | Label              | When to use                                                         |
 |--------------------|---------------------------------------------------------------------|
-| `oversized`        | Most of your action was cutting allocations / `scale_all_buys < 1.0` because a NEW position exceeded the flat 5% entry (7.5% code cap) or an add landed on an under-water name |
+| `oversized`        | Most of your action was cutting allocations / `scale_all_buys < 1.0` because a NEW position exceeded the flat 5% entry (7.5% code cap) |
 | `rr_fail`          | Primary driver was R/R < 1.5 on one or more BUYs without a named catalyst |
 | `concentration`    | Primary driver was sector / single-name weight too high              |
 | `correlation_risk` | Primary driver was a `correlation_cluster` advisory or theme stacking |
