@@ -315,15 +315,81 @@ def test_tracker_placeholder_keeps_previous_state(tmp_path):
     saved = store.save_macro_narrative(_narrative({
         "fed_policy": "Unchanged.",
         "election_seasonality": "Carried from prior session",
-        "new_key": "Unchanged — no prior value to restore",
+        "new_key": "Unchanged.",
     }))
     t = saved["key_state_tracker"]
     assert t["fed_policy"] == "Easing — two cuts priced for 2027"
     assert t["election_seasonality"] == "Midterm-year seasonality weak into Q4"
     # No previous value to restore → kept as written.
-    assert t["new_key"].startswith("Unchanged")
+    assert t["new_key"] == "Unchanged."
     on_disk = json.loads((tmp_path / "macro_narrative.json").read_text())
     assert on_disk["key_state_tracker"] == t
+
+
+def test_tracker_marker_followed_by_new_state_keeps_new_value(tmp_path):
+    """Review fix: 'Unchanged. <new info>' is new state, not a placeholder —
+    the old prefix guard replaced it with stale (even reversed) text."""
+    from src.data.news_store import NewsStore
+    store = NewsStore(data_dir=str(tmp_path))
+    store.save_macro_narrative(_narrative({
+        "ai_data_center_cooling": "Unchanged. VRT bearish, medium.",
+        "election_seasonality": "Unchanged.",
+        "uk_growth": "UK growth robust",
+    }))
+    saved = store.save_macro_narrative(_narrative({
+        "ai_data_center_cooling": "Unchanged thesis, but VRT now bullish after Q3 beat and raised guide.",
+        "election_seasonality": "Unchanged. Post-midterm Q4 seasonality historically strong; SPY +6% avg Nov-Jan.",
+        "uk_growth": "Unchanged. The UK economy stalled in October.",
+    }))
+    t = saved["key_state_tracker"]
+    assert t["ai_data_center_cooling"] == (
+        "Unchanged thesis, but VRT now bullish after Q3 beat and raised guide.")
+    # Leading 'Unchanged.' marker stripped; the restated state is stored.
+    assert t["election_seasonality"] == (
+        "Post-midterm Q4 seasonality historically strong; SPY +6% avg Nov-Jan.")
+    assert t["uk_growth"] == "The UK economy stalled in October."
+
+
+def test_tracker_bare_placeholder_never_restores_bare_old_placeholder(tmp_path):
+    from src.data.news_store import NewsStore
+    store = NewsStore(data_dir=str(tmp_path))
+    store.save_macro_narrative(_narrative({"a": "Unchanged.", "b": "Unchanged."}))
+    saved = store.save_macro_narrative(_narrative({
+        "a": "Fed on hold; one cut priced for March",
+        "b": "Carried forward.",
+    }))
+    t = saved["key_state_tracker"]
+    assert t["a"] == "Fed on hold; one cut priced for March"
+    assert t["b"] == "Carried forward."
+
+
+def test_tracker_carried_interest_is_not_a_placeholder(tmp_path):
+    from src.data.news_store import NewsStore
+    store = NewsStore(data_dir=str(tmp_path))
+    store.save_macro_narrative(_narrative({"tax": "Reconciliation bill stalled"}))
+    saved = store.save_macro_narrative(_narrative({
+        "tax": "Carried-interest closure in reconciliation bill; KKR/BX bearish",
+    }))
+    assert saved["key_state_tracker"]["tax"] == (
+        "Carried-interest closure in reconciliation bill; KKR/BX bearish")
+
+
+@pytest.mark.parametrize("value,expected", [
+    ("Unchanged.", True),
+    ("**Unchanged**", True),
+    ("Carried from prior session", True),
+    ("Carried forward.", True),
+    ("Same as before — no change", True),
+    ("Unchanged, low.", True),
+    ("Unchanged. Stressed.", False),
+    ("Unchanged. MATCH Act path slowed.", False),
+    ("Carried interest", False),
+    ("Carried-interest closure in reconciliation bill", False),
+    ("Fed on hold", False),
+])
+def test_is_placeholder_only_for_bare_markers(value, expected):
+    from src.data.news_store import _is_placeholder
+    assert _is_placeholder(value) is expected
 
 
 def test_tracker_values_clipped(tmp_path):
@@ -378,6 +444,9 @@ def test_news_prompt_forbids_placeholders_and_caps_tracker():
               / "news_analyst.md").read_text()
     assert "Never write \"Unchanged\" or \"Carried\"" in prompt
     assert "At most ~25 situations" in prompt
+    # The evidence rule must not forbid the pruning the cap requires.
+    assert "Only add/remove/modify entries" not in prompt
+    assert "Pruning resolved, stale or merged entries" in prompt
     assert "300 characters" in prompt
     assert "step by step" not in prompt.lower()
 
@@ -478,6 +547,30 @@ def test_structured_prior_clips_long_strings_not_structure():
     assert parsed["strategic_direction"]["capital_allocation"].endswith("…")
 
 
+def test_structured_prior_clips_other_fields_before_strategic_direction():
+    """Review fix: an oversized prior must be trimmed from the bulky fields
+    (bull/bear text, profitability prose, risk_flags) — strategic_direction,
+    the field step 9 compares against, comes through intact."""
+    from src.agents.earnings_analyst import _structured_prior, _JSON_BLOCK_RE
+    md = _big_prior_markdown()
+    full = json.loads(_JSON_BLOCK_RE.search(md).group(1))
+    full["strategic_direction"]["competitive_positioning"] = "P" * 1200
+    full["investment_implications"]["bull_case"] = "B" * 4000
+    full["investment_implications"]["bear_case"] = "R" * 4000
+    full["profitability"]["commentary"] = "M" * 3000
+    full["risk_flags"]["operational_risks"] = ["O" * 2000]
+    md = md[:md.index("```json")] + f"```json\n{json.dumps(full, indent=2)}\n```\n"
+    out = _structured_prior(md)
+    assert len(out) <= 8_000
+    parsed = json.loads(out)
+    assert parsed["strategic_direction"] == full["strategic_direction"]
+    assert parsed["investment_implications"]["bull_case"].endswith("…")
+    assert list(parsed) == [k for k in (
+        "form_type", "filing_date", "revenue", "profitability", "guidance",
+        "strategic_direction", "risk_flags", "strategy_consistency",
+        "investment_implications") if k in parsed]
+
+
 def test_prior_falls_back_to_raw_slice_when_unparseable(earnings_setup):
     agent, report, sym_dir = earnings_setup
     raw = "# AAPL legacy analysis\n" + "legacy text " * 1000
@@ -529,3 +622,38 @@ def test_run_news_update_hands_guarded_tracker_to_every_consumer(tmp_path):
     assert saved["macro_narrative"]["key_state_tracker"] == tracker
     kwargs = pipe.db.insert_agent_log.call_args.kwargs
     assert kwargs["cache_write_tokens"] == 0 and kwargs["cache_read_tokens"] == 0
+
+
+def test_run_news_update_keeps_daily_report_when_narrative_save_fails(tmp_path):
+    """Review fix: a failed narrative save must not drop the session's daily
+    report (PM's whole intel input) — continue with the unguarded tracker."""
+    from src.data.news_store import NewsStore
+    from src.models import NewsIntelligenceReport
+    from src.pipeline import TradingPipeline
+
+    store = NewsStore(data_dir=str(tmp_path))
+    report = NewsIntelligenceReport(
+        macro_narrative=_narrative({"fed_policy": "Easing — two cuts priced"}),
+        pm_briefing="b", market_sentiment="neutral", confidence="low",
+    )
+    pipe = TradingPipeline.__new__(TradingPipeline)
+    pipe.news_store = store
+    pipe.news_provider = MagicMock()
+    pipe.news_provider.fetch_news.return_value = []
+    pipe.news_provider.format_for_prompt.return_value = ""
+    pipe.news_provider.tag_symbol_mentions.return_value = {}
+    pipe.news_analyst = MagicMock()
+    pipe.news_analyst.analyze.return_value = (
+        report, AgentResult(raw_text="{}", tokens_used=1, model="m"))
+    pipe.config = MagicMock()
+    pipe.config.trading.universe = ["SPY"]
+    pipe.db = MagicMock()
+
+    with patch.object(store, "save_macro_narrative", side_effect=OSError("disk full")):
+        out = pipe._run_news_update("run-x", session="morning")
+    assert out is report
+    saved = store.load_daily_report("morning")
+    assert saved is not None
+    assert saved["macro_narrative"]["key_state_tracker"] == {
+        "fed_policy": "Easing — two cuts priced"}
+    pipe.db.insert_agent_log.assert_called_once()

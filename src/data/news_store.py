@@ -3,6 +3,7 @@
 import json
 import logging
 import os
+import re
 import shutil
 from datetime import date, timedelta
 from pathlib import Path
@@ -28,7 +29,36 @@ def _parse_iso_date(s: str) -> date | None:
 # the code-side backstops, deliberately a bit looser than the prompt.
 TRACKER_MAX_KEYS = 30
 TRACKER_MAX_VALUE_CHARS = 400
-_PLACEHOLDER_PREFIXES = ("unchanged", "carried")
+# A value is a placeholder only when NOTHING substantive follows the marker:
+# "Unchanged.", "Carried from prior session", "Same as before — no change".
+# "Unchanged. The UK economy stalled in October…" carries real new state and
+# must be kept (36 of 63 live "Unchanged…" values were of that shape), and
+# "Carried-interest closure…" is not a marker at all.
+_PLACEHOLDER_MARKER_RE = re.compile(
+    r"^[\W_]*(?:unchanged|carried(?:\s+(?:forward|over))?|same\s+as\s+before|no\s+change)"
+    r"(?![\w-])",
+    re.IGNORECASE,
+)
+# Words that may follow a marker without making the value substantive.
+_PLACEHOLDER_FILLER = frozenset({
+    "from", "since", "as", "before", "prior", "previous", "yesterday", "last",
+    "session", "sessions", "the", "today", "no", "new", "change", "changes",
+    "update", "updates", "info", "information", "news", "same", "state",
+    "carried", "forward", "over", "unchanged", "see", "above", "morning",
+    "midday", "evening", "close", "report", "narrative", "value", "entry",
+    # A bare confidence tag ("Unchanged, low.") restates nothing — restoring
+    # the previous full state text beats keeping the tag alone.
+    "low", "medium", "high", "confidence", "conviction", "inference",
+})
+_WORD_RE = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
+# "Unchanged. <restated state>" → "<restated state>": the marker is noise once
+# the value is kept. Only a marker followed by sentence punctuation is
+# stripped, so "Unchanged thesis, but …" keeps its grammar.
+_LEADING_MARKER_RE = re.compile(
+    r"^[\W_]*(?:unchanged|carried(?:\s+(?:forward|over))?)\s*[.:;—–]+\s*|"
+    r"^[\W_]*(?:unchanged|carried(?:\s+(?:forward|over))?)\s+[-]+\s+",
+    re.IGNORECASE,
+)
 # Sidecar {key: 'YYYY-MM-DD' last changed} — the tracker itself is a flat
 # dict[str, str], so without this the key-cap drop order would be arbitrary.
 # Deliberately NOT named macro_narrative_*.json (prune() treats those as
@@ -37,7 +67,19 @@ _TRACKER_CHANGED_FILE = "key_state_tracker_changed.json"
 
 
 def _is_placeholder(value: str) -> bool:
-    return value.strip().lower().lstrip("\"'([*_-— ").startswith(_PLACEHOLDER_PREFIXES)
+    """True only for a bare marker ("Unchanged.", "Carried from prior
+    session") — never when substantive text follows it."""
+    m = _PLACEHOLDER_MARKER_RE.match(value or "")
+    if m is None:
+        return False
+    rest = _WORD_RE.findall(value[m.end():].lower())
+    return all(w in _PLACEHOLDER_FILLER for w in rest)
+
+
+def _strip_leading_marker(value: str) -> str:
+    """Drop a leading "Unchanged." / "Carried —" from a substantive value."""
+    stripped = _LEADING_MARKER_RE.sub("", value, count=1).strip()
+    return stripped or value
 
 
 def _clip(value: str, limit: int = TRACKER_MAX_VALUE_CHARS) -> str:
@@ -88,9 +130,11 @@ class NewsStore:
     def _bound_tracker(self, tracker: dict, previous: dict) -> tuple[dict, dict]:
         """Apply the key_state_tracker guards; returns (tracker, last_changed).
 
-        1. A placeholder value ("Unchanged." / "Carried ...") for a key that
-           already has a value keeps the OLD text — the placeholder carries no
-           state and would erase the real one.
+        1. A bare placeholder value ("Unchanged." / "Carried from prior
+           session") for a key whose previous value is real state keeps the
+           OLD text — the placeholder carries no state and would erase the
+           real one. A marker followed by substantive text ("Unchanged. VRT
+           now bullish…") is NEW state: it is kept, minus the leading marker.
         2. Values are clipped to TRACKER_MAX_VALUE_CHARS.
         3. Over TRACKER_MAX_KEYS keys → keep the most recently CHANGED ones
            (sidecar dates; a key the model changed today counts as today,
@@ -106,9 +150,13 @@ class NewsStore:
             val = "" if raw_val is None else str(raw_val)
             old = previous.get(key)
             old = None if old is None else str(old)
-            if old is not None and _is_placeholder(val):
-                val = old
-                carried.append(key)
+            if _is_placeholder(val):
+                # Never restore an old value that is itself a bare marker.
+                if old is not None and not _is_placeholder(old):
+                    val = old
+                    carried.append(key)
+            else:
+                val = _strip_leading_marker(val)
             val = _clip(val)
             out[key] = val
             if old is not None and _clip(old) == val:

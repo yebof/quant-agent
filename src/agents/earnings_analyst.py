@@ -52,7 +52,8 @@ def _structured_prior(text: str, max_chars: int = _PRIOR_MAX_CHARS) -> str | Non
     JSON block (caller falls back to the raw slice).
 
     Kept: form_type, filing_date, revenue + profitability headlines,
-    guidance, strategic_direction (full), risk_flags, the prior's own
+    guidance, strategic_direction (full; clipped only as a last resort
+    after every other field), risk_flags, the prior's own
     strategy_consistency, investment_implications minus reasoning_chain.
     Dropped: segments, cash_flow, balance_sheet, management_highlights,
     reasoning_chain, data_quality (the bulky / per-quarter-only parts).
@@ -83,11 +84,39 @@ def _structured_prior(text: str, max_chars: int = _PRIOR_MAX_CHARS) -> str | Non
     }
     prior = {k: v for k, v in prior.items() if v not in (None, {}, [])}
     rendered = json.dumps(prior, indent=1, ensure_ascii=False)
+    # strategic_direction is what step 9 compares against: clip every OTHER
+    # field first, and touch it only if the JSON is still over budget.
+    others = {k: v for k, v in prior.items() if k != "strategic_direction"}
+    clipped_others = others
+    for limit in _PRIOR_STRING_CLIPS:
+        if len(rendered) <= max_chars:
+            return rendered
+        clipped_others = _clip_strings(others, limit)
+        rendered = json.dumps(_with_key(prior, clipped_others), indent=1,
+                              ensure_ascii=False)
     for limit in _PRIOR_STRING_CLIPS:
         if len(rendered) <= max_chars:
             break
-        rendered = json.dumps(_clip_strings(prior, limit), indent=1, ensure_ascii=False)
+        rendered = json.dumps(
+            _with_key(prior, clipped_others,
+                      _clip_strings(prior.get("strategic_direction"), limit)),
+            indent=1, ensure_ascii=False)
     return rendered
+
+
+_MISSING = object()
+
+
+def _with_key(prior: dict, others: dict, direction=_MISSING) -> dict:
+    """Rebuild `prior` in its original key order from the clipped `others`
+    plus strategic_direction (unclipped unless `direction` is given)."""
+    out = {}
+    for k, v in prior.items():
+        if k == "strategic_direction":
+            out[k] = v if direction is _MISSING else direction
+        else:
+            out[k] = others[k]
+    return out
 
 
 class EarningsAnalystAgent(BaseAgent):

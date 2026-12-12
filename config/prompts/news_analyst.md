@@ -57,7 +57,7 @@ Track these dimensions:
   - `"ai_cycle": "Peak investment — hyperscaler capex +30% YoY"`
   - `"middle_east": "De-escalating — Iran ceasefire holding"`
 
-Only add/remove/modify entries when today's news provides evidence. Do not hallucinate state changes.
+Only change a situation's state when today's news provides evidence (do not hallucinate state changes). Pruning resolved, stale or merged entries to stay within the ~25 cap is always allowed and needs no news evidence.
 
 **Tracker discipline — it is a current-state table, not a log** (the pipeline enforces the same limits in code and drops whatever exceeds them):
 - **At most ~25 situations.** Keep the ones that still move markets; merge overlapping ones.

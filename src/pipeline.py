@@ -4975,8 +4975,16 @@ class TradingPipeline:
                 # Bounded tracker (placeholder carry-forward, value clip, key
                 # cap) is what EVERY consumer sees: the persisted narrative,
                 # today's report file and the in-memory report PM reads.
-                saved_narrative = self.news_store.save_macro_narrative(
-                    report_dict["macro_narrative"])
+                # A failed narrative save must not cost the session its
+                # daily report: fall back to the unguarded narrative.
+                try:
+                    saved_narrative = self.news_store.save_macro_narrative(
+                        report_dict["macro_narrative"])
+                except Exception as exc:
+                    logger.warning("[%s] Macro narrative save failed (%s) — "
+                                   "continuing with the unguarded tracker",
+                                   session, exc)
+                    saved_narrative = None
                 if isinstance(saved_narrative, dict) and isinstance(
                         saved_narrative.get("key_state_tracker"), dict):
                     report_dict["macro_narrative"] = saved_narrative
