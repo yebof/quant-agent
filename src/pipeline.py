@@ -4814,12 +4814,22 @@ class TradingPipeline:
                 if weight > 12 and pnl_pct > 10:
                     f.positions_drift_flagged += 1
 
-        # Signal freshness
-        ages = [a.signal_age_days for a in analyses if a.signal_age_days is not None]
+        # Signal freshness — over ACTIONABLE ratings only. signal_age_days is
+        # "days since the rating last changed", so including neutrals turned
+        # 133 long-standing neutrals into "130/134 stale, median 78d" and the
+        # PM cited it as a reason not to deploy. Neutrals are counted, not aged.
+        _buy = {"buy", "strong_buy"}
+        _sell = {"sell", "strong_sell"}
+        actionable = [a for a in analyses if a.rating in _buy or a.rating in _sell]
         f.tech_signals_count = len(analyses)
+        f.tech_actionable_count = len(actionable)
+        f.tech_buy_count = sum(1 for a in actionable if a.rating in _buy)
+        f.tech_sell_count = sum(1 for a in actionable if a.rating in _sell)
+        f.tech_neutral_count = sum(1 for a in analyses if a.rating == "neutral")
+        ages = [a.signal_age_days for a in actionable if a.signal_age_days is not None]
         if ages:
-            f.tech_signals_median_age_days = int(statistics.median(ages))
-            f.tech_signals_stale_count = sum(1 for a in ages if a >= 8)
+            f.tech_actionable_median_age_days = int(statistics.median(ages))
+            f.tech_actionable_stale_count = sum(1 for a in ages if a >= 8)
 
         # System perf
         f.rolling_5d_pct = recent_performance.get("rolling_5d_pct")

@@ -76,7 +76,11 @@ question is a number):
 - `positions_under_5d / 5_to_15d / over_15d` — age-tier distribution
 - `positions_drift_flagged` — holdings with Weight > 12% + P&L > 10%
   (need trim or named reason)
-- `tech_signals_median_age_days / stale_count` — signal freshness
+- `actionable (buy/sell) / stale actionable / median_actionable_age /
+  neutral` — signal freshness of today's BUY/SELL calls only. Neutral
+  ratings carry no age: a name that has sat at neutral for weeks is "no
+  setup", not a stale signal, so the neutral count is never evidence of
+  poor signal quality
 - `rolling_5d_pct / rolling_20d_pct / in_drawdown` — system performance
 
 For any sentence you write in `reasoning_chain` that involves a NUMBER
