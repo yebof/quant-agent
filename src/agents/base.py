@@ -506,6 +506,94 @@ def load_logged_json(text: str | None):
         return parsed
 
 
+
+def tech_analyses_from_data(data) -> list[dict]:
+    """Normalize one parsed tech_analyst output across historical shape drift.
+
+    Production has emitted at least two JSON shapes for the batch call:
+      - DICT wrapper:  ``{"analyses": [...]}``  (expected)
+      - BARE LIST:     ``[{"symbol": ...}, ...]`` (observed on 2026-04-19
+        tech_analyst logs — 60 items, one per universe symbol; and every
+        chunk segment since the Opus switch)
+
+    Also tolerates a symbol-keyed dict shape ``{"NVDA": {...}, "MSFT": {...}}``
+    as a cheap belt against future drift. Returns a flat list of dicts
+    with at minimum ``symbol`` + ``rating`` keys filled in.
+    """
+    if isinstance(data, list):
+        return [x for x in data if isinstance(x, dict)]
+    if isinstance(data, dict):
+        nested = data.get("analyses")
+        if isinstance(nested, list):
+            return [x for x in nested if isinstance(x, dict)]
+        # A single analysis object. A 1-symbol chunk (e.g. 151 names ->
+        # chunk 7/7 holds just URA) is a 1-element array, and the fragment
+        # fallback in parse_json breaks the array-vs-element shape-score
+        # tie toward the later candidate, i.e. the bare element dict.
+        if "symbol" in data and "rating" in data:
+            return [data]
+        # Symbol-keyed dict: convert to flat list injecting the key as symbol.
+        if data and all(isinstance(v, dict) for v in data.values()):
+            return [{"symbol": sym, **stats} for sym, stats in data.items()]
+    return []
+
+
+# Header TechAnalystAgent.analyze_batch puts in front of each chunk's raw
+# LLM text when it joins them into the single agent_logs.full_response.
+_TECH_CHUNK_HEADER_RE = re.compile(r"(?m)^--- chunk \d+/\d+ ---[ \t]*$")
+
+
+def load_logged_tech_analyses(text: str | None) -> list[dict]:
+    """Every per-symbol analysis in a stored tech_analyst full_response.
+
+    A universe > 25 symbols is analyzed in chunks and logged as
+    ``--- chunk i/N ---`` + newline + raw chunk text segments joined together (6
+    chunks per morning since the 156-name universe). That text is not one
+    JSON document: plain json.loads fails, and load_logged_json's fragment
+    fallback returns ONE chunk (~25 of ~130-156 symbols; 0 before the
+    2026-10-21 fenced-JSON fix). Every reader that rebuilt tech ratings
+    from the log — quarterly digest, thesis-health trajectory, missed-ops —
+    was therefore blind to ~80% of the universe.
+
+    Splits on the chunk headers, parses each segment independently (fenced
+    or bare JSON), normalizes via tech_analyses_from_data and concatenates
+    in chunk order. A symbol seen in more than one segment keeps its LAST
+    rating (mirrors the live ``merged.update`` in analyze_batch). Rows
+    without headers fall back to a single-document parse. A segment that
+    does not parse is skipped (its symbols simply have no rating that day);
+    never raises — returns [] when nothing parses.
+    """
+    if not text:
+        return []
+    headers = list(_TECH_CHUNK_HEADER_RE.finditer(text))
+    if headers:
+        segments = [
+            text[m.end():(headers[i + 1].start() if i + 1 < len(headers) else len(text))]
+            for i, m in enumerate(headers)
+        ]
+    else:
+        segments = [text]
+    out: list[dict] = []
+    index_by_symbol: dict[str, int] = {}
+    for seg in segments:
+        seg = seg.strip()
+        if not seg:
+            continue
+        try:
+            data = load_logged_json(seg)
+        except (json.JSONDecodeError, TypeError):
+            logger.debug("tech log segment failed to parse: %s", seg[:120])
+            continue
+        for analysis in tech_analyses_from_data(data):
+            sym = str(analysis.get("symbol") or "").strip().upper()
+            if sym and sym in index_by_symbol:
+                out[index_by_symbol[sym]] = analysis
+                continue
+            if sym:
+                index_by_symbol[sym] = len(out)
+            out.append(analysis)
+    return out
+
 def _anthropic_final_message(client, **params):
     """Stream one Messages request and return the accumulated final Message."""
     with client.messages.stream(**params) as stream:
