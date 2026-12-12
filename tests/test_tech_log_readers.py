@@ -151,8 +151,10 @@ def test_quarterly_digest_counts_every_chunk_and_neutral(tmp_path):
     assert tech["n_strong_buy"] == 1
     assert tech["n_sell"] == 2
     assert tech["n_neutral"] == n - 6
-    # Agent never emits "hold": n_hold carries neutral so it is not a fake 0.
-    assert tech["n_hold"] == n - 6
+    # Agent never emits "hold": no n_hold key at all — neither a fake 0
+    # (reads as a silent agent) nor a neutral alias (double-renders the
+    # same ratings in the reflector's activity line).
+    assert "n_hold" not in tech
     assert tech["distinct_symbols_with_buy_call"] == 4
 
 
@@ -214,11 +216,42 @@ def test_pm_counter_reads_targets_shape():
     assert pm == {
         "n_sessions": 2,
         "n_targets_total": 3,
-        "n_open_or_add_targets": 2,
-        "n_exit_targets": 1,
+        "n_positive_weight_targets": 2,
+        "n_zero_weight_targets": 1,
+        "n_unparsed_weight_targets": 0,
         "n_decisions_total": 3,
-        "n_buy_decisions": 2,
     }
+    # weight > 0 can be an add, a trim or a restated hold on a held name:
+    # it must not be surfaced as a BUY count.
+    assert "n_buy_decisions" not in pm
+
+
+def test_pm_counter_buckets_sum_to_total_with_unparsed_weight():
+    rows = [
+        {"timestamp": "2026-12-10 14:40:00", "full_response": _fenced({
+            "portfolio_view": "x", "reasoning_chain": {},
+            "targets": [
+                {"symbol": "MA", "target_weight_pct": 5.0},
+                {"symbol": "V", "target_weight_pct": "five"},
+                {"symbol": "CCJ", "target_weight_pct": 0},
+            ],
+        })},
+    ]
+    pm = _count_pm_signals(_db_mock({"portfolio_manager": rows}),
+                           date(2026, 10, 1), date(2026, 12, 31))
+    assert pm["n_unparsed_weight_targets"] == 1
+    assert (pm["n_positive_weight_targets"] + pm["n_zero_weight_targets"]
+            + pm["n_unparsed_weight_targets"]) == pm["n_targets_total"] == 3
+
+
+def test_tech_activity_line_does_not_double_render_neutral(tmp_path):
+    from src.agents.meta_reflector import _fmt_agent_activity
+    db = _db_with_tech_rows(tmp_path, [_multi_chunk_log()])
+    today = date.today()
+    tech = _count_tech_signals(db, today - timedelta(days=30), today + timedelta(days=1))
+    line = _fmt_agent_activity({"tech_analyst": tech})
+    assert f"n_neutral={len(_ALL_SYMBOLS) - 6}" in line
+    assert "n_hold" not in line
 
 
 def test_pm_counter_keeps_legacy_decisions_rows():

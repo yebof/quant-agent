@@ -718,12 +718,16 @@ def _agent_signal_activity(
 
     Fields per agent:
       - tech_analyst:    n_sessions, n_ratings_total, n_strong_buy, n_buy,
-                         n_neutral, n_hold (= neutral + legacy hold), n_sell
+                         n_neutral, n_sell (n_hold only when legacy
+                         ``hold`` rows exist — the agent emits ``neutral``)
       - news_analyst:    n_high_conviction_state_changes, n_low_sentiment_reports
       - macro_analyst:   n_regime_shifts, distribution_by_regime
       - earnings_analyst: n_bullish, n_bearish, n_mixed
-      - portfolio_manager: n_sessions, n_targets_total, n_open_or_add_targets,
-                           n_exit_targets, n_decisions_total, n_buy_decisions
+      - portfolio_manager: n_sessions, n_targets_total,
+                           n_positive_weight_targets (NOT a BUY count),
+                           n_zero_weight_targets, n_unparsed_weight_targets,
+                           n_decisions_total (+ n_buy_decisions only when
+                           legacy ``decisions`` rows exist)
       - risk_manager:    n_approved, n_rejected, n_scale_down
     """
     return {
@@ -785,9 +789,10 @@ def _count_tech_signals(
     (the single-document parse saw ~25 of ~130-156 ratings per row, 0
     before 2026-10-21 — Q3's "tech emitted 0 ratings" blindspot was this).
     The agent's no-action rating is ``neutral`` (TechAnalysisResult has no
-    ``hold``): it is reported as ``n_neutral``, and ``n_hold`` keeps its
-    old key for compatibility as neutral + any legacy ``hold`` rows, so the
-    reflector never reads a structural zero there.
+    ``hold``): it is reported as ``n_neutral``. ``n_hold`` is emitted only
+    when legacy ``hold`` rows exist — a structural ``n_hold=0`` read like a
+    silent agent, and aliasing it to neutral rendered the same ratings
+    twice (``n_neutral=6784, n_hold=6784``) against n_ratings_total=6908.
     """
     counts: Counter = Counter()
     distinct_syms_buy: set[str] = set()
@@ -806,17 +811,19 @@ def _count_tech_signals(
             sym = str(a.get("symbol") or "").strip().upper()
             if sym and rating in ("buy", "strong_buy"):
                 distinct_syms_buy.add(sym)
-    return {
+    out = {
         "n_sessions": n_sessions,
         "n_ratings_total": sum(counts.values()),
         "n_strong_buy": counts.get("strong_buy", 0),
         "n_buy": counts.get("buy", 0),
         "n_neutral": counts.get("neutral", 0),
-        "n_hold": counts.get("neutral", 0) + counts.get("hold", 0),
         "n_sell": counts.get("sell", 0),
         "n_strong_sell": counts.get("strong_sell", 0),
         "distinct_symbols_with_buy_call": len(distinct_syms_buy),
     }
+    if counts.get("hold", 0):
+        out["n_hold"] = counts["hold"]  # legacy rows only
+    return out
 
 
 # agent_logs.agent_name values the news / earnings agents actually write.
@@ -943,15 +950,22 @@ def _count_pm_signals(
     target-weight redesign; the old ``decisions`` key is gone, so counting
     only it reported n_decisions_total = n_buy_decisions = 0 every quarter
     (Q3's "PM activity instrumentation is inconsistent" blindspot). Each
-    target is one decision: ``target_weight_pct > 0`` opens or adds (the
-    BUY side — current holdings are not in the logged row, so new opens
-    and adds are not separated), ``== 0`` closes. Legacy rows that still
-    carry ``decisions`` are counted too.
+    target is one decision. ``target_weight_pct > 0`` is NOT a buy: on a
+    held symbol it is an add, a trim (weight below current) or a restated
+    hold (portfolio_manager.md, target semantics), and current holdings
+    are not in the logged row, so it is reported under the neutral name
+    ``n_positive_weight_targets`` (Q3: 225 such targets vs 87 BUY fills —
+    labelling them "buy decisions" invites a false "most buys were
+    blocked" learning). ``== 0`` closes; an unparseable weight is counted
+    in ``n_unparsed_weight_targets`` so the buckets sum to the total.
+    ``n_buy_decisions`` is emitted only from legacy ``decisions`` rows,
+    where ``action == "BUY"`` really is a buy.
     """
     n_sessions = 0
     n_targets_total = 0
-    n_open_or_add_targets = 0
-    n_exit_targets = 0
+    n_positive_weight_targets = 0
+    n_zero_weight_targets = 0
+    n_unparsed_weight_targets = 0
     n_legacy_decisions = 0
     n_legacy_buy_decisions = 0
     for _, data in _iter_agent_logs_in_window(
@@ -969,11 +983,12 @@ def _count_pm_signals(
                 try:
                     weight = float(t.get("target_weight_pct") or 0.0)
                 except (TypeError, ValueError):
+                    n_unparsed_weight_targets += 1
                     continue
                 if weight > 0:
-                    n_open_or_add_targets += 1
+                    n_positive_weight_targets += 1
                 else:
-                    n_exit_targets += 1
+                    n_zero_weight_targets += 1
         decisions = data.get("decisions") or []
         if isinstance(decisions, list):
             n_legacy_decisions += len(decisions)
@@ -981,15 +996,17 @@ def _count_pm_signals(
                 1 for d in decisions
                 if isinstance(d, dict) and d.get("action") == "BUY"
             )
-    return {
+    out = {
         "n_sessions": n_sessions,
         "n_targets_total": n_targets_total,
-        "n_open_or_add_targets": n_open_or_add_targets,
-        "n_exit_targets": n_exit_targets,
-        # Back-compat keys, now derived from targets (+ legacy decisions).
+        "n_positive_weight_targets": n_positive_weight_targets,
+        "n_zero_weight_targets": n_zero_weight_targets,
+        "n_unparsed_weight_targets": n_unparsed_weight_targets,
         "n_decisions_total": n_targets_total + n_legacy_decisions,
-        "n_buy_decisions": n_open_or_add_targets + n_legacy_buy_decisions,
     }
+    if n_legacy_decisions:
+        out["n_buy_decisions"] = n_legacy_buy_decisions
+    return out
 
 
 def _count_rm_signals(
