@@ -30,6 +30,11 @@ RSS_FEEDS = {
 
 USER_AGENT = "Mozilla/5.0 (quant-agent/0.1)"
 FETCH_TIMEOUT = 10
+# A feed whose newest entry is older than this is frozen, not quiet
+# (MarketWatch Markets answered 200 with a 2025-07 snapshot for months).
+# Quiet-but-alive feeds (Fed press releases, NPR/CNBC Economy) routinely
+# have 0 items inside a 24h window; they post well within two weeks.
+FEED_STALE_DAYS = 14
 
 # Prompt item cap for the general-news block. A normal 24h run carries
 # ~56-72 items (2026-04..12 snapshots); the old flat 50 dropped the oldest
@@ -56,15 +61,15 @@ ALPACA_NEWS_MAX_TAGS = 4
 # Tickers that are ordinary English words / common acronyms. A bare
 # uppercase hit on these is not evidence the company is in the news
 # ("NOW", "COST", "LOW", "SO", BBC's "MP" = Member of Parliament, "BA" =
-# British Airways, "LNG" the commodity, "RTX" the Nvidia GPU line, "AMT"
-# the tax, "CRM"/"EMR" the software categories, "HD" the resolution, "GE
-# Vernova" ≠ GE). They count only in an explicit ticker form — cashtag
-# ($NOW), parenthesized (NOW) or exchange-prefixed (NYSE: NOW) — or via a
-# company-name alias below.
+# British Airways, "LNG" the commodity, "DRAM" the memory-chip type, "RTX"
+# the Nvidia GPU line, "AMT" the tax, "CRM"/"EMR" the software categories,
+# "HD" the resolution, "GE Vernova" ≠ GE). They count only in an explicit
+# ticker form — cashtag ($NOW), parenthesized (NOW) or exchange-prefixed
+# (NYSE: NOW) — or via a company-name alias below.
 _AMBIGUOUS_TICKERS = frozenset({
     "NOW", "COST", "SO", "LOW", "NET", "DE", "O", "V", "CAT", "PATH", "MP",
     "SPY", "GE", "MA", "MS", "BA", "HD", "LNG", "RTX", "AMT", "CRM", "EMR",
-    "ON", "IT", "ALL", "A", "KO", "SH", "DIS", "PG", "GD",
+    "ON", "IT", "ALL", "A", "KO", "SH", "DIS", "PG", "GD", "DRAM",
 })
 
 # Company name → ticker aliases (case-sensitive, word-bounded). Headlines
@@ -183,6 +188,14 @@ _NAME_ALIASES: dict[str, tuple[str, ...]] = {
 
 
 @dataclass
+class FeedStatus:
+    """Raw outcome of one feed fetch, before the lookback cutoff."""
+    raw_entries: int = 0
+    newest: datetime | None = None
+    error: str | None = None
+
+
+@dataclass
 class NewsItem:
     title: str
     summary: str
@@ -204,6 +217,11 @@ class NewsDataProvider:
         # Per-feed item count of the most recent fetch_news() (post-cutoff,
         # pre-dedup). 0 = the feed failed or returned nothing fresh.
         self.last_feed_counts: dict[str, int] = {}
+        # Per-feed raw status of the most recent fetch_news(): fetch error,
+        # entry count and newest entry time before the cutoff. Separates a
+        # dead / frozen feed from one that is merely quiet today.
+        self.last_feed_status: dict[str, FeedStatus] = {}
+        self._feed_status: dict[str, FeedStatus] = {}
         self._alpaca_api_key = alpaca_api_key or None
         self._alpaca_secret_key = alpaca_secret_key or None
         self._alpaca_news_client = None
@@ -242,6 +260,7 @@ class NewsDataProvider:
         all_items: list[NewsItem] = []
         feed_counts: dict[str, int] = {}
 
+        self._feed_status = {}
         for source_name, url in self.feeds.items():
             try:
                 items = self._fetch_feed(source_name, url, cutoff)
@@ -250,8 +269,10 @@ class NewsDataProvider:
             except Exception as e:
                 logger.warning("Failed to fetch %s: %s", source_name, e)
                 feed_counts[source_name] = 0
+                self._feed_status[source_name] = FeedStatus(error=str(e) or type(e).__name__)
         self.last_feed_counts = feed_counts
-        self._log_feed_health(feed_counts)
+        self.last_feed_status = dict(self._feed_status)
+        self._log_feed_health(feed_counts, self.last_feed_status)
 
         # Deduplicate by title similarity and sort by time (newest first)
         deduped = self._deduplicate(all_items)
@@ -262,19 +283,48 @@ class NewsDataProvider:
         return deduped
 
     @staticmethod
-    def _log_feed_health(feed_counts: dict[str, int]) -> None:
-        """One WARNING per run naming every feed that contributed 0 items.
+    def _log_feed_health(feed_counts: dict[str, int],
+                         feed_status: dict[str, FeedStatus] | None = None) -> None:
+        """One WARNING per run naming every dead or frozen feed.
 
         Before 2026-12 a dead feed only produced a per-fetch "fetch failed"
         line, and a feed that answers 200 with nothing fresh (MarketWatch
         Markets, frozen since 2025-07) produced nothing at all — three of
         nine feeds were dead for eight months without anyone noticing.
+
+        Dead = fetch / parse failed or 0 raw entries; frozen = newest entry
+        older than FEED_STALE_DAYS. A live feed with nothing inside the
+        lookback window (Fed press releases on most days) is only quiet:
+        INFO, so the WARNING stays a real dead-feed signal instead of
+        firing every session.
         """
-        empty = sorted(name for name, n in feed_counts.items() if n <= 0)
-        if empty:
+        feed_status = feed_status or {}
+        stale_before = datetime.now(timezone.utc) - timedelta(days=FEED_STALE_DAYS)
+        dead: list[str] = []
+        quiet: list[str] = []
+        for name in sorted(feed_counts):
+            if feed_counts[name] > 0:
+                continue
+            st = feed_status.get(name)
+            if st is None:
+                quiet.append(name)          # no raw status (e.g. stubbed)
+            elif st.error:
+                dead.append(f"{name} (error: {st.error[:80]})")
+            elif st.raw_entries == 0:
+                dead.append(f"{name} (no entries)")
+            elif st.newest is not None and st.newest < stale_before:
+                dead.append(f"{name} (newest entry {st.newest.date().isoformat()})")
+            else:
+                quiet.append(name)
+        if dead:
             logger.warning(
-                "News feed health: %d of %d feeds returned 0 items this run: %s",
-                len(empty), len(feed_counts), ", ".join(empty),
+                "News feed health: %d of %d feeds dead or frozen this run: %s",
+                len(dead), len(feed_counts), "; ".join(dead),
+            )
+        if quiet:
+            logger.info(
+                "News feeds with no items inside the lookback window: %s",
+                ", ".join(quiet),
             )
 
     def _fetch_feed(self, source_name: str, url: str, cutoff: datetime) -> list[NewsItem]:
@@ -285,17 +335,24 @@ class NewsDataProvider:
                 raw = resp.read()
         except Exception as e:
             logger.warning("Feed %s fetch failed: %s", source_name, e)
+            self._feed_status[source_name] = FeedStatus(error=str(e) or type(e).__name__)
             return []
 
         feed = feedparser.parse(raw)
 
         if feed.bozo and not feed.entries:
             logger.warning("Feed %s returned no entries: %s", source_name, feed.bozo_exception)
+            self._feed_status[source_name] = FeedStatus(
+                error=f"unparseable: {feed.bozo_exception}")
             return []
 
+        status = FeedStatus(raw_entries=len(feed.entries))
+        self._feed_status[source_name] = status
         items = []
         for entry in feed.entries:
             published = self._parse_date(entry)
+            if published and (status.newest is None or published > status.newest):
+                status.newest = published
             if published and published < cutoff:
                 continue
 

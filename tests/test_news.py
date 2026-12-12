@@ -687,30 +687,89 @@ def test_format_for_prompt_trims_per_source_not_oldest_overall():
     assert text.index("BBC story 0") < text.index("Fed release 0")
 
 
-def test_fetch_news_logs_one_feed_health_warning(caplog):
+def _rss(*ages_hours):
+    """RSS 2.0 bytes with one item per age (hours before now)."""
+    from datetime import timedelta
+    from email.utils import format_datetime
+    now = datetime.now(timezone.utc)
+    items = "".join(
+        f"<item><title>Story {i}</title><link>http://x/{i}</link>"
+        f"<pubDate>{format_datetime(now - timedelta(hours=h))}</pubDate></item>"
+        for i, h in enumerate(ages_hours)
+    )
+    return (f'<?xml version="1.0"?><rss version="2.0"><channel><title>t</title>'
+            f"{items}</channel></rss>").encode()
+
+
+def _fake_urlopen(bodies):
+    def _open(req, timeout=None):
+        body = bodies[req.full_url]
+        if isinstance(body, Exception):
+            raise body
+        resp = MagicMock()
+        resp.read.return_value = body
+        resp.__enter__.return_value = resp
+        return resp
+    return _open
+
+
+def test_fetch_news_feed_health_warns_only_dead_or_frozen(caplog):
+    """WARNING names failed, empty and frozen feeds; a live feed that just
+    had nothing in the window (Fed press releases most days) is INFO only —
+    otherwise the warning fires every session and stops meaning anything."""
     import logging
-    feeds = {"Good": "http://good", "Dead": "http://dead", "Frozen": "http://frozen"}
+    bodies = {
+        "http://good": _rss(1, 30),
+        "http://dead": RuntimeError("HTTP 404"),
+        "http://empty": _rss(),
+        "http://frozen": _rss(24 * 150, 24 * 160),
+        "http://quiet": _rss(24 * 3, 24 * 6),
+    }
+    feeds = {name.capitalize(): f"http://{name}" for name in
+             ("good", "dead", "empty", "frozen", "quiet")}
     p = NewsDataProvider(feeds=feeds)
+    with patch("src.data.news.urlopen", side_effect=_fake_urlopen(bodies)), \
+            caplog.at_level(logging.INFO, logger="src.data.news"):
+        items = p.fetch_news(lookback_hours_override=24)
 
-    def _fake(source, url, cutoff):
-        if source == "Good":
-            return [_item("Markets rally", source="Good")]
-        if source == "Dead":
-            raise RuntimeError("HTTP 404")
-        return []
+    assert [i.title for i in items] == ["Story 0"]
+    assert p.last_feed_counts == {"Good": 1, "Dead": 0, "Empty": 0, "Frozen": 0, "Quiet": 0}
+    assert p.last_feed_status["Quiet"].raw_entries == 2
+    assert p.last_feed_status["Dead"].error
 
-    with patch.object(p, "_fetch_feed", side_effect=_fake), \
+    warns = [r.getMessage() for r in caplog.records
+             if r.levelno == logging.WARNING and "News feed health" in r.getMessage()]
+    assert len(warns) == 1
+    named = warns[0].split(":", 1)[1]
+    for name in ("Dead", "Empty", "Frozen"):
+        assert name in named
+    assert "Quiet" not in named and "Good" not in named
+    infos = [r.getMessage() for r in caplog.records
+             if r.levelno == logging.INFO and "no items inside the lookback" in r.getMessage()]
+    assert len(infos) == 1 and "Quiet" in infos[0]
+
+
+def test_fetch_news_all_quiet_feeds_emit_no_warning(caplog):
+    import logging
+    p = NewsDataProvider(feeds={"Fed": "http://fed"})
+    with patch("src.data.news.urlopen", side_effect=_fake_urlopen({"http://fed": _rss(48)})), \
+            caplog.at_level(logging.WARNING, logger="src.data.news"):
+        assert p.fetch_news(lookback_hours_override=24) == []
+    assert not [r for r in caplog.records if "News feed health" in r.getMessage()]
+
+
+def test_fetch_news_feed_exception_outside_fetch_feed_counts_as_dead(caplog):
+    import logging
+    p = NewsDataProvider(feeds={"Broken": "http://broken"})
+    with patch.object(p, "_fetch_feed", side_effect=RuntimeError("boom")), \
             caplog.at_level(logging.WARNING, logger="src.data.news"):
         p.fetch_news(lookback_hours_override=24)
-    health = [r for r in caplog.records if "News feed health" in r.getMessage()]
-    assert len(health) == 1
-    assert "Dead" in health[0].getMessage() and "Frozen" in health[0].getMessage()
-    assert "Good" not in health[0].getMessage().split(":", 1)[1]
-    assert p.last_feed_counts == {"Good": 1, "Dead": 0, "Frozen": 0}
+    health = [r.getMessage() for r in caplog.records if "News feed health" in r.getMessage()]
+    assert len(health) == 1 and "Broken (error: boom)" in health[0]
 
 
 UNIVERSE = ["NOW", "COST", "LOW", "SO", "SPY", "NET", "MP", "GE", "GEV", "NVDA",
-            "MSFT", "GOOGL", "MU", "AMZN", "TSLA", "META", "PLTR", "BRK-B", "AMD", "LNG"]
+            "MSFT", "GOOGL", "MU", "AMZN", "TSLA", "META", "PLTR", "BRK-B", "AMD", "LNG", "DRAM"]
 
 
 def _tags(title, summary=""):
@@ -729,6 +788,8 @@ def _tags(title, summary=""):
     "Spy agencies warn on chip smuggling",
     "LNG exports hit record as Europe restocks",
     "Net exports widen the deficit",
+    "DRAM prices surge as Samsung cuts output",
+    "Chinese memory maker expands in DRAM",
 ])
 def test_tagger_ignores_english_word_false_positives(title):
     assert _tags(title) == set()
@@ -738,6 +799,8 @@ def test_tagger_counts_explicit_ticker_forms_for_ambiguous_symbols():
     assert _tags("Shares of $NOW jump after earnings") == {"NOW"}
     assert _tags("ServiceNow (NOW) beats on subscriptions") == {"NOW"}
     assert _tags("Costco Wholesale (NASDAQ: COST) raises dividend") == {"COST"}
+    assert _tags("Memory ETF $DRAM extends rally") == {"DRAM"}
+    assert _tags("Memory ETF (DRAM) sees record inflows") == {"DRAM"}
 
 
 def test_tagger_name_aliases_and_bare_tickers():
