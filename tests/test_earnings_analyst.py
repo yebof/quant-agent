@@ -95,7 +95,9 @@ def test_extract_text_compresses_standard_10q(tmp_path):
     {"Cover page filler filler filler. " * 400}
     <h2>CONDENSED CONSOLIDATED STATEMENTS OF OPERATIONS</h2>
     <p>Net sales: Products $113,743 Services $26,340. Total $140,083.
-    Operating income $42,832. Diluted EPS $2.40. {filler}</p>
+    Cost of sales 66,025 63,910. Gross margin 74,058 66,825.
+    Research and development 8,268 7,696. Operating income $42,832.
+    Net income $36,330 $33,916. Diluted EPS $2.40. {filler}</p>
     <h2>Item 2. Management's Discussion and Analysis of Financial Condition</h2>
     <p>Products revenue grew 8% YoY driven by iPhone. Services grew 14%.
     Gross margin expanded 120bps to 46.9%. Guidance implies mid-single-digit
@@ -341,3 +343,137 @@ def test_save_analysis_cleans_tmp_on_rename_failure(agent, report, tmp_path, mon
     assert final_path.with_suffix(final_path.suffix + ".tmp").exists() is False, (
         "tmp file must be cleaned up on failure; leftover tmp would confuse next run"
     )
+
+
+# --- 2026-12 audit: TOC-landed sections (real iXBRL 10-Q fixtures) --------
+#
+# Fixtures are the cleaned text of real 10-Qs from data/earnings/, one
+# <div> per text line (gzip) — `_extract_text` sees exactly the same text it
+# saw on the original filing. In all three the pre-fix extractor fed the LLM
+# table-of-contents fragments (0 financial numerics) for financials + MD&A.
+
+import gzip as _gzip
+import re as _re
+from pathlib import Path as _Path
+
+_FIXTURES = _Path(__file__).parent / "fixtures" / "earnings"
+_NUM_RE = _re.compile(r"\$[\d,]+(?:\.\d+)?|\d{1,3}(?:,\d{3})+|\(\d{1,3}(?:,\d{3})*\)")
+
+
+def _sections(out: str) -> dict[str, str]:
+    parts = _re.split(r"(=== [A-Z ]+ ===)", out)
+    return {parts[i].strip("= ").strip(): parts[i + 1] for i in range(1, len(parts), 2)}
+
+
+_FIXTURE_OUT: dict[str, str] = {}
+
+
+def _extract_fixture(tmp_path, name: str) -> str:
+    """Parse each (large) fixture once per test session."""
+    if name not in _FIXTURE_OUT:
+        from src.data.earnings import EarningsDataProvider
+        html_path = tmp_path / name.replace(".gz", "")
+        html_path.write_bytes(_gzip.decompress((_FIXTURES / name).read_bytes()))
+        p = EarningsDataProvider(data_dir=str(tmp_path / "earnings"))
+        _FIXTURE_OUT[name] = p._extract_text(str(html_path))
+    return _FIXTURE_OUT[name]
+
+
+@pytest.mark.parametrize("name,revenue_marker", [
+    ("MA_10-Q_2026-10-29.html.gz", "Net Revenue"),
+    ("MRVL_10-Q_2026-12-01.html.gz", "Net revenue"),
+    ("TJX_10-Q_2026-12-01.html.gz", "Net sales"),
+])
+def test_extract_text_real_10q_financials_are_statements_not_toc(tmp_path, name, revenue_marker):
+    out = _extract_fixture(tmp_path, name)
+    secs = _sections(out)
+    fin = secs["FINANCIAL STATEMENTS"]
+    # Real income statement: dozens of figures and the revenue line.
+    assert len(_NUM_RE.findall(fin)) >= 50
+    assert revenue_marker in fin
+    # MD&A is the real narrative, not a TOC line + page number.
+    mdna = secs["MDNA"]
+    assert len(mdna) > 5000
+    assert not _re.match(r"\s*and analysis of financial condition and results of operations\s*\n\d+\n",
+                         mdna, _re.I)
+
+
+def test_extract_text_mrvl_picks_statement_over_adjacent_toc_entry(tmp_path):
+    """MRVL's TOC entry sits ~2.7K chars before the real statement, so a
+    plain 'numerics in the next 3K chars' ranking favoured the TOC. The
+    body validation must still land on the statement."""
+    out = _extract_fixture(tmp_path, "MRVL_10-Q_2026-12-01.html.gz")
+    fin = _sections(out)["FINANCIAL STATEMENTS"]
+    assert fin.lstrip().startswith("(In millions, except per share amounts)")
+
+
+def test_extract_text_ma_mdna_survives_running_page_headers(tmp_path):
+    """MA repeats 'PART I / ITEM 2. MANAGEMENT'S DISCUSSION ...' on every
+    page; those running headers must not cut MD&A at the first page break."""
+    out = _extract_fixture(tmp_path, "MA_10-Q_2026-10-29.html.gz")
+    mdna = _sections(out)["MDNA"]
+    assert "[... section truncated ...]" in mdna     # ran past the 12K cap
+
+
+def test_extract_key_sections_rejects_toc_only_financials(tmp_path):
+    from src.data.earnings import EarningsDataProvider
+    toc = (
+        "Index to consolidated financial statements\n"
+        "Consolidated Statements of Operations\n3\n"
+        "Consolidated Balance Sheets\n4\n"
+        "Consolidated Statements of Cash Flows\n5\n"
+    )
+    p = EarningsDataProvider(data_dir=str(tmp_path / "earnings"))
+    assert "financial_statements" not in p._extract_key_sections(toc + "x " * 200)
+
+
+def test_extract_text_toc_financials_use_dense_region_and_keep_mdna(tmp_path):
+    """Per-section fallback: the only 'Statements of Operations' heading is
+    a TOC entry, but MD&A is a real section. Output keeps the structured
+    MD&A AND substitutes the dense numeric region for the financials —
+    neither the TOC fragment nor the MD&A-less 30k whole-document slice."""
+    from src.data.earnings import EarningsDataProvider
+    filler = "Cover page and forward-looking statement boilerplate. " * 300
+    table = "".join(
+        f"Line item {i} $1{i:02d},{i:03d} $9{i:02d},{i:03d} (1,{i:03d})\n" for i in range(60)
+    )
+    html = (
+        "<html><body>\n"
+        "<div>Table of Contents</div>\n"
+        "<div>Consolidated Statements of Operations</div><div>3</div>\n"
+        "<div>Item 2.</div><div>Management's Discussion and Analysis</div><div>20</div>\n"
+        "<div>Item 3.</div><div>Quantitative and Qualitative Disclosures</div><div>30</div>\n"
+        f"<div>{filler}</div>\n"
+        f"<div>{table}</div>\n"
+        "<div>Item 2. Management's Discussion and Analysis of Financial Condition</div>\n"
+        + "<div>Revenue grew 21% on cloud ARR of $2.1 billion; guidance raised. "
+        + ("Segment commentary continues here. " * 120) + "</div>\n"
+        "<div>Item 3. Quantitative and Qualitative Disclosures</div>\n"
+        "<div>Market risk is unchanged.</div>\n"
+        "</body></html>"
+    )
+    html_path = tmp_path / "toc_fin.html"
+    html_path.write_text(html)
+    p = EarningsDataProvider(data_dir=str(tmp_path / "earnings"))
+    out = p._extract_text(str(html_path), max_chars=30000)
+    secs = _sections(out)
+    assert "FINANCIAL STATEMENTS" in secs and "MDNA" in secs
+    assert "$100,000" in secs["FINANCIAL STATEMENTS"]
+    assert "cloud ARR" in secs["MDNA"]
+
+
+def test_extract_text_long_risk_factors_no_longer_masks_missing_financials(tmp_path):
+    """Pre-fix, the ≥3K structured gate looked only at total length, so a
+    long risk-factors body alone counted as 'structured' and the
+    financial-dense fallback never ran. Without any usable financials (and
+    no MD&A), the whole-document dense slice must be used."""
+    from src.data.earnings import EarningsDataProvider
+    front = "us-gaap:Revenues contextRef dei:DocumentType boilerplate " * 400
+    rich = "Net sales $45,123 Operating income $12,456 Net income $9,876 " * 150
+    risk = "Item 1A. Risk Factors\n" + ("Competition and supply risks are material. " * 150)
+    html_path = tmp_path / "risk_only.html"
+    html_path.write_text(f"<html><body><div>{front}</div><div>{rich}</div><div>{risk}</div></body></html>")
+    p = EarningsDataProvider(data_dir=str(tmp_path / "earnings"))
+    out = p._extract_text(str(html_path), max_chars=10000)
+    assert "=== RISK FACTORS ===" not in out
+    assert "Net sales $45,123" in out
