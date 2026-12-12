@@ -82,10 +82,49 @@ _STATEMENT_CAPTION_RE = re.compile(
     r"(?i)\bunaudited\b|\bin\s+(?:millions|thousands|billions)\b|"
     r"\b(?:months|weeks|quarters?|years?)\s+ended\b"
 )
-# Bare 1-3 digit line = a TOC page reference.
+# Bare 1-3 digit line = a TOC page reference. Only ever applied to whole
+# lines (`_whole_lines`): on a window cut mid-line ("June 28,\n202|5") the
+# `$` would match the end of the slice and read the year stub as a page
+# number.
 _PAGE_NUMBER_LINE_RE = re.compile(r"(?m)^\d{1,3}$")
+# Text before a statement heading on its own line that still makes it a
+# heading ("Item 1.", "UNAUDITED", "Johnson & Johnson and subsidiaries"),
+# as opposed to a prose mention ("… recognized in our consolidated
+# statements of operations …"): short, and not ending in a function word.
+_HEADING_PREFIX_MAX_CHARS = 40
+_HEADING_SUFFIX_MAX_CHARS = 80
+_PROSE_PREFIX_TAIL_RE = re.compile(
+    r"(?i)\b(?:the|our|its|their|in|on|of|to|within|from|into|and|or|"
+    r"related|selected|accompanying)$"
+)
 # Per-section body cap in the structured output.
 _SECTION_MAX_CHARS = 12000
+
+
+def _whole_lines(text: str, start: int, length: int) -> str:
+    """``text[start:start+length]`` minus a trailing partial line, so
+    line-anchored patterns never see a line the window cut in half."""
+    end = start + length
+    if end >= len(text):
+        return text[start:]
+    if text[end] == "\n":
+        return text[start:end]
+    cut = text.rfind("\n", start, end)
+    return text[start:cut] if cut != -1 else ""
+
+
+def _on_own_line(text: str, m: "re.Match[str]") -> bool:
+    """True when a heading match reads as a heading line rather than a
+    mention inside a sentence (see _HEADING_PREFIX_MAX_CHARS)."""
+    line_start = text.rfind("\n", 0, m.start()) + 1
+    line_end = text.find("\n", m.end())
+    if line_end == -1:
+        line_end = len(text)
+    prefix = text[line_start:m.start()].strip()
+    suffix = text[m.end():line_end].strip()
+    return (len(prefix) <= _HEADING_PREFIX_MAX_CHARS
+            and not _PROSE_PREFIX_TAIL_RE.search(prefix)
+            and len(suffix) <= _HEADING_SUFFIX_MAX_CHARS)
 
 
 @dataclass
@@ -602,12 +641,13 @@ class EarningsDataProvider:
         10-Qs fed the LLM a TOC fragment for all three sections). Instead
         each candidate heading is validated on its content:
 
-          - financial_statements: statement headings proper (followed by a
-            caption such as "(Unaudited)" / "(in millions …)" / "Three
-            Months Ended" and no TOC page number) are tried first in
-            document order, then every other candidate by numeric density
-            in the text after it (up to the next same-title heading, ≤3K
-            chars). The first whose (capped) body carries
+          - financial_statements: statement headings proper (on their own
+            line, followed by a caption such as "(Unaudited)" / "(in
+            millions …)" / "Three Months Ended" and no TOC page number) are
+            tried first in document order, then the other own-line
+            headings, then mid-sentence prose mentions — each of the last
+            two by numeric density in the text after it (up to the next
+            same-title heading, ≤3K chars). The first whose (capped) body carries
             ≥ _MIN_FIN_NUMERIC_TOKENS numerics wins. None → the section is
             omitted and `_extract_text` substitutes the dense region.
           - mdna / risk_factors: candidates whose heading is followed by
@@ -701,20 +741,27 @@ class EarningsDataProvider:
                     later = [o.start() for o in _all if o.start() > m.end()]
                     end = min([m.end() + _FIN_DENSITY_WINDOW] + later)
                     return len(_FIN_NUMERIC_RE.findall(text[m.end():end]))
-                # Tier 1 (document order): a statement heading proper —
-                # followed within 300 chars by a statement caption
-                # ("(Unaudited)", "(in millions …)", "Three Months Ended")
-                # and no TOC page-number line. Tier 2: every candidate by
-                # numeric density (catches unusual captions).
+                # Tier 1 (document order): a statement heading proper — on
+                # its own line, followed within 300 chars by a statement
+                # caption ("(Unaudited)", "(in millions …)", "Three Months
+                # Ended") and no TOC page-number line. Tier 2: other
+                # own-line headings by numeric density (unusual captions).
+                # Tier 3: prose mentions ("… included in the Consolidated
+                # Statements of Operations for …") by density — notes
+                # tables are dense too, so they only win when nothing that
+                # looks like a heading validates.
                 def _is_statement_heading(m):
                     head = text[m.end():m.end() + 300]
                     return (bool(_STATEMENT_CAPTION_RE.search(head))
-                            and not _PAGE_NUMBER_LINE_RE.search(head[:200]))
-                tier1 = [m for m in matches if _is_statement_heading(m)]
-                ranked = tier1 + sorted(
-                    (m for m in matches if m not in tier1),
-                    key=lambda m: -_density(m),  # stable
-                )
+                            and not _PAGE_NUMBER_LINE_RE.search(
+                                _whole_lines(text, m.end(), 200)))
+                own_line = [m for m in matches if _on_own_line(text, m)]
+                tier1 = [m for m in own_line if _is_statement_heading(m)]
+                tier2 = sorted((m for m in own_line if m not in tier1),
+                               key=lambda m: -_density(m))  # stable
+                tier3 = sorted((m for m in matches if m not in own_line),
+                               key=lambda m: -_density(m))
+                ranked = tier1 + tier2 + tier3
                 for m in ranked:
                     body = _body_from(m, same_starts)
                     # Validate what will actually be sent (the capped head),
@@ -734,7 +781,7 @@ class EarningsDataProvider:
                 # of bare page-number lines. Only skipped when a later
                 # candidate exists, so the last heading is never lost.
                 if idx < len(matches) - 1:
-                    head = text[m.end():m.end() + 300]
+                    head = _whole_lines(text, m.end(), 300)
                     if len(_PAGE_NUMBER_LINE_RE.findall(head)) >= 3:
                         continue
                 body = _body_from(m, same_starts)

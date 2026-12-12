@@ -477,3 +477,115 @@ def test_extract_text_long_risk_factors_no_longer_masks_missing_financials(tmp_p
     out = p._extract_text(str(html_path), max_chars=10000)
     assert "=== RISK FACTORS ===" not in out
     assert "Net sales $45,123" in out
+
+
+# --- review fix: window-cut page numbers + prose mentions (AAPL 10-Q shape) --
+
+def _aapl_like_10q_text() -> str:
+    """Trimmed shape of AAPL's 10-Q (2026-07-31): the statement heading's
+    300-char caption window ends mid-year ('June 28,\\n202|5'), and a notes
+    paragraph later mentions the statement mid-sentence right before a
+    small 'Three Months Ended' table."""
+    dates = "Three Months Ended\nNine Months Ended\nJune 27,\n2026\nJune 28,\n2025\nJune 27,\n2026\nJune 28,\n2025\n"
+    statement = (
+        "CONDENSED CONSOLIDATED STATEMENTS OF OPERATIONS (Unaudited)\n"
+        "(In millions, except number of shares, which are reflected in thousands, and per-share amounts)\n"
+        + dates
+        + "Net sales:\nProducts\n$\n78,678\n$\n66,613\n$\n272,629\n$\n233,287\n"
+        "Services\n30,739\n27,423\n91,728\n80,408\n"
+        "Total net sales\n109,417\n94,036\n364,357\n313,695\n"
+        "Total cost of sales\n54,647\n50,318\n185,575\n166,835\n"
+        "Gross margin\n54,770\n43,718\n178,782\n146,860\n"
+    )
+    notes = (
+        "Note 10 – Share-Based Compensation\n"
+        "The following table shows share-based compensation expense and the related income tax "
+        "benefit included in the Condensed Consolidated Statements of Operations for the three- "
+        "and nine-month periods ended June 27, 2026 and June 28, 2025 (in millions):\n"
+        + dates
+        + "Share-based compensation expense\n$\n3,401\n$\n3,168\n$\n10,523\n$\n9,680\n"
+        "Income tax benefit\n$\n(1,122)\n$\n(795)\n$\n(3,210)\n$\n(2,544)\n"
+        "Share-based compensation expense, net of tax\n$\n2,279\n$\n2,373\n$\n7,313\n$\n7,136\n"
+    )
+    return ("Apple Inc.\nFORM 10-Q\n" + "Cover page boilerplate.\n" * 40
+            + "PART I — FINANCIAL INFORMATION\nItem 1.\nFinancial Statements\n"
+            + statement + "Notes to Condensed Consolidated Financial Statements\n"
+            + "Narrative note text.\n" * 30 + notes)
+
+
+def test_statement_heading_survives_window_cut_mid_year(tmp_path):
+    """The 200-char page-number window used to end on 'June 28,\\n202'; the
+    `$` anchor matched the slice end, '202' read as a TOC page number, the
+    real heading dropped out of tier 1 and the share-based-comp note won."""
+    from src.data.earnings import (
+        EarningsDataProvider, _PAGE_NUMBER_LINE_RE, _whole_lines,
+    )
+    text = _aapl_like_10q_text()
+    heading = text.index("CONDENSED CONSOLIDATED STATEMENTS OF OPERATIONS")
+    end = heading + len("CONDENSED CONSOLIDATED STATEMENTS OF OPERATIONS")
+    # Precondition: the raw 200-char slice really is cut inside a year.
+    assert _PAGE_NUMBER_LINE_RE.search(text[end:end + 200])
+    assert not _PAGE_NUMBER_LINE_RE.search(_whole_lines(text, end, 200))
+
+    p = EarningsDataProvider(data_dir=str(tmp_path / "earnings"))
+    fin = p._extract_key_sections(text)["financial_statements"]
+    assert fin.startswith("(Unaudited)\n(In millions")
+    assert "Total net sales" in fin
+
+
+def test_prose_mention_never_outranks_a_heading_line(tmp_path):
+    """Even when the heading has no caption at all (tier 2), a mid-sentence
+    mention followed by a dense notes table must not win."""
+    from src.data.earnings import EarningsDataProvider
+    text = _aapl_like_10q_text().replace(
+        "CONDENSED CONSOLIDATED STATEMENTS OF OPERATIONS (Unaudited)\n"
+        "(In millions, except number of shares, which are reflected in thousands, and per-share amounts)\n"
+        "Three Months Ended\nNine Months Ended\n",
+        "CONDENSED CONSOLIDATED STATEMENTS OF OPERATIONS\n", 1,
+    )
+    p = EarningsDataProvider(data_dir=str(tmp_path / "earnings"))
+    fin = p._extract_key_sections(text)["financial_statements"]
+    assert "Total net sales" in fin
+    assert "Share-based compensation expense" not in fin[:200]
+
+
+def test_prose_mention_still_used_when_no_heading_validates(tmp_path):
+    """Tier 3 keeps the old density fallback: with only a TOC entry and a
+    prose mention, the dense prose-adjacent table beats the TOC."""
+    from src.data.earnings import EarningsDataProvider
+    toc = "Condensed Consolidated Statements of Operations\n3\nBalance Sheets\n4\n"
+    note = ("Lease cost recognized in our consolidated statements of operations is "
+            "summarized as follows (in millions):\n"
+            + "".join(f"Item cost {i}\n1,{i:03d}\n2,{i:03d}\n" for i in range(10)))
+    p = EarningsDataProvider(data_dir=str(tmp_path / "earnings"))
+    text = toc + "filler line\n" * 50 + "Item 5. Other Information\n" + note
+    fin = p._extract_key_sections(text)["financial_statements"]
+    assert fin.startswith("is summarized as follows")
+
+
+@pytest.mark.parametrize("text,length,expected", [
+    ("abc\nJune 28,\n2025\n", 14, "abc\nJune 28,"),   # cut inside '2025'
+    ("abc\nJune 28,\n2025\n", 13, "abc\nJune 28,"),   # window ends on '\n'
+    ("abc\n12\n", 100, "abc\n12\n"),                  # window past the end
+    ("no newline here", 5, ""),                       # one partial line
+])
+def test_whole_lines_drops_trailing_partial_line(text, length, expected):
+    from src.data.earnings import _whole_lines
+    assert _whole_lines(text, 0, length) == expected
+
+
+@pytest.mark.parametrize("line,own", [
+    ("CONDENSED CONSOLIDATED STATEMENTS OF OPERATIONS (Unaudited)", True),
+    ("UNAUDITED CONDENSED CONSOLIDATED STATEMENTS OF INCOME", True),
+    ("Johnson & Johnson and subsidiaries consolidated statements of earnings", True),
+    ("Consolidated Statements of Earnings for the years ended January 31, 2026, 2025 and 2024", True),
+    ("Lease cost recognized in our consolidated statements of operations is summarized as follows (in millions):", False),
+    ("The following tables present the amounts affecting the Unaudited Condensed Consolidated Statements of Income:", False),
+    ("benefit included in the Condensed Consolidated Statements of Operations for the three- and nine-month periods ended June 27, 2026 and June 28, 2025 (in millions):", False),
+])
+def test_on_own_line_separates_headings_from_prose(line, own):
+    import re as _r
+    from src.data.earnings import _on_own_line
+    text = "before\n" + line + "\nafter"
+    m = _r.search(r"(?i)(?:condensed\s+)?consolidated\s+statements?\s+of\s+(?:operations?|income|earnings)", text)
+    assert _on_own_line(text, m) is own
