@@ -416,8 +416,9 @@ class PositionReviewerAgent(BaseAgent):
             tape_note = ""
             if n_tape:
                 tape_note = (
-                    f" — {n_tape} measured from the tape (move since exit vs SPY, "
-                    f"ATR-scaled); evening's own grades: correct {llm_sc.get('correct', 0)} "
+                    f" — {n_tape} measured from the tape (move since exit vs SPY "
+                    f"over 5 trading days, ATR-scaled; exits younger than that use "
+                    f"evening's grade); evening's own grades: correct {llm_sc.get('correct', 0)} "
                     f"/ premature {llm_sc.get('premature', 0)} / wrong {llm_sc.get('wrong', 0)}"
                 )
             grade_section = (

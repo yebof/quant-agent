@@ -948,13 +948,15 @@ class SellGrade(BaseModel):
     # pre-upgrade rows still parse, but the evening prompt now requires
     # LLM to fill it for every new grade it emits.
     thesis_trajectory_at_sell: ThesisTrajectory | None = None
-    # Deterministic tape grade (audit 2026-12 #34), computed in CODE by the
-    # pipeline after parsing — never by the LLM. The rubric lets the thesis
-    # axis override price outright, so the LLM graded 23/23 sells since
-    # July "correct" (incl. names that ran +8.6%); the reviewer's miss-rate
-    # and repeat-offender lists count `tape_grade` when present. Measured
-    # as move since exit minus SPY's move, in ATR units, at t+5 trading
-    # days or the latest available.
+    # Deterministic tape grade (audit 2026-12 #34) — code-owned, never set
+    # by the LLM (evening strips whatever it emits). The rubric lets the
+    # thesis axis override price outright, so the LLM graded 23/23 sells
+    # since July "correct" (incl. names that ran +8.6%). Measured as move
+    # since exit minus SPY's move over the same dates, in ATR units, at
+    # t+5 trading days — which evening (0-2 days after the exit) never
+    # reaches, so `_build_trade_grade_summary` computes it at read time and
+    # these fields normally stay None in storage. A stored value counts
+    # only when tape_horizon_days ≥ 5.
     tape_grade: Literal["correct", "premature", "wrong"] | None = None
     tape_move_vs_spy_pct: float | None = None
     tape_atr_pct: float | None = None

@@ -2288,6 +2288,17 @@ class TradingPipeline:
                 return 0
             sleeves = self._sleeve_symbols()
             known = self.db.known_trade_order_ids(o.get("order_id") for o in orders)
+            # Only ledger rows still missing their broker fill time get an
+            # UPDATE — after the first pass that's ~none, so the sync no
+            # longer issues one locked UPDATE+commit per known order every
+            # session.
+            try:
+                needs_fill_at = self.db.order_ids_missing_fill_at(known)
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("fill_at pre-select failed: %s", exc)
+                needs_fill_at = set()
+            if not isinstance(needs_fill_at, (set, frozenset, list, tuple)):
+                needs_fill_at = set()
             added = 0
             for o in orders:
                 oid = o.get("order_id")
@@ -2295,10 +2306,11 @@ class TradingPipeline:
                 if oid and oid in known:
                     # Already in the ledger: just date it by the broker fill
                     # (rows reconciled before trades.fill_at existed).
-                    try:
-                        self.db.backfill_fill_at(oid, o["filled_at"])
-                    except Exception as exc:  # noqa: BLE001
-                        logger.debug("fill_at backfill failed for %s: %s", oid, exc)
+                    if oid in needs_fill_at:
+                        try:
+                            self.db.backfill_fill_at(oid, o["filled_at"])
+                        except Exception as exc:  # noqa: BLE001
+                            logger.debug("fill_at backfill failed for %s: %s", oid, exc)
                     continue
                 if not oid or not sym or sym in sleeves:
                     continue
@@ -3286,10 +3298,27 @@ class TradingPipeline:
     # Deterministic SELL tape grade (audit 2026-12 #34). Thresholds are in
     # ATR units of the move since exit RELATIVE to SPY: a name that out-ran
     # the index by ≥1.5 ATR after we sold was sold early; ≥3 ATR, wrongly.
+    #
+    # Measured at MATURITY, at read time (`_build_trade_grade_summary`), never
+    # at evening: evening grades a sell 0-2 days after the exit, when there is
+    # no post-exit SPY bar yet — the SPY leg collapsed to 0 and a pure beta
+    # day graded as "premature" (review of the #34 change). So the grade only
+    # exists once both the stock and SPY have ≥ _TAPE_HORIZON_DAYS daily bars
+    # after the sell date, and both legs are marked at the SAME bar date's
+    # close. Younger sells carry no tape grade; the reviewer falls back to
+    # the evening LLM grade for them.
     _TAPE_HORIZON_DAYS = 5
     _TAPE_PREMATURE_ATR = 1.5
     _TAPE_WRONG_ATR = 3.0
     _TAPE_FALLBACK_ATR_PCT = 2.0   # when bars are too short for ATR14
+    # Sells in the reviewer's 14-insight window are up to ~1 month old; the
+    # bars must also cover the 15 pre-exit sessions ATR14 needs.
+    _TAPE_BARS_LOOKBACK_DAYS = 90
+    # Bound the read-time broker calls (one get_bars per distinct symbol).
+    _TAPE_MAX_SYMBOLS = 20
+    # 5 trading days can't have elapsed in fewer calendar days than this —
+    # cheap pre-filter so young sells never trigger a bar fetch.
+    _TAPE_MIN_CALENDAR_AGE_DAYS = 7
 
     @staticmethod
     def _atr_pct(bars, ref_price: float, period: int = 14) -> float | None:
@@ -3305,11 +3334,16 @@ class TradingPipeline:
                 return None
         return sum(trs) / len(trs) / ref_price * 100
 
-    def _compute_sell_tape_grade(self, sell: dict, spy_bars: list) -> dict | None:
-        """Tape grade for one recent SELL row (from
-        _build_recent_sells_for_grading). Measured at t+5 trading days
-        when that much history exists, else at the latest close/quote.
-        None when the inputs are unusable."""
+    def _compute_sell_tape_grade(
+        self, sell: dict, spy_bars: list, bars: list | None = None,
+    ) -> dict | None:
+        """Matured tape grade for one SELL (`symbol`, `sell_date`,
+        `sell_price`). Stock leg: sell fill → close of the t+5 trading-day
+        bar; SPY leg: SPY close on the sell date → SPY close on that SAME
+        t+5 bar date. Returns None — never a partial measurement — when
+        either leg lacks the bars (sell younger than t+5, SPY bar missing
+        for the date, unusable inputs). `bars` = the symbol's daily bars
+        when the caller already has them, else fetched from the broker."""
         from datetime import date as _date
         sym = sell.get("symbol")
         try:
@@ -3319,32 +3353,34 @@ class TradingPipeline:
             return None
         if not sym or sell_px <= 0:
             return None
-        try:
-            bars = self.broker.get_bars(sym, lookback_days=45)
-        except Exception:  # noqa: BLE001
-            bars = []
+        if bars is None:
+            try:
+                bars = self.broker.get_bars(
+                    sym, lookback_days=self._TAPE_BARS_LOOKBACK_DAYS)
+            except Exception:  # noqa: BLE001
+                bars = []
         bars = bars if isinstance(bars, list) else []
         upto = [b for b in bars if getattr(b, "date", None) and b.date <= sell_day]
         after = [b for b in bars if getattr(b, "date", None) and b.date > sell_day]
-        spy_after = [b for b in (spy_bars or []) if getattr(b, "date", None)
-                     and b.date > sell_day]
-        spy_upto = [b for b in (spy_bars or []) if getattr(b, "date", None)
-                    and b.date <= sell_day]
-        horizon = min(len(after), self._TAPE_HORIZON_DAYS)
-        if len(after) >= self._TAPE_HORIZON_DAYS:
-            px_now = float(after[self._TAPE_HORIZON_DAYS - 1].close)
-            spy_now = (float(spy_after[self._TAPE_HORIZON_DAYS - 1].close)
-                       if len(spy_after) >= self._TAPE_HORIZON_DAYS else None)
-        else:
-            px_now = float(sell.get("current_price") or 0) or (
-                float(after[-1].close) if after else 0.0)
-            spy_now = float(spy_after[-1].close) if spy_after else (
-                float(spy_upto[-1].close) if spy_upto else None)
-        if px_now <= 0:
+        if len(after) < self._TAPE_HORIZON_DAYS:
+            return None    # not matured — no grade rather than a partial one
+        t5 = after[self._TAPE_HORIZON_DAYS - 1]
+        spy_by_date = {b.date: b for b in (spy_bars or [])
+                       if getattr(b, "date", None)}
+        spy_t5 = spy_by_date.get(t5.date)
+        spy_upto = [b for d, b in sorted(spy_by_date.items()) if d <= sell_day]
+        if spy_t5 is None or not spy_upto:
+            return None    # no SPY data point → no beta adjustment → no grade
+        try:
+            px_now = float(t5.close)
+            spy_now = float(spy_t5.close)
+            spy_ref = float(spy_upto[-1].close)
+        except (TypeError, ValueError):
+            return None
+        if px_now <= 0 or spy_now <= 0 or spy_ref <= 0:
             return None
         move = (px_now / sell_px - 1) * 100
-        spy_ref = float(spy_upto[-1].close) if spy_upto else None
-        spy_move = ((spy_now / spy_ref - 1) * 100) if (spy_ref and spy_now) else 0.0
+        spy_move = (spy_now / spy_ref - 1) * 100
         rel = move - spy_move
         atr = self._atr_pct(upto, sell_px)
         unit = atr if atr and atr > 0 else self._TAPE_FALLBACK_ATR_PCT
@@ -3358,47 +3394,25 @@ class TradingPipeline:
             "tape_grade": grade,
             "tape_move_vs_spy_pct": round(rel, 2),
             "tape_atr_pct": round(atr, 2) if atr else None,
-            "tape_horizon_days": horizon,
+            "tape_horizon_days": self._TAPE_HORIZON_DAYS,
         }
 
     def _attach_tape_grades(self, sell_grades: list, recent_sells: list) -> list:
-        """Overwrite each SellGrade's tape_* fields with the code-computed
-        values (anything the LLM put there is discarded). Key = (symbol,
-        sell_date), symbol-only fallback. Never raises; a grade that can't
-        be measured keeps tape_grade=None and the reviewer falls back to
-        the LLM grade for it."""
+        """Strip any tape_* values the LLM put on its SellGrades before they
+        are persisted — those fields are code-owned. Evening grades a sell
+        0-2 days after the exit, too early for the t+5 tape measurement,
+        so nothing is computed here: `_build_trade_grade_summary` measures
+        each sell at read time once it has matured. `recent_sells` is kept
+        for call-site symmetry. Never raises."""
         blank = {"tape_grade": None, "tape_move_vs_spy_pct": None,
                  "tape_atr_pct": None, "tape_horizon_days": None}
-        if not sell_grades:
-            return sell_grades
-        by_key: dict = {}
-        by_sym: dict = {}
-        for r in recent_sells or []:
-            if not isinstance(r, dict):
-                continue
-            sym = (r.get("symbol") or "").upper()
-            by_key[(sym, str(r.get("sell_date") or ""))] = r
-            by_sym.setdefault(sym, r)
-        try:
-            spy_bars = self.broker.get_bars("SPY", lookback_days=45)
-        except Exception:  # noqa: BLE001
-            spy_bars = []
-        spy_bars = spy_bars if isinstance(spy_bars, list) else []
         out = []
-        for g in sell_grades:
-            sym = (getattr(g, "symbol", "") or "").upper()
-            row = by_key.get((sym, str(getattr(g, "sell_date", "") or ""))) or by_sym.get(sym)
-            tape = None
-            if row is not None:
-                try:
-                    tape = self._compute_sell_tape_grade(row, spy_bars)
-                except Exception as exc:  # noqa: BLE001
-                    logger.warning("tape grade failed for %s: %s", sym, exc)
+        for g in sell_grades or []:
             try:
-                out.append(g.model_copy(update=tape or blank))
+                out.append(g.model_copy(update=blank))
             except Exception:  # noqa: BLE001
                 out.append(g)
-        return out
+        return out if sell_grades else sell_grades
 
     @staticmethod
     def _backfill_market_relative(buy_grades: list, recent_buys: list) -> list:
@@ -3779,6 +3793,65 @@ class TradingPipeline:
             return v
 
         rows_in_window = rows[:lookback_days]  # newest first from get_recent_insights
+
+        # audit 2026-12 #34 (review fix): the tape grade is measured HERE, at
+        # read time, once a sell has ≥ t+5 post-exit bars for both the stock
+        # and SPY — evening sees each sell only 0-2 days after the exit, too
+        # early to measure it. Bars are fetched lazily, once per symbol, only
+        # for sells old enough to have matured, and capped.
+        from datetime import date as _date, timedelta as _td
+        tape_age_cutoff = et_today() - _td(days=self._TAPE_MIN_CALENDAR_AGE_DAYS)
+        bars_cache: dict[str, list] = {}
+        spy_cache: list = []
+        spy_loaded = [False]
+
+        def _get_bars(sym: str) -> list | None:
+            if sym in bars_cache:
+                return bars_cache[sym]
+            if len(bars_cache) >= self._TAPE_MAX_SYMBOLS:
+                return None
+            try:
+                b = self.broker.get_bars(
+                    sym, lookback_days=self._TAPE_BARS_LOOKBACK_DAYS)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("tape grade: bars for %s failed: %s", sym, exc)
+                b = []
+            bars_cache[sym] = b if isinstance(b, list) else []
+            return bars_cache[sym]
+
+        def _tape_grade_for(g: dict) -> str | None:
+            # A persisted grade counts only if it was measured at maturity.
+            stored = g.get("tape_grade")
+            if stored in sell_counts and (g.get("tape_horizon_days") or 0) >= \
+                    self._TAPE_HORIZON_DAYS:
+                return stored
+            sym = (g.get("symbol") or "").upper()
+            try:
+                sell_day = _date.fromisoformat(str(g.get("sell_date"))[:10])
+            except (TypeError, ValueError):
+                return None
+            if not sym or sell_day > tape_age_cutoff:
+                return None
+            bars = _get_bars(sym)
+            if not bars:
+                return None
+            if not spy_loaded[0]:
+                spy_loaded[0] = True
+                try:
+                    sb = self.broker.get_bars(
+                        "SPY", lookback_days=self._TAPE_BARS_LOOKBACK_DAYS)
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("tape grade: SPY bars failed: %s", exc)
+                    sb = []
+                spy_cache.extend(sb if isinstance(sb, list) else [])
+            if not spy_cache:
+                return None
+            try:
+                tape = self._compute_sell_tape_grade(g, spy_cache, bars=bars)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("tape grade failed for %s: %s", sym, exc)
+                return None
+            return (tape or {}).get("tape_grade")
         # One SELL, one vote. `_build_recent_sells_for_grading` uses a 2-day
         # window with no already-graded filter, so evening re-grades the same
         # trade on 2-3 consecutive nights and each re-grade used to count as an
@@ -3809,10 +3882,10 @@ class TradingPipeline:
                 if llm_grade in llm_sell_counts:
                     llm_sell_counts[llm_grade] += 1
                 # audit 2026-12 #34: the deterministic tape grade (move since
-                # exit vs SPY, in ATR units) drives the miss rate and the
-                # repeat-offender lists; the LLM grade is the fallback for
-                # rows without one (pre-change rows, unmeasurable sells).
-                tape = g.get("tape_grade")
+                # exit vs SPY at t+5 trading days, in ATR units) drives the
+                # miss rate and the repeat-offender lists; the LLM grade is
+                # the fallback for sells not yet matured / unmeasurable.
+                tape = _tape_grade_for(g)
                 if tape in sell_counts:
                     n_tape_graded += 1
                     grade = tape

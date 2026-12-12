@@ -816,6 +816,27 @@ class Database:
                 out.update(r[0] for r in rows)
         return out
 
+    def order_ids_missing_fill_at(self, order_ids) -> set[str]:
+        """Subset of `order_ids` whose trades row is FILLED but has no
+        fill_at yet — the only rows `backfill_fill_at` can change. Lets the
+        per-session stop-exit sync skip the no-op UPDATE+commit for every
+        already-dated order."""
+        ids = [str(i) for i in (order_ids or []) if i]
+        if not ids:
+            return set()
+        out: set[str] = set()
+        with self._lock:
+            for i in range(0, len(ids), 500):
+                chunk = ids[i:i + 500]
+                marks = ",".join("?" * len(chunk))
+                rows = self.conn.execute(
+                    "SELECT broker_order_id FROM trades WHERE broker_order_id "
+                    f"IN ({marks}) AND fill_at IS NULL AND fill_status = 'filled'",
+                    tuple(chunk),
+                ).fetchall()
+                out.update(r[0] for r in rows)
+        return out
+
     def count_broker_stop_exits(self) -> int:
         with self._lock:
             row = self.conn.execute("SELECT COUNT(*) FROM broker_stop_exits").fetchone()

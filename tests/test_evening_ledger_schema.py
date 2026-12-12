@@ -416,7 +416,10 @@ def test_sync_broker_stop_exits_records_only_unlogged_non_sleeve(tmp_path):
     # first run (empty table) sweeps a year; afterwards 95 days
     first_after = p.broker.list_filled_sell_orders.call_args_list[0].args[0]
     assert (datetime.now(timezone.utc) - first_after).days >= 364
-    assert p._sync_broker_stop_exits() == 0      # idempotent
+    # second pass: XLP already dated → no per-order UPDATE issued
+    with patch.object(db, "backfill_fill_at", wraps=db.backfill_fill_at) as bf:
+        assert p._sync_broker_stop_exits() == 0      # idempotent
+    bf.assert_not_called()
     second_after = p.broker.list_filled_sell_orders.call_args_list[1].args[0]
     assert (datetime.now(timezone.utc) - second_after).days == 95
     # broker query failure → 0, no exception
@@ -424,6 +427,17 @@ def test_sync_broker_stop_exits_records_only_unlogged_non_sleeve(tmp_path):
     assert p._sync_broker_stop_exits() == 0
     p.broker.list_filled_sell_orders.side_effect = RuntimeError("boom")
     assert p._sync_broker_stop_exits() == 0
+
+
+def test_order_ids_missing_fill_at_selects_only_filled_undated_rows(tmp_path):
+    db = _db(tmp_path)
+    _add_trade(db, "A", "SELL", 1, 10.0, _ago(3), oid="undated")
+    _add_trade(db, "B", "SELL", 1, 10.0, _ago(3), oid="dated", fill_at=_ago(3))
+    _add_trade(db, "C", "SELL", 1, 10.0, _ago(3), oid="open",
+               fill_status="submitted")
+    assert db.order_ids_missing_fill_at(
+        ["undated", "dated", "open", "absent", None]) == {"undated"}
+    assert db.order_ids_missing_fill_at([]) == set()
 
 
 # ---------------------------------------------------------------------------
@@ -679,70 +693,174 @@ def test_sell_tape_grade_at_t5(t5_close, expected):
     assert tape["tape_atr_pct"] == pytest.approx(2.0, abs=0.01)
 
 
-def test_sell_tape_grade_relative_to_spy_and_latest_when_young():
-    sell_day = et_today() - timedelta(days=1)
-    p = _bare_pipeline()
-    p.broker.get_bars.return_value = _tape_bars(sell_day, [104.0])
-    spy = _tape_bars(sell_day, [624.0], base=600.0)   # SPY +4% too
-    tape = p._compute_sell_tape_grade(
-        {"symbol": "X", "sell_date": sell_day.isoformat(), "sell_price": 100.0,
-         "current_price": 104.0}, spy,
-    )
-    assert tape["tape_horizon_days"] == 1
-    assert tape["tape_move_vs_spy_pct"] == pytest.approx(0.0, abs=0.01)
-    assert tape["tape_grade"] == "correct"
-
-
-def test_attach_tape_grades_overwrites_llm_supplied_values():
+def test_sell_tape_grade_nets_out_spy_on_the_same_bar_date():
     sell_day = date(2026, 11, 2)
     p = _bare_pipeline()
-    p.broker.get_bars.side_effect = lambda sym, lookback_days=45: (
-        _tape_bars(sell_day, [600] * 6, base=600.0) if sym == "SPY"
-        else _tape_bars(sell_day, [109.0] * 6)
+    p.broker.get_bars.return_value = _tape_bars(sell_day, [100, 101, 102, 103, 108.0])
+    spy = _tape_bars(sell_day, [606, 612, 618, 624, 648.0], base=600.0)  # SPY +8%
+    tape = p._compute_sell_tape_grade(
+        {"symbol": "X", "sell_date": "2026-11-02", "sell_price": 100.0}, spy)
+    assert tape["tape_move_vs_spy_pct"] == pytest.approx(0.0, abs=0.01)
+    assert tape["tape_grade"] == "correct"        # pure beta is not a miss
+
+
+@pytest.mark.parametrize("n_after", [0, 1, 4])
+def test_sell_tape_grade_is_none_before_maturity(n_after):
+    """Review of #34: evening grades a sell 0-2 days after the exit. A
+    same-day sell has NO post-sell bar (get_bars ends today), so the old
+    code marked the stock at the live quote and SPY at the sell-day close
+    (spy_move = 0) — a +4% beta day graded 'premature'. Immature → None."""
+    sell_day = date(2026, 11, 2)
+    p = _bare_pipeline()
+    p.broker.get_bars.return_value = _tape_bars(sell_day, [104.0] * n_after)
+    spy = _tape_bars(sell_day, [624.0] * n_after, base=600.0)
+    tape = p._compute_sell_tape_grade(
+        {"symbol": "X", "sell_date": "2026-11-02", "sell_price": 100.0,
+         "current_price": 104.0}, spy,
     )
+    assert tape is None
+
+
+def test_sell_tape_grade_is_none_without_spy_bar_for_the_t5_date():
+    sell_day = date(2026, 11, 2)
+    p = _bare_pipeline()
+    p.broker.get_bars.return_value = _tape_bars(sell_day, [100, 100, 100, 100, 108.0])
+    spy = _tape_bars(sell_day, [600] * 4, base=600.0)   # SPY one bar short
+    assert p._compute_sell_tape_grade(
+        {"symbol": "X", "sell_date": "2026-11-02", "sell_price": 100.0}, spy) is None
+    assert p._compute_sell_tape_grade(
+        {"symbol": "X", "sell_date": "2026-11-02", "sell_price": 100.0}, []) is None
+
+
+def test_attach_tape_grades_strips_llm_values_without_broker_calls():
+    p = _bare_pipeline()
     g = SellGrade(symbol="GME", sell_date="2026-11-02", sell_price=100.0,
                   current_price=109.0, pct_move_since_sell=9.0, grade="correct",
-                  reason="thesis weakening", tape_grade="correct")
-    other = SellGrade(symbol="ZZZ", sell_date="2026-11-02", sell_price=10.0,
-                      current_price=10.0, pct_move_since_sell=0.0, grade="correct",
-                      reason="x", tape_grade="wrong")
+                  reason="thesis weakening", tape_grade="wrong",
+                  tape_move_vs_spy_pct=9.0, tape_horizon_days=5)
     out = p._attach_tape_grades(
-        [g, other],
-        [{"symbol": "GME", "sell_date": "2026-11-02", "sell_price": 100.0,
-          "current_price": 109.0}],
-    )
+        [g], [{"symbol": "GME", "sell_date": "2026-11-02", "sell_price": 100.0}])
     assert out[0].grade == "correct"            # LLM grade untouched
-    assert out[0].tape_grade == "wrong"         # code-computed
-    assert out[1].tape_grade is None            # unmeasurable → LLM value discarded
+    assert out[0].tape_grade is None            # code-owned field, LLM value dropped
+    assert out[0].tape_horizon_days is None
+    p.broker.get_bars.assert_not_called()       # too young to measure at evening
+    assert p._attach_tape_grades([], []) == []
 
 
-def test_trade_grade_summary_counts_tape_grade_for_tilt_and_repeat_lists():
+def _sell_grade_row(sym, d, llm="correct", **extra):
+    return {"symbol": sym, "sell_date": d, "sell_price": 100.0,
+            "current_price": 100.0, "pct_move_since_sell": 0.0,
+            "grade": llm, "reason": "x", **extra}
+
+
+def test_trade_grade_summary_measures_matured_sells_at_read_time():
+    """Production shape: insights rows are written 0-2 days after each
+    exit with no tape grade. The summary measures each sell once it has
+    t+5 bars for both legs; younger sells fall back to the LLM grade."""
+    today = et_today()
+    old_day = today - timedelta(days=20)
+    mid_day = today - timedelta(days=12)
+    young_day = today - timedelta(days=1)
     p = _bare_pipeline()
     p._build_post_exit_reality = MagicMock(return_value=None)
+    bars = {
+        "GME": _tape_bars(old_day, [101, 102, 103, 104, 108.0, 110, 111]),
+        "CCJ": _tape_bars(mid_day, [100, 100, 100, 100, 103.5]),
+        "SPY": _tape_bars(old_day, [600.0] * 12, base=600.0),
+        "NEW": _tape_bars(young_day, []),
+    }
+    # SPY must also cover CCJ's t+5 date
+    spy_dates = {b.date for b in bars["SPY"]}
+    for b in bars["CCJ"]:
+        if b.date not in spy_dates:
+            bars["SPY"].append(_bar(b.date, 600.0))
+    bars["SPY"].sort(key=lambda b: b.date)
+    calls = []
 
-    def _g(sym, d, tape):
-        return {"symbol": sym, "sell_date": d, "grade": "correct", "reason": "x",
-                "tape_grade": tape}
-
+    def _get_bars(sym, lookback_days=45):
+        calls.append((sym, lookback_days))
+        return bars.get(sym, [])
+    p.broker.get_bars.side_effect = _get_bars
     p.db.get_recent_insights.return_value = [
-        {"date": "2026-11-20", "sell_grades_json": json.dumps(
-            [_g("GME", "2026-11-18", "premature"), _g("CCJ", "2026-11-18", None)]),
+        {"date": young_day.isoformat(), "sell_grades_json": json.dumps(
+            [_sell_grade_row("NEW", young_day.isoformat(), llm="premature")]),
          "buy_grades_json": "[]"},
-        {"date": "2026-11-10", "sell_grades_json": json.dumps(
-            [_g("GME", "2026-11-07", "wrong")]), "buy_grades_json": "[]"},
-        {"date": "2026-11-05", "sell_grades_json": json.dumps(
-            [_g("GME", "2026-11-04", "premature")]), "buy_grades_json": "[]"},
+        {"date": mid_day.isoformat(), "sell_grades_json": json.dumps(
+            [_sell_grade_row("CCJ", mid_day.isoformat())]), "buy_grades_json": "[]"},
+        {"date": old_day.isoformat(), "sell_grades_json": json.dumps(
+            [_sell_grade_row("GME", old_day.isoformat())]), "buy_grades_json": "[]"},
     ]
     s = p._build_trade_grade_summary(lookback_days=14)
-    assert s["sell_counts"] == {"correct": 1, "premature": 2, "wrong": 1}
-    assert s["llm_sell_counts"] == {"correct": 4, "premature": 0, "wrong": 0}
-    assert s["n_tape_graded"] == 3
+    # GME +8% vs flat SPY = wrong; CCJ +3.5% = premature; NEW = LLM premature
+    assert s["sell_counts"] == {"correct": 0, "premature": 2, "wrong": 1}
+    assert s["llm_sell_counts"] == {"correct": 2, "premature": 1, "wrong": 0}
+    assert s["n_tape_graded"] == 2
+    fetched = [c[0] for c in calls]
+    assert "NEW" not in fetched                  # young sell: no bar fetch
+    assert fetched.count("SPY") == 1             # SPY fetched once
+    assert all(lb == p._TAPE_BARS_LOOKBACK_DAYS for _, lb in calls)
+
+
+def test_trade_grade_summary_same_day_beta_move_is_not_premature():
+    """The reviewer's exact repro: same-day sell at 100, stock and SPY both
+    +4%. Read at any time before t+5 it carries no tape grade (LLM grade
+    counts); at maturity with SPY matching, it is 'correct'."""
+    p = _bare_pipeline()
+    p._build_post_exit_reality = MagicMock(return_value=None)
+    young = et_today()
+    p.broker.get_bars.side_effect = lambda sym, lookback_days=45: (
+        _tape_bars(young, [], base=600.0) if sym == "SPY" else _tape_bars(young, []))
+    p.db.get_recent_insights.return_value = [
+        {"date": young.isoformat(), "sell_grades_json": json.dumps(
+            [_sell_grade_row("X", young.isoformat(), current_price=104.0)]),
+         "buy_grades_json": "[]"},
+    ]
+    s = p._build_trade_grade_summary(lookback_days=14)
+    assert s["n_tape_graded"] == 0
+    assert s["sell_counts"] == {"correct": 1, "premature": 0, "wrong": 0}
+
+
+def test_trade_grade_summary_stored_tape_grade_counts_only_when_matured():
+    p = _bare_pipeline()
+    p._build_post_exit_reality = MagicMock(return_value=None)
+    p.broker.get_bars.return_value = []
+    d = (et_today() - timedelta(days=1)).isoformat()
+    p.db.get_recent_insights.return_value = [
+        {"date": d, "sell_grades_json": json.dumps([
+            _sell_grade_row("A", d, tape_grade="premature", tape_horizon_days=5),
+            _sell_grade_row("B", d, tape_grade="wrong", tape_horizon_days=0),
+            _sell_grade_row("C", d, tape_grade="wrong"),
+        ]), "buy_grades_json": "[]"},
+    ]
+    s = p._build_trade_grade_summary(lookback_days=14)
+    assert s["n_tape_graded"] == 1
+    assert s["sell_counts"] == {"correct": 2, "premature": 1, "wrong": 0}
+
+
+def test_trade_grade_summary_tape_repeat_lists_and_broker_failure():
+    p = _bare_pipeline()
+    p._build_post_exit_reality = MagicMock(return_value=None)
+    p.broker.get_bars.side_effect = RuntimeError("alpaca down")
+    rows = []
+    for i, tape in enumerate(["premature", "premature", "wrong"]):
+        d = (et_today() - timedelta(days=3 + i)).isoformat()
+        rows.append({"date": d, "sell_grades_json": json.dumps(
+            [_sell_grade_row("GME", d, tape_grade=tape, tape_horizon_days=5)]),
+            "buy_grades_json": "[]"})
+    old = (et_today() - timedelta(days=15)).isoformat()
+    rows.append({"date": old, "sell_grades_json": json.dumps(
+        [_sell_grade_row("CCJ", old)]), "buy_grades_json": "[]"})
+    p.db.get_recent_insights.return_value = rows
+    s = p._build_trade_grade_summary(lookback_days=14)   # never raises
     assert s["repeat_premature_symbols"] == ["GME"]
+    assert s["n_tape_graded"] == 3
+    assert s["sell_counts"]["correct"] == 1              # CCJ: LLM fallback
 
     from src.agents.position_reviewer import PositionReviewerAgent
     import inspect
     src = inspect.getsource(PositionReviewerAgent)
     assert "measured from the tape" in src
+    assert "over 5 trading days" in src
 
 
 # ---------------------------------------------------------------------------
