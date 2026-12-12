@@ -1,0 +1,70 @@
+# Pinned dependency set of the PRODUCTION venv (CPython 3.12, uv-managed).
+# Snapshot of what is known to run live — NOT a fresh resolution.
+#
+# Deploy / rebuild:
+#   uv venv --python 3.12 .venv
+#   uv pip sync --python .venv/bin/python requirements.lock
+#   uv pip install --python .venv/bin/python -e . --no-deps
+#
+# Refresh deliberately (e.g. a monthly PR), never implicitly on a rebuild:
+#   1. upgrade in a scratch venv / worktree, run pytest tests/ + a
+#      `scripts/replay_decision.py --no-llm` + a yfinance smoke fetch;
+#   2. regenerate from the venv that passed:
+#      uv pip freeze --python <venv>/bin/python --exclude-editable > requirements.lock
+#      (do NOT use `uv pip compile` — it re-resolves against today's PyPI and
+#      would not capture the set that was actually tested)
+#   3. re-add this header, commit, and let CI (which installs from this file)
+#      confirm.
+alpaca-py==0.45.0
+annotated-types==0.8.0
+anthropic==0.125.0
+anyio==4.16.0
+apscheduler==3.11.3
+beautifulsoup4==4.15.0
+certifi==2026.11.20
+cffi==2.1.1
+charset-normalizer==3.5.3
+curl-cffi==0.17.0
+distro==1.9.0
+docstring-parser==0.18.0
+feedparser==6.0.14
+feedparser-sgmllib==2.1.0
+fredapi==0.5.2
+h11==0.16.0
+httpcore==1.0.9
+httpx==0.29.0
+idna==3.21
+iniconfig==2.3.1
+jiter==0.19.0
+lxml==6.2.1
+msgpack==1.2.4
+numpy==2.5.5
+openai==2.54.0
+packaging==26.4
+pandas==3.1.2
+peewee==4.5.3
+platformdirs==4.14.9
+pluggy==1.7.0
+protobuf==7.36.2
+pycparser==3.12
+pydantic==2.14.4
+pydantic-core==2.50.5
+pygments==2.21.0
+pytest==9.2.0
+pytest-asyncio==1.5.0
+python-dateutil==4.0.0
+pytz==2026.6
+pyyaml==6.0.4
+requests==2.34.2
+sniffio==1.3.1
+soupsieve==4.1.4
+sseclient-py==1.9.0
+ta==0.11.0
+tqdm==4.70.1
+typing-extensions==4.16.0
+typing-inspection==0.4.5
+tzdata==2026.6
+tzlocal==5.4.5
+urllib3==2.8.0
+websockets==17.4
+yfinance==1.8.0

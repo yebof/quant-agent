@@ -21,16 +21,21 @@ jobs:
           # (a shallow clone has no tag to describe from).
           fetch-depth: 0
 
-      - name: Set up Python 3.11
+      # Same interpreter line and the SAME pinned dependency set as the
+      # production venv (requirements.lock = `uv pip freeze` of prod). A fresh
+      # unpinned resolve here used to test a different set than prod runs.
+      - name: Set up Python 3.12
         uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
+          python-version: "3.12"
           cache: pip
+          cache-dependency-path: requirements.lock
 
-      - name: Install package + test deps
+      - name: Install pinned deps + package
         run: |
           python -m pip install --upgrade pip
-          pip install -e ".[dev]"
+          pip install -r requirements.lock
+          pip install -e . --no-deps
 
       - name: Run pytest
         # Inject dummy values for required env vars so any import-time
