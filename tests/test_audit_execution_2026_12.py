@@ -196,6 +196,43 @@ def test_stop_partially_filled_while_pending_cancel_clamps_and_narrows_specs(fas
     assert row_id == 7 and json.loads(specs_json) == [{**SPEC, "qty": 10.0}]
 
 
+def test_full_stop_fill_with_failed_reread_does_not_sell_into_flat(fast_sleep):
+    """Review of #1: the settle wait reports the stop SOLD all 17 shares, then
+    the live re-read fails — falling back to the snapshot would SELL 17 into a
+    flat position and open a short. Use snapshot − stop fills instead."""
+    broker = _settle_broker({"stop-1": [_order("pending_cancel"), _order("filled", 17)]})
+    p = _protected_pipeline(broker)
+    broker.get_position_qty.side_effect = RuntimeError("502")
+    assert _sell(p) is None
+    broker.submit_order.assert_not_called()
+    broker._restore_stop_orders.assert_not_called()
+    # WAL row left for the drain to reconcile against the live position
+    p.db.delete_pending_protection_restore.assert_not_called()
+
+
+def test_partial_stop_fill_with_failed_reread_clamps_to_snapshot_minus_fill(fast_sleep):
+    broker = _settle_broker({"stop-1": [_order("pending_cancel"), _order("canceled", 7)]})
+    p = _protected_pipeline(broker)
+    broker.get_position_qty.side_effect = lambda sym: None
+    out = _sell(p)
+    assert out is not None
+    assert broker.submit_order.call_args.kwargs["qty"] == 10.0
+    assert out[1]["position_qty_before_sell"] == 10.0
+    assert out[1]["specs"] == [{**SPEC, "qty": 10.0}]
+    p.db.update_pending_protection_restore.assert_called_once_with(
+        7, position_qty_before_sell=10.0,
+    )
+
+
+def test_failed_reread_without_stop_fill_still_uses_snapshot(fast_sleep):
+    broker = _settle_broker({"stop-1": [_order("canceled")]})
+    p = _protected_pipeline(broker)
+    broker.get_position_qty.side_effect = RuntimeError("502")
+    out = _sell(p)
+    assert out is not None
+    assert broker.submit_order.call_args.kwargs["qty"] == 17.0
+
+
 def test_rejected_sell_restores_only_after_settle_check(fast_sleep):
     broker = _settle_broker({"stop-1": [_order("pending_cancel"), _order("canceled")]})
     p = _protected_pipeline(broker)
@@ -222,7 +259,7 @@ def test_rejected_sell_skips_inline_restore_when_cancels_unsettled():
     broker.events = []
     broker.submit_order.side_effect = None
     broker.submit_order.return_value = {"id": "sell-1", "status": "rejected"}
-    p._settle_stop_cancels = MagicMock(side_effect=[(True, [SPEC]), (False, [SPEC])])
+    p._settle_stop_cancels = MagicMock(side_effect=[(True, [SPEC], 0.0), (False, [SPEC], 0.0)])
     assert _sell(p) is None
     broker._restore_stop_orders.assert_not_called()
 
@@ -280,6 +317,12 @@ def test_pm_prompt_says_adds_are_disabled():
     assert "Adds are currently disabled" in text
     assert "current_weight + 2.5 for an ADD" not in text
     assert "Every NEW position opens at a flat 5%" in text   # entries unchanged
+    # Review: no residual teaching of adds outside Step 5 (worked example,
+    # sizing-flag table, sleeve wording) — LLMs imitate worked examples.
+    assert "add to 6.5%" not in text
+    assert "+2.5pp adds" not in text
+    assert "toe-hold you can add to" not in text
+    assert text.count("adds are disabled") + text.count("Adds are currently disabled") >= 4
 
 
 # ---------------------------------------------------------------------------
@@ -388,7 +431,72 @@ def test_constructor_puts_executable_and_ta_rr_on_decision():
     d = out[0]
     assert d.action == "BUY" and d.entry_price == 289.48
     assert d.stop_loss == 276.0 and d.take_profit == 301.0   # never "repaired"
-    assert d.rr_executable == 0.85 and d.rr_ta == 1.56
+    # R/R at the PADDED limit execution will gate on: 289.48 × 1.0025 = 290.20
+    # → (301 − 290.20) / (290.20 − 276) = 0.76 (0.85 unpadded).
+    assert d.rr_executable == 0.76 and d.rr_ta == 1.56
+    unpadded = PortfolioConstructor(ConstructorConfig(entry_limit_pad=0.0)).construct_orders(
+        targets=[TargetPosition(symbol="JNJ", target_weight_pct=5.0,
+                                conviction="medium", thesis="t")],
+        positions=[], analyses=[analysis], total_value=100_000,
+        price_map={"JNJ": 289.48},
+    )[0]
+    assert unpadded.rr_executable == 0.85
+
+
+def _construct_one(analysis, price_map, cfg=None):
+    return PortfolioConstructor(cfg).construct_orders(
+        targets=[TargetPosition(symbol=analysis.symbol, target_weight_pct=5.0,
+                                conviction="medium", thesis="t")],
+        positions=[], analyses=[analysis], total_value=100_000, price_map=price_map,
+    )
+
+
+def test_constructor_rr_matches_execution_gate_number():
+    """Review of #11: the RM must see the R/R the execution gate computes
+    (padded limit), not the unpadded market — 1.21 shown vs 1.15 gated."""
+    analysis = _tech("NVDA", entry=100.0, stop=95.0, target=106.30)
+    d = _construct_one(analysis, {"NVDA": 100.0})[0]
+    # (106.30 − 100.25) / (100.25 − 95) = 1.152…
+    assert d.rr_executable == 1.15
+    p = _buy_stage(d, market=100.0)      # same number → skipped by the 1.2 floor
+    p.broker.submit_order.assert_not_called()
+
+
+def test_constructor_rr_none_when_priced_from_ta_entry_fallback():
+    d = _construct_one(_tech("NVDA", entry=100.0, stop=95.0, target=115.0), {})[0]
+    assert d.action == "BUY" and d.entry_price == 100.0
+    assert d.rr_executable is None      # TA's entry is not an executable price
+
+
+def test_constructor_drops_buy_when_price_gapped_past_ta_target(caplog):
+    """Review of #11 (probe: TA entry 100 / stop 98 / target 103): at market
+    103.5 a fresh 2R target (114.5) used to be synthesized → R/R 2.00 passed
+    the gate a smaller gap (102.5 → R/R 0.11) failed. A spent setup is
+    dropped, never repaired by moving the target."""
+    analysis = _tech("NVDA", entry=100.0, stop=98.0, target=103.0)
+    with caplog.at_level(logging.WARNING):
+        out = _construct_one(analysis, {"NVDA": 103.5})
+    assert out == []
+    assert any("already reached TA's target" in r.getMessage() for r in caplog.records)
+    # at exactly the target, same
+    assert _construct_one(analysis, {"NVDA": 103.0}) == []
+    # smaller gap: TA's target kept, execution gate rejects it
+    d = _construct_one(analysis, {"NVDA": 102.5})[0]
+    assert d.take_profit == 103.0 and d.rr_executable < 1.2
+    _buy_stage(d, market=102.5).broker.submit_order.assert_not_called()
+
+
+def test_constructor_still_synthesizes_target_when_ta_gave_none():
+    analysis = _tech("NVDA", entry=100.0, stop=95.0, target=None)
+    d = _construct_one(analysis, {"NVDA": 100.0})[0]
+    assert d.action == "BUY" and d.take_profit == 110.0   # 2× the 5% stop gap
+
+
+def test_constructor_pad_default_matches_execution_default():
+    from src.pipeline_stages import _DEFAULT_ENTRY_LIMIT_PAD
+    from src.config import TradingConfig
+    assert ConstructorConfig().entry_limit_pad == _DEFAULT_ENTRY_LIMIT_PAD
+    assert TradingConfig.model_fields["entry_limit_pad"].default == _DEFAULT_ENTRY_LIMIT_PAD
 
 
 def test_risk_manager_trade_line_shows_executable_vs_ta_rr():

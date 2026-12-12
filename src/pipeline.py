@@ -72,8 +72,9 @@ from src.pipeline_stages import (
     ExecutionStage,
     MorningResearchStage,
     RiskStage,
+    _entry_limit_pad,
 )
-from src.portfolio_constructor import PortfolioConstructor
+from src.portfolio_constructor import ConstructorConfig, PortfolioConstructor
 from src.storage.db import Database
 from src.models import (
     NewsIntelligenceReport,
@@ -368,7 +369,11 @@ class TradingPipeline:
         # Deterministic Target → Orders translator. Phase 2 of the architecture:
         # the LLM (PM) emits TargetPositions (intent); the constructor does the
         # math that turns intent into concrete TradeDecision orders.
-        self.portfolio_constructor = PortfolioConstructor()
+        # The constructor mirrors ExecutionStage's entry pad so the R/R it
+        # shows the RM is computed at the same padded price execution gates on.
+        self.portfolio_constructor = PortfolioConstructor(
+            ConstructorConfig(entry_limit_pad=_entry_limit_pad(self)),
+        )
         # Phase 4 #1: morning research stage — parallel macro/news/tech/earnings
         # fan-out extracted from the inline nested-function block.
         self.morning_research_stage = MorningResearchStage(
@@ -1098,8 +1103,9 @@ class TradingPipeline:
         # not restore in-line (it would hit the same hold) — the write-ahead
         # row stays and the next session's drain restores coverage once the
         # broker has converged.
+        stop_filled_qty = 0.0
         if stop_specs:
-            settled, stop_specs = self._settle_stop_cancels(
+            settled, stop_specs, stop_filled_qty = self._settle_stop_cancels(
                 symbol, stop_specs, wal_row_id,
             )
             if not settled:
@@ -1130,6 +1136,30 @@ class TradingPipeline:
         live_qty = self._live_long_qty(symbol)
         if isinstance(live_qty, bool) or not isinstance(live_qty, (int, float)):
             live_qty = None  # unknown (lookup failed / fully-mocked seam) → snapshot
+        if live_qty is None and stop_filled_qty > 0:
+            # The re-read failed, but the settle wait already told us a stop
+            # SOLD shares while pending_cancel — the snapshot is known stale.
+            # Use snapshot − stop fills as the best bound instead (a full
+            # stop fill + a failed re-read would otherwise SELL into a flat
+            # position and open a short; audit 2026-12 #1 review).
+            known_left = position_qty_before_sell - stop_filled_qty
+            if known_left <= 1e-9:
+                logger.warning(
+                    "%s: %s protective stop(s) filled %s of the %s snapshot "
+                    "shares while pending_cancel and the live re-read failed — "
+                    "NOT submitting the SELL (it would open a short). WAL row "
+                    "%s left for the drain to reconcile against the live "
+                    "position.", label, symbol, self._format_qty(stop_filled_qty),
+                    self._format_qty(position_qty_before_sell), wal_row_id,
+                )
+                return None
+            logger.warning(
+                "%s: %s live re-read failed after stop fill(s) of %s while "
+                "pending_cancel — clamping to snapshot − fills = %s",
+                label, symbol, self._format_qty(stop_filled_qty),
+                self._format_qty(known_left),
+            )
+            live_qty = known_left
         if live_qty is not None:
             if live_qty <= 0:
                 logger.warning(
@@ -1221,23 +1251,25 @@ class TradingPipeline:
         wal_row_id: int | None,
         *,
         adjust: bool = True,
-    ) -> tuple[bool, list[dict]]:
+    ) -> tuple[bool, list[dict], float]:
         """Block until the just-cancelled protective stops are terminal.
 
-        Returns ``(settled, specs)``. ``specs`` is ``stop_specs`` with any
-        shares a stop SOLD while pending_cancel removed (a fully filled stop
-        is dropped, a partly filled one shrinks) — restoring those would
-        over-protect a position that no longer holds them. The WAL row is
+        Returns ``(settled, specs, stop_filled_qty)``. ``specs`` is
+        ``stop_specs`` with any shares a stop SOLD while pending_cancel
+        removed (a fully filled stop is dropped, a partly filled one shrinks)
+        — restoring those would over-protect a position that no longer holds
+        them. ``stop_filled_qty`` is the total of those shares, so the caller
+        can bound the SELL qty even if its live re-read fails. The WAL row is
         re-written to match (best-effort; the drain also collapses to the
         live position). ``settled=False`` on timeout or an unexpected error:
         the caller must not submit.
         """
         waiter = getattr(self.broker, "wait_for_cancels_settled", None)
         if not callable(waiter):
-            return True, stop_specs
+            return True, stop_specs, 0.0
         ids = [str(s.get("id")) for s in stop_specs if s.get("id")]
         if not ids:
-            return True, stop_specs
+            return True, stop_specs, 0.0
         try:
             result = waiter(
                 symbol, ids, timeout_seconds=self._STOP_CANCEL_SETTLE_TIMEOUT_S,
@@ -1247,18 +1279,19 @@ class TradingPipeline:
                 "cancel-settle wait raised for %s: %s — treating as unsettled",
                 symbol, exc,
             )
-            return False, stop_specs
+            return False, stop_specs, 0.0
         if not (isinstance(result, tuple) and len(result) == 2):
             # Fully-mocked broker seam (tests) — nothing to wait on.
-            return True, stop_specs
+            return True, stop_specs, 0.0
         settled, outcomes = result
         if not settled:
-            return False, stop_specs
+            return False, stop_specs, 0.0
         if not adjust:
-            return True, stop_specs
+            return True, stop_specs, 0.0
         outcomes = outcomes if isinstance(outcomes, dict) else {}
         adjusted: list[dict] = []
         changed = False
+        total_filled = 0.0
         for spec in stop_specs:
             out = outcomes.get(str(spec.get("id"))) or {}
             try:
@@ -1269,6 +1302,7 @@ class TradingPipeline:
                 adjusted.append(spec)
                 continue
             changed = True
+            total_filled += filled
             remaining = float(spec.get("qty", 0) or 0) - filled
             logger.warning(
                 "%s protective stop %s FILLED %s share(s) while pending_cancel "
@@ -1290,7 +1324,7 @@ class TradingPipeline:
                     "fill: %s (drain collapses to the live position)",
                     wal_row_id, symbol, exc,
                 )
-        return True, adjusted
+        return True, adjusted, total_filled
 
     def _restore_stops_after_failed_sell(
         self,
@@ -1314,7 +1348,7 @@ class TradingPipeline:
                 )
         # adjust=False: stop_specs were already narrowed by the pre-submit
         # settle; re-applying the fill outcomes would subtract them twice.
-        settled, _ = self._settle_stop_cancels(
+        settled, _, _ = self._settle_stop_cancels(
             symbol, stop_specs, None, adjust=False,
         )
         if not settled:

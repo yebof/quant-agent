@@ -274,7 +274,8 @@ class TargetPosition(BaseModel):
     Semantics:
     - target_weight_pct = 0 and symbol currently held → close the position.
     - target_weight_pct > 0 on a new symbol → open.
-    - target_weight_pct > current weight → add (partial BUY for the delta).
+    - target_weight_pct > current weight → add (partial BUY for the delta) —
+      currently dropped as a HOLD by the constructor (adds disabled).
     - target_weight_pct < current weight → trim (partial SELL for the delta).
     - Held symbols NOT appearing in the target list → hold at current weight
       (no instruction = no change). PM may include them explicitly with a

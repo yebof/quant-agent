@@ -67,6 +67,10 @@ class ConstructorConfig:
     # max_add_ceiling_pct via adds.
     max_add_step_pct: float = 2.5
     max_add_ceiling_pct: float = 10.0
+    # Entry limit pad (fraction) ExecutionStage applies above the last trade
+    # (TradingConfig.entry_limit_pad). Mirrored here so the R/R shown to the
+    # RM is computed at the same padded price the execution gate uses.
+    entry_limit_pad: float = 0.0025
 
 
 class PortfolioConstructor:
@@ -268,8 +272,10 @@ class PortfolioConstructor:
         # Resolve entry price — prefer live market, fall back to TA's call,
         # last-resort reject.
         entry_price = 0.0
+        priced_at_market = False
         if market_price and market_price > 0:
             entry_price = float(market_price)
+            priced_at_market = True
         elif analysis and analysis.entry_price:
             entry_price = float(analysis.entry_price)
             logger.info(
@@ -304,8 +310,21 @@ class PortfolioConstructor:
 
         # Take-profit: if TA had a reference_target use it; else entry * (1 + 2*stop_gap_pct)
         # as a soft reference (NOT a hard TP — midday trailing stops manage exits).
-        if analysis and analysis.reference_target and analysis.reference_target > entry_price:
-            take_profit = float(analysis.reference_target)
+        # A synthetic target is ONLY for a setup TA gave no target for. When
+        # TA's target exists but the price has already reached it (overnight
+        # gap past the target), the setup is spent: synthesizing a fresh 2R
+        # target "repaired" R/R to exactly 2.00 and let a bigger gap pass the
+        # executable R/R gate a smaller gap failed (audit 2026-12 #11 review).
+        ta_target = analysis.reference_target if analysis else None
+        if ta_target and ta_target > 0 and ta_target <= entry_price:
+            logger.warning(
+                "Constructor: BUY %s dropped — price $%.2f has already reached "
+                "TA's target $%.2f (setup spent; target not re-synthesized)",
+                target.symbol, entry_price, float(ta_target),
+            )
+            return None
+        if ta_target and ta_target > entry_price:
+            take_profit = float(ta_target)
         else:
             stop_gap_pct = (entry_price - stop_loss) / entry_price
             take_profit = round(entry_price * (1 + 2 * stop_gap_pct), 2)
@@ -386,16 +405,23 @@ class PortfolioConstructor:
             reasoning += f" (catalyst: {target.catalyst})"
 
         # audit 2026-12 #11: R/R at the price this BUY will actually be
-        # executed at (live market), not TA's R/R at the prior close — the
-        # stop and target are TA's, so an overnight gap silently compresses
-        # reward. Shown to the RM next to TA's number; ExecutionStage gates on
-        # it (code floor) at the final limit price. Never "repaired" by moving
+        # executed at (live market + the entry pad ExecutionStage adds), not
+        # TA's R/R at the prior close — the stop and target are TA's, so an
+        # overnight gap silently compresses reward. Shown to the RM next to
+        # TA's number; ExecutionStage gates on the same padded price (code
+        # floor; it may additionally widen the stop to 1xATR, which lowers it
+        # further). Left None when there is no live price (TA-entry fallback
+        # is not an executable price). May be <= 0 when the padded limit is
+        # at/above TA's target — shown honestly. Never "repaired" by moving
         # the stop/target.
         rr_executable = None
-        if take_profit > entry_price > stop_loss:
-            rr_executable = round(
-                (take_profit - entry_price) / (entry_price - stop_loss), 2,
-            )
+        if priced_at_market:
+            from src.execution.broker import _quantize_price
+            exec_price = _quantize_price(entry_price * (1 + max(0.0, self.cfg.entry_limit_pad)))
+            if exec_price and exec_price > stop_loss:
+                rr_executable = round(
+                    (take_profit - exec_price) / (exec_price - stop_loss), 2,
+                )
         rr_ta = getattr(analysis, "risk_reward", None) if analysis else None
         if not isinstance(rr_ta, (int, float)) or isinstance(rr_ta, bool):
             rr_ta = None

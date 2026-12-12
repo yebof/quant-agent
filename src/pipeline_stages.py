@@ -1076,6 +1076,10 @@ class ExecutionStage:
 
                 limit_price = None
                 sizing_price = None
+                # Expected fill (unpadded) — the reference the 1xATR stop
+                # floor is measured from. The pad is a fill-probability
+                # allowance, not where the order is expected to fill.
+                fill_ref_price = None
 
                 if market_price and market_price > 0:
                     if decision.entry_price > 0:
@@ -1121,8 +1125,10 @@ class ExecutionStage:
                             )
                             continue
                         sizing_price = limit_price
+                        fill_ref_price = base_price
                     else:
                         sizing_price = market_price
+                        fill_ref_price = market_price
                 else:
                     logger.error(
                         "BUY %s skipped: no verifiable price reference "
@@ -1140,23 +1146,28 @@ class ExecutionStage:
                 # bars already fetched by research; qty_by_risk below sizes
                 # against the wider distance, so per-trade $ risk is
                 # unchanged. No bars → no floor (behavior identical).
+                # Measured from the UNPADDED expected fill, not the padded
+                # limit: from the limit, the pad ate ~0.25% of price out of
+                # the 1xATR floor (audit 2026-12 #7 review). qty / cost / the
+                # R/R gate still use the padded limit (conservative side).
                 stop_price = decision.stop_loss
-                if stop_price > 0 and sizing_price > stop_price:
+                floor_ref = fill_ref_price or sizing_price
+                if stop_price > 0 and floor_ref > stop_price:
                     try:
                         bars = ctx.symbols_bars.get(decision.symbol) or []
                         atr14 = None
                         if len(bars) >= 15:
                             from src.data.technical import compute_indicators
                             atr14 = compute_indicators(decision.symbol, bars).atr_14
-                        if atr14 and atr14 > 0 and (sizing_price - stop_price) < atr14:
-                            widened = round(sizing_price - atr14, 2)
+                        if atr14 and atr14 > 0 and (floor_ref - stop_price) < atr14:
+                            widened = round(floor_ref - atr14, 2)
                             logger.warning(
-                                "BUY %s: stop $%.2f is %.2f×ATR from entry "
-                                "$%.2f — widening to $%.2f (1×ATR14=$%.2f "
+                                "BUY %s: stop $%.2f is %.2f×ATR from expected "
+                                "fill $%.2f — widening to $%.2f (1×ATR14=$%.2f "
                                 "floor; qty sizing compensates)",
                                 decision.symbol, stop_price,
-                                (sizing_price - stop_price) / atr14,
-                                sizing_price, widened, atr14,
+                                (floor_ref - stop_price) / atr14,
+                                floor_ref, widened, atr14,
                             )
                             stop_price = widened
                     except Exception as e:
