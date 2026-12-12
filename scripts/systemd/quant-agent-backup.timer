@@ -1,0 +1,15 @@
+# Fires the nightly backup Mon-Sat at 23:30 ET — after evening (20:00-22:00)
+# and before earnings_preprocess (08:00), i.e. outside every SESSION_WINDOW,
+# so the backup never adds I/O to a trading session or contends for its
+# session lock. Saturday's run captures Friday evening's writes.
+[Unit]
+Description=quant-agent nightly backup — Mon-Sat 23:30 ET
+
+[Timer]
+OnCalendar=Mon..Sat 23:30 America/New_York
+# Run a missed firing on boot (server was down at 23:30).
+Persistent=true
+RandomizedDelaySec=120
+
+[Install]
+WantedBy=timers.target

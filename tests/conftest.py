@@ -43,6 +43,11 @@ def _isolate_cwd(tmp_path, monkeypatch):
     monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
     monkeypatch.delenv("OPENAI_CA_BUNDLE", raising=False)
     monkeypatch.delenv("QUANT_AGENT_ANTHROPIC_EFFORT", raising=False)
+    # Evening's backup-staleness check must never look at the host's real
+    # backup dir (/mnt/data/... or ~/quant-agent-backups) from a test.
+    monkeypatch.setenv("QUANT_AGENT_BACKUP_DIR", str(tmp_path / "_backups"))
+    # Never let a test touch the wrapper's real notifier sentinel.
+    monkeypatch.delenv("QUANT_AGENT_NOTIFIER_SENTINEL", raising=False)
 
 
 def pytest_configure(config):

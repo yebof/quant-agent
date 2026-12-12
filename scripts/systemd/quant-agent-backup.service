@@ -1,0 +1,23 @@
+# Nightly DB + data/ backup — pairs with quant-agent-backup.timer.
+# Install (NOT enabled by default):
+#   cp scripts/systemd/quant-agent-backup.* ~/.config/systemd/user/
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now quant-agent-backup.timer
+# Manual run / check:
+#   systemctl --user start quant-agent-backup.service
+#   journalctl --user -u quant-agent-backup.service
+[Unit]
+Description=quant-agent nightly SQLite + data/ backup (read-only on the live DB)
+
+[Service]
+Type=oneshot
+WorkingDirectory=/home/yebo/quant-agent
+# SYSTEM python on purpose: src/backup.py is stdlib-only, so a broken
+# project venv (2026-12-06) can't also stop the backups.
+ExecStart=/usr/bin/python3 /home/yebo/quant-agent/scripts/backup_db.py
+# Low priority: never compete with anything else on the host.
+Nice=10
+IOSchedulingClass=idle
+TimeoutStartSec=1800
+StandardOutput=journal
+StandardError=journal
