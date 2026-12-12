@@ -21,13 +21,19 @@ from __future__ import annotations
 
 import uuid
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Literal
 
 if TYPE_CHECKING:
     from src.models import NewsIntelligenceReport, PortfolioDecision, Position
 
 SessionType = Literal["morning", "midday", "close", "evening", "intra_check", "earnings_preprocess"]
+
+
+def _utcnow_naive() -> datetime:
+    """Naive UTC now — same value datetime.utcnow() gave, without the 3.12
+    DeprecationWarning."""
+    return datetime.now(timezone.utc).replace(tzinfo=None)
 
 
 @dataclass
@@ -40,7 +46,7 @@ class RunContext:
 
     run_id: str
     session: SessionType
-    started_at: datetime = field(default_factory=datetime.utcnow)
+    started_at: datetime = field(default_factory=_utcnow_naive)
 
     # === Set at the start of each run (broker snapshot) ===
     account: dict = field(default_factory=dict)

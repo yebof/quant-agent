@@ -150,16 +150,19 @@ def main():
     args = parser.parse_args()
 
     # Load replay inputs
+    # Evening housekeeping gzips replays older than 30 days
+    # (src/housekeeping.py) — read either <date>.json or <date>.json.gz.
+    from src.housekeeping import load_evening_replay
     replay_path = Path(args.replay_dir) / f"{args.date}.json"
-    if not replay_path.exists():
+    payload = load_evening_replay(Path(args.replay_dir), args.date)
+    if payload is None:
         print(
-            f"ERROR: no replay inputs found at {replay_path}\n"
+            f"ERROR: no replay inputs found at {replay_path}(.gz)\n"
             f"Replays are auto-written by run_evening starting 2026-04-20.\n"
             f"For older dates no frozen inputs are available.",
             file=sys.stderr,
         )
         sys.exit(2)
-    payload = json.loads(replay_path.read_text())
     if payload.get("schema_version") != 1:
         print(
             f"WARN: replay schema_version={payload.get('schema_version')} "

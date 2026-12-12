@@ -71,7 +71,7 @@ def test_notifier_send_posts_to_telegram_api(monkeypatch):
     assert "BOT_TOK" in url
     assert payload["chat_id"] == "CHAT_ID"
     assert payload["text"] == "hello world"
-    assert mock_post.call_args.kwargs["timeout"] == 5.0
+    assert mock_post.call_args.kwargs["timeout"] == (5.0, 20.0)
 
 
 def test_notifier_send_swallows_http_error(monkeypatch):
@@ -82,7 +82,8 @@ def test_notifier_send_swallows_http_error(monkeypatch):
     monkeypatch.delenv("TELEGRAM_DISABLED", raising=False)
     n = TelegramNotifier()
 
-    with patch("src.notifier.requests.post") as mock_post:
+    with patch("src.notifier.requests.post") as mock_post, \
+            patch("src.notifier.time.sleep"):
         mock_post.side_effect = requests.ConnectionError("DNS hiccup")
         assert n.send("hello") is False  # swallowed, returns False
 

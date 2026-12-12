@@ -1254,6 +1254,28 @@ class Database:
             self.conn.commit()
             return cursor.rowcount > 0
 
+    def insert_missing_daily_pnl(
+        self, date: str, total_value: float, daily_pnl: float,
+        daily_return_pct: float, equity_close: float,
+    ) -> bool:
+        """Self-heal a trading day whose evening never wrote a daily_pnl row.
+
+        INSERT OR IGNORE: an existing row (written by that day's evening) is
+        never touched. Only fills GAPS — the insert happens only when an
+        earlier daily_pnl row exists, so a fresh DB is not back-populated
+        with pre-deployment history. Returns True if a row was inserted.
+        """
+        with self._lock:
+            cursor = self.conn.execute(
+                """INSERT OR IGNORE INTO daily_pnl
+                   (date, total_value, daily_pnl, daily_return_pct, equity_close)
+                   SELECT ?, ?, ?, ?, ?
+                   WHERE EXISTS (SELECT 1 FROM daily_pnl WHERE date < ?)""",
+                (date, total_value, daily_pnl, daily_return_pct, equity_close, date),
+            )
+            self.conn.commit()
+            return cursor.rowcount > 0
+
     def get_daily_pnl(self, limit: int = 30, before_date: str | None = None) -> list[dict]:
         conditions = []
         params: list = []
@@ -1436,7 +1458,10 @@ class Database:
                     # advances, but only exits inside the lookback count as
                     # "recent closed trades".
                     try:
-                        sell_age_days = (datetime.utcnow() - sell_dt).days
+                        # Naive UTC, matching SQLite datetime('now') used for trades.ts.
+                        sell_age_days = (
+                            datetime.now(UTC).replace(tzinfo=None) - sell_dt
+                        ).days
                     except (TypeError, ValueError, UnboundLocalError):
                         sell_age_days = 0
                     if sell_age_days > lookback_days:
