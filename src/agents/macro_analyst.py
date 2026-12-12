@@ -61,6 +61,10 @@ def freshness_label(key: str, d: dict | None) -> str:
     if cached:
         return (f" (as of {as_of}, {bd} bd old — STALE: cached last-good value, "
                 f"FRED fetch failed today)")
+    if d.get("partial"):
+        legs = ", ".join(d.get("missing_legs") or []) or "one leg"
+        return (f" (as of {as_of}, {bd} bd old — STALE: {legs} missing, "
+                f"curve unreadable)")
     tag = "fresh" if status == "fresh" else "STALE"
     return f" (as of {as_of}, {bd} bd old — {tag})"
 
@@ -76,12 +80,12 @@ class MacroAnalystAgent(BaseAgent):
             return PROMPT_PATH.read_text()
         return "You are a macro analyst. Respond with JSON."
 
-    def build_user_message(self, **kwargs) -> str:
-        macro_summary: dict = kwargs["macro_summary"]
-        universe: list[str] = kwargs.get("universe", [])
-        last_state: dict | None = kwargs.get("last_state")
-        news_narrative: dict | None = kwargs.get("news_narrative")
-
+    @classmethod
+    def render_indicator_section(cls, macro_summary: dict) -> str:
+        """The '## Current Macro Indicators' block (through the intraday
+        snapshot). Factored out so scripts/replay_decision.py
+        --rerender-macro can re-render stored historical inputs in the
+        current format before replaying them."""
         vix = macro_summary.get("vix", {}) or {}
         treasury = macro_summary.get("treasury", {}) or {}
         fed = macro_summary.get("fed_funds_rate", {}) or {}
@@ -94,31 +98,10 @@ class MacroAnalystAgent(BaseAgent):
 
         intraday_section = ""
         if "intraday" in macro_summary:
-            intraday_section = "\n\n" + self._render_intraday(macro_summary.get("intraday"))
+            intraday_section = "\n\n" + cls._render_intraday(macro_summary.get("intraday"))
 
         pce_month = _month_label(infl.get("pce_obs_month"))
         pce_month = f" ({pce_month} print)" if pce_month else ""
-
-        universe_text = ", ".join(universe) if universe else "N/A"
-
-        prior_state_section = "## Yesterday's Macro State\nNo prior state on file (first run)."
-        if last_state:
-            prior_state_section = f"""## Yesterday's Macro State (for shift detection)
-- Date: {last_state.get('date', 'N/A')}
-- Regime: {last_state.get('regime', 'N/A')}
-- Confidence: {last_state.get('confidence', 'N/A')}
-- Equity outlook: {last_state.get('equity_outlook', 'N/A')}
-- Prior summary: {last_state.get('summary', 'N/A')}"""
-
-        news_section = "## Yesterday's News Narrative\nNot available."
-        if news_narrative:
-            tracker = news_narrative.get("key_state_tracker", {}) or {}
-            tracker_text = "\n".join(f"  - {k}: {v}" for k, v in tracker.items()) or "  (empty)"
-            news_section = f"""## Yesterday's News Narrative (cross-reference)
-- Regime: {news_narrative.get('current_regime', 'N/A')}
-- Era themes: {'; '.join(news_narrative.get('era_themes', []) or []) or 'N/A'}
-- State tracker:
-{tracker_text}"""
 
         return f"""## Current Macro Indicators
 
@@ -149,7 +132,38 @@ class MacroAnalystAgent(BaseAgent):
 
 ### HY Credit Spread (BAMLH0A0HYM2){_fresh('credit_spread')}
 - Current: {hy.get('current_bps', 'N/A')}bps
-- 30-day change: {hy.get('change_30d_bps', 'N/A')}bps{intraday_section}
+- 30-day change: {hy.get('change_30d_bps', 'N/A')}bps{intraday_section}"""
+
+    def build_user_message(self, **kwargs) -> str:
+        macro_summary: dict = kwargs["macro_summary"]
+        universe: list[str] = kwargs.get("universe", [])
+        last_state: dict | None = kwargs.get("last_state")
+        news_narrative: dict | None = kwargs.get("news_narrative")
+
+        indicator_section = self.render_indicator_section(macro_summary)
+
+        universe_text = ", ".join(universe) if universe else "N/A"
+
+        prior_state_section = "## Yesterday's Macro State\nNo prior state on file (first run)."
+        if last_state:
+            prior_state_section = f"""## Yesterday's Macro State (for shift detection)
+- Date: {last_state.get('date', 'N/A')}
+- Regime: {last_state.get('regime', 'N/A')}
+- Confidence: {last_state.get('confidence', 'N/A')}
+- Equity outlook: {last_state.get('equity_outlook', 'N/A')}
+- Prior summary: {last_state.get('summary', 'N/A')}"""
+
+        news_section = "## Yesterday's News Narrative\nNot available."
+        if news_narrative:
+            tracker = news_narrative.get("key_state_tracker", {}) or {}
+            tracker_text = "\n".join(f"  - {k}: {v}" for k, v in tracker.items()) or "  (empty)"
+            news_section = f"""## Yesterday's News Narrative (cross-reference)
+- Regime: {news_narrative.get('current_regime', 'N/A')}
+- Era themes: {'; '.join(news_narrative.get('era_themes', []) or []) or 'N/A'}
+- State tracker:
+{tracker_text}"""
+
+        return f"""{indicator_section}
 
 {prior_state_section}
 

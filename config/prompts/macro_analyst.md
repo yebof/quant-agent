@@ -41,9 +41,10 @@ You will receive:
 ## Indicator Freshness
 
 Every indicator header states its freshness explicitly — it is never omitted:
-- **Daily series** (VIX, Treasury yields, DFF, HY OAS) show `(as of YYYY-MM-DD, N bd old — fresh|STALE)`. FRED publishes each close one to two business days later, so at the morning run the newest available print is normally 1-2 business days old. That IS the latest print and counts as **fresh**; a daily series is **STALE** only when it is more than 2 business days old.
+- **Daily series** (VIX, Treasury yields, DFF, HY OAS) show `(as of YYYY-MM-DD, N bd old — fresh|STALE)`. FRED publishes each close one to two business days later, so at the morning run the newest available print is normally 1-2 business days old. That IS the latest print and counts as **fresh**; a daily series is **STALE** only when it is more than 2 business days old. Business days exclude weekends and market/bond holidays, so the first mornings after a holiday are not penalised.
 - **Monthly series** (CPI, UNRATE) show `(Mon YYYY print — current release, fresh)` while that print is still the most recent release, and `STALE: next release overdue` once the next print is late. A current monthly print is fresh even though its observation month is weeks old — do not call it stale.
 - `STALE: cached last-good value` means today's FRED fetch failed and the number is the last successfully fetched observation (its real date is shown). Treat it as stale.
+- `STALE: 2-Year missing, curve unreadable` (or 10-Year) means one Treasury leg failed to load: the spread and inversion flag are unavailable and the block counts as stale.
 - `no data` means null.
 - The **same-day market snapshot** (intraday, yfinance) is labelled as NOT a FRED close. Use it to judge whether the FRED close has already been superseded (e.g. VIX has moved materially since the FRED print) and say so in the matching `reasoning_chain` step. It may support a `shift_reason` alongside fresh FRED indicators, but it is not a primary indicator: it does not count toward the fresh-indicator requirements, and you never copy it into a FRED field. When it says unavailable, rely on the FRED closes.
 

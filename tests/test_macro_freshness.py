@@ -472,3 +472,96 @@ def test_prompt_states_the_same_freshness_rules_as_code():
     lowered = prompt.lower()
     assert "step by step" not in lowered
     assert "show your reasoning" not in lowered
+
+
+# ---------------------------------------------------------------------------
+# Review follow-ups: holiday-aware business days, partial treasury block
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("run_day,latest,expected_bd", [
+    # Fri after Thanksgiving 2026 (11/26): Tue 11/24 close is the newest
+    # VIX FRED can have at 09:30 — 2 bd, not 3.
+    (date(2026, 11, 27), "2026-11-24", 2),
+    # Mon 11/30: Wed 11/25 close — 2 bd (Thanksgiving excluded).
+    (date(2026, 11, 30), "2026-11-25", 2),
+    # Tue after Columbus Day (bond holiday 10/12): Thu 10/8 DGS10.
+    (date(2026, 10, 13), "2026-10-08", 2),
+    # Ordinary Friday, no holiday: unchanged.
+    (date(2026, 12, 11), "2026-12-09", 2),
+])
+def test_daily_staleness_skips_market_holidays(run_day, latest, expected_bd):
+    fred = MagicMock()
+    fred.get_series.return_value = _daily([18.0, 19.0, 20.0, 21.0, 22.0], end=latest)
+    with patch("src.data.macro.et_today", return_value=run_day):
+        vix = _provider(fred).get_vix()
+    assert vix["as_of"] == latest
+    assert vix["staleness_days"] == expected_bd
+    assert indicator_freshness("vix", vix) == "fresh"
+    assert "fresh" in freshness_label("vix", vix)
+
+
+def test_holiday_mornings_do_not_force_low_or_block_shift():
+    """All four daily series at the newest possible print on 11/27/2026 →
+    fresh, so the confidence floor and shift gate do not fire."""
+    fred = MagicMock()
+
+    def series(sid, **kw):
+        if sid in ("CPIAUCSL", "CPILFESL", "PCEPI", "UNRATE"):
+            return _monthly(30, last="2026-10-01")
+        return _daily([4.0, 4.1, 4.2, 4.3, 4.4], end="2026-11-24")
+
+    fred.get_series.side_effect = series
+    with patch("src.data.macro.et_today", return_value=date(2026, 11, 27)):
+        summary = _provider(fred).get_macro_summary()
+    for key in ("vix", "treasury", "fed_funds_rate", "credit_spread"):
+        assert indicator_freshness(key, summary[key]) == "fresh", key
+    out = MacroAnalystAgent._apply_sanity_checks(
+        _analysis("medium", True, "VIX and HY OAS both moved"), summary)
+    assert out.regime_shift is True
+    assert out.confidence == "medium"
+
+
+def test_treasury_with_one_missing_leg_is_partial_and_stale():
+    fred = MagicMock()
+
+    def series(sid, **kw):
+        if sid == "DGS2":
+            raise ValueError("None")
+        return _daily([4.3, 4.35], end="2026-12-10")
+
+    fred.get_series.side_effect = series
+    t = _provider(fred, cache_path=None).get_treasury_yields()
+    assert t["us2y"] is None and t["spread_2_10"] is None
+    assert t["staleness_days"] == 1          # the 10Y leg alone would be fresh
+    assert t["partial"] is True
+    assert t["missing_legs"] == ["2-Year"]
+    assert indicator_freshness("treasury", t) == "stale"
+    label = freshness_label("treasury", t)
+    assert "STALE: 2-Year missing" in label and "fresh" not in label
+
+
+def test_partial_treasury_cannot_satisfy_shift_gate():
+    """Partial treasury + one fresh VIX: only ONE fresh indicator, so the
+    partial curve cannot be the second one that unlocks a shift, and it
+    forces confidence low."""
+    summary = {
+        "vix": {"staleness_days": 2, "cadence": "daily", "source": "fred"},
+        "treasury": {"staleness_days": 1, "cadence": "daily", "source": "fred",
+                     "partial": True, "missing_legs": ["2-Year"]},
+        "fed_funds_rate": {"staleness_days": 5, "cadence": "daily"},
+        "inflation": None,
+        "unemployment": None,
+        "credit_spread": {"staleness_days": 6, "cadence": "daily"},
+    }
+    out = MacroAnalystAgent._apply_sanity_checks(
+        _analysis("high", True, "curve and VIX"), summary)
+    assert out.confidence == "low"
+    assert out.regime_shift is False
+
+
+def test_both_treasury_legs_missing_is_missing_not_partial():
+    fred = MagicMock()
+    fred.get_series.return_value = pd.Series(dtype=float)
+    t = _provider(fred).get_treasury_yields()
+    assert "partial" not in t
+    assert indicator_freshness("treasury", t) == "missing"

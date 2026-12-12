@@ -122,8 +122,55 @@ def _retry_sleep(seconds: float) -> None:
     time.sleep(seconds)
 
 
+def _build_fred_holidays() -> np.ndarray:
+    """US federal holidays + Good Friday, 2000-2040, as datetime64[D].
+
+    Daily FRED series publish nothing on these days: DGS2/DGS10 follow the
+    bond-market (≈ federal) calendar, VIX / HY OAS the exchange calendar,
+    and the federal set + Good Friday covers every NYSE full-day holiday.
+    Counting them as business days made the newest possible print read
+    3 bd old on the ~2 mornings after every holiday (e.g. Fri 2026-11-27
+    with the Tue 11/24 VIX close), forcing confidence 'low' and blocking
+    any regime shift on data that could not be any newer. Using the union
+    is lenient by at most one bd for VIX / HY on Columbus and Veterans Day,
+    when equities trade but bonds do not.
+    """
+    try:
+        from pandas.tseries.holiday import GoodFriday, USFederalHolidayCalendar
+        fed = USFederalHolidayCalendar().holidays("2000-01-01", "2040-12-31")
+        gf = GoodFriday.dates("2000-01-01", "2040-12-31")
+        days = sorted({d.date() for d in fed} | {d.date() for d in gf})
+        return np.array(days, dtype="datetime64[D]")
+    except Exception as e:  # noqa: BLE001 — degrade to weekday-only counting
+        logger.warning("FRED holiday calendar unavailable (%s) — counting weekdays only", e)
+        return np.array([], dtype="datetime64[D]")
+
+
+_FRED_HOLIDAYS = _build_fred_holidays()
+
+
 def _busdays_between(start: date, end: date) -> int:
-    return max(0, int(np.busday_count(start, end)))
+    """Business days in [start, end), excluding weekends and FRED holidays."""
+    return max(0, int(np.busday_count(start, end, holidays=_FRED_HOLIDAYS)))
+
+
+def monthly_release_info(obs: pd.Timestamp | None, today: date) -> dict:
+    """Release-based age for a monthly print dated by observation month.
+
+    `release_age_bd` = business days since the observation month ended.
+    The print is the current release until the NEXT one is overdue,
+    i.e. while release_age_bd <= MONTHLY_RELEASE_WINDOW_BD.
+    """
+    if obs is None:
+        return {"obs_month": None, "release_age_bd": None, "release_current": None}
+    obs = pd.Timestamp(obs)
+    next_month_start = (obs.normalize().replace(day=1) + pd.offsets.MonthBegin(1)).date()
+    age = _busdays_between(next_month_start, today)
+    return {
+        "obs_month": obs.strftime("%Y-%m"),
+        "release_age_bd": age,
+        "release_current": age <= MONTHLY_RELEASE_WINDOW_BD,
+    }
 
 
 def indicator_freshness(key: str, d: dict | None) -> str:
@@ -131,6 +178,8 @@ def indicator_freshness(key: str, d: dict | None) -> str:
 
     - missing: no dict, or no usable staleness (FRED returned nothing).
     - cached last-good values (source="cache") are always "stale".
+    - partial blocks (partial=True, e.g. treasury with a missing leg) are
+      always "stale".
     - daily series: fresh iff staleness_days <= DAILY_FRESH_MAX_BD.
     - monthly series: fresh iff release_current is True. Legacy dicts
       without release_current fall back to the daily threshold.
@@ -141,6 +190,10 @@ def indicator_freshness(key: str, d: dict | None) -> str:
     if not isinstance(s, int) or isinstance(s, bool):
         return "missing"
     if d.get("source") == "cache":
+        return "stale"
+    if d.get("partial"):
+        # e.g. treasury with one leg missing: the block cannot be read
+        # (no spread), so it never counts as a fresh indicator.
         return "stale"
     cadence = d.get("cadence") or ("monthly" if key in MONTHLY_KEYS else "daily")
     if cadence == "monthly":
@@ -378,16 +431,9 @@ class MacroDataProvider:
         i.e. while release_age_bd <= MONTHLY_RELEASE_WINDOW_BD.
         """
         if series.empty:
-            return {"obs_month": None, "release_age_bd": None, "release_current": None}
+            return monthly_release_info(None, et_today())
         try:
-            obs = pd.Timestamp(series.index[-1])
-            next_month_start = (obs.normalize().replace(day=1) + pd.offsets.MonthBegin(1)).date()
-            age = _busdays_between(next_month_start, et_today())
-            return {
-                "obs_month": obs.strftime("%Y-%m"),
-                "release_age_bd": age,
-                "release_current": age <= MONTHLY_RELEASE_WINDOW_BD,
-            }
+            return monthly_release_info(pd.Timestamp(series.index[-1]), et_today())
         except Exception:
             return {"obs_month": None, "release_age_bd": None, "release_current": None}
 
@@ -443,13 +489,21 @@ class MacroDataProvider:
         # only as current as its stalest input).
         legs = [s for s in (us10y_series, us2y_series) if not s.empty]
         anchor = min(legs, key=lambda s: s.index[-1]) if legs else us10y_series
-        return {
+        out = {
             "us2y": us2y,
             "us10y": us10y,
             "spread_2_10": round(spread, 4) if spread is not None else None,
             "inverted": spread < 0 if spread is not None else None,
             **self._daily_meta(anchor, "DGS2", "DGS10"),
         }
+        # One leg missing (no fresh fetch and no cache): the curve cannot be
+        # read, so the block must not count as a fresh indicator — it is
+        # marked partial (→ STALE) and names the missing leg.
+        missing = [name for name, v in (("2-Year", us2y), ("10-Year", us10y)) if v is None]
+        if len(missing) == 1:
+            out["partial"] = True
+            out["missing_legs"] = missing
+        return out
 
     def get_fed_funds_rate(self) -> dict:
         """Daily effective fed funds rate (DFF), not the monthly FEDFUNDS.
