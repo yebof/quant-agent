@@ -17,10 +17,77 @@ from pydantic import ValidationError
 from src.agents.base import BaseAgent, AgentResult
 from src.data.earnings import EarningsReport
 from src.models import EarningsAnalysis
+from src.trading_calendar import et_today
 
 logger = logging.getLogger(__name__)
 
 PROMPT_PATH = Path(__file__).parent.parent.parent / "config" / "prompts" / "earnings_analyst.md"
+
+_JSON_BLOCK_RE = re.compile(r"```json\s*\n(.*?)\n```", re.DOTALL)
+
+# Prior-analysis context budget (2026-12 audit #9). The old raw 5000-char
+# slice of the saved markdown cut off strategic_direction / risk_flags /
+# strategy_consistency in ~80% of Opus-era priors (files grew to ~15KB),
+# i.e. exactly what step 9 (Strategy Consistency) compares against.
+_PRIOR_MAX_CHARS = 8000
+_PRIOR_RAW_FALLBACK_CHARS = 5000
+# Per-string clip levels tried in order until the JSON fits the budget.
+_PRIOR_STRING_CLIPS = (1500, 1000, 700, 500, 350, 250, 150)
+
+
+def _clip_strings(obj, limit: int):
+    """Clip every string value longer than `limit`; keys/structure untouched."""
+    if isinstance(obj, str):
+        return obj if len(obj) <= limit else obj[: limit - 1].rstrip() + "…"
+    if isinstance(obj, list):
+        return [_clip_strings(v, limit) for v in obj]
+    if isinstance(obj, dict):
+        return {k: _clip_strings(v, limit) for k, v in obj.items()}
+    return obj
+
+
+def _structured_prior(text: str, max_chars: int = _PRIOR_MAX_CHARS) -> str | None:
+    """Compact JSON of the fields a strategy-consistency comparison needs,
+    parsed from a saved analysis_*.md. None when the file has no parseable
+    JSON block (caller falls back to the raw slice).
+
+    Kept: form_type, filing_date, revenue + profitability headlines,
+    guidance, strategic_direction (full), risk_flags, the prior's own
+    strategy_consistency, investment_implications minus reasoning_chain.
+    Dropped: segments, cash_flow, balance_sheet, management_highlights,
+    reasoning_chain, data_quality (the bulky / per-quarter-only parts).
+    """
+    match = _JSON_BLOCK_RE.search(text or "")
+    if match is None:
+        return None
+    try:
+        full = json.loads(match.group(1))
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(full, dict):
+        return None
+    revenue = full.get("revenue") if isinstance(full.get("revenue"), dict) else {}
+    impl = full.get("investment_implications")
+    impl = ({k: v for k, v in impl.items() if k != "reasoning_chain"}
+            if isinstance(impl, dict) else impl)
+    prior = {
+        "form_type": full.get("form_type"),
+        "filing_date": full.get("filing_date"),
+        "revenue": {k: revenue.get(k) for k in ("total", "yoy_growth") if k in revenue},
+        "profitability": full.get("profitability"),
+        "guidance": full.get("guidance"),
+        "strategic_direction": full.get("strategic_direction"),
+        "risk_flags": full.get("risk_flags"),
+        "strategy_consistency": full.get("strategy_consistency"),
+        "investment_implications": impl,
+    }
+    prior = {k: v for k, v in prior.items() if v not in (None, {}, [])}
+    rendered = json.dumps(prior, indent=1, ensure_ascii=False)
+    for limit in _PRIOR_STRING_CLIPS:
+        if len(rendered) <= max_chars:
+            break
+        rendered = json.dumps(_clip_strings(prior, limit), indent=1, ensure_ascii=False)
+    return rendered
 
 
 class EarningsAnalystAgent(BaseAgent):
@@ -50,7 +117,12 @@ class EarningsAnalystAgent(BaseAgent):
 
 """
 
-        return f"""{prior_section}## Filing: {symbol} {form_type} (filed {filing_date})
+        # Today's ET date: the prompt's filing-freshness rule (90d / 180d vs
+        # today) needs it — without it Opus caveated "current date not
+        # supplied" in 109/111 analyses.
+        return f"""## Today (ET): {et_today()}
+
+{prior_section}## Filing: {symbol} {form_type} (filed {filing_date})
 
 {filing_text}
 
@@ -230,9 +302,23 @@ Analyze this filing and respond with JSON. Cite specific numbers from the text a
             for p in prior_analyses:
                 if str(p) != report.analysis_path:
                     try:
-                        prior = p.read_text()[:5000]
+                        raw = p.read_text()
                     except OSError:
                         continue
+                    structured = _structured_prior(raw)
+                    if structured is not None:
+                        prior = (
+                            f"Structured extract of the prior analysis ({p.name}; "
+                            "reasoning_chain and per-quarter detail omitted):\n"
+                            f"```json\n{structured}\n```"
+                        )
+                    else:
+                        logger.warning(
+                            "earnings: prior analysis %s has no parseable JSON "
+                            "block — falling back to a raw %d-char slice",
+                            p, _PRIOR_RAW_FALLBACK_CHARS,
+                        )
+                        prior = raw[:_PRIOR_RAW_FALLBACK_CHARS]
                     break
 
         result = self.run(

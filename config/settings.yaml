@@ -36,6 +36,12 @@ llm:
   risk_manager_max_tokens: 128000
   position_reviewer_max_tokens: 128000
   evening_analyst_max_tokens: 128000
+  # Per-agent Anthropic effort (low/medium/high/xhigh/max). Unset agents use
+  # env QUANT_AGENT_ANTHROPIC_EFFORT, else `high`. Tech runs at `medium`:
+  # Opus 5.5 thinking (can't be disabled) was over half of its ~120k output
+  # tokens per morning while 97-100% of its ratings come back neutral
+  # (2026-12 audit; tech was ~42% of all LLM spend).
+  tech_analyst_effort: medium
   # Meta-reflector runs once per quarter (--mode meta). Dense digest input
   # + structured QuarterlyMetaReflection output; Opus 5.5, gpt-6-astra failover.
   meta_reflector_model: "claude-opus-5-5"

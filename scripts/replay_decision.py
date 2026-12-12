@@ -67,8 +67,11 @@ def build_agent(agent_name: str, config):
         fb_key = config.api_keys.openai
     else:
         fb_key = config.api_keys.anthropic
+    # Same per-agent effort as production so a replay reflects the live
+    # model configuration, not just the prompt.
+    effort = getattr(config.llm, f"{base}_effort", None)
     return Cls(api_key=key, model=model, max_tokens=max_tokens,
-               fallback_model=fallback, fallback_api_key=fb_key)
+               fallback_model=fallback, fallback_api_key=fb_key, effort=effort)
 
 
 def main() -> None:

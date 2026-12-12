@@ -164,6 +164,10 @@ class Database:
                 input_tokens INTEGER,
                 output_tokens INTEGER,
                 cost_usd REAL,
+                -- Anthropic prompt-cache tiers (2026-12): SUBSETS of
+                -- input_tokens. NULL for older rows / non-cache providers.
+                cache_write_tokens INTEGER,
+                cache_read_tokens INTEGER,
                 timestamp TEXT NOT NULL DEFAULT (datetime('now'))
             );
 
@@ -284,6 +288,11 @@ class Database:
         _ensure_column("agent_logs", "input_tokens", "input_tokens INTEGER")
         _ensure_column("agent_logs", "output_tokens", "output_tokens INTEGER")
         _ensure_column("agent_logs", "cost_usd", "cost_usd REAL")
+        # Anthropic prompt-cache tiers (2026-12 audit #35) — subsets of
+        # input_tokens so cache hit rate is observable and cost_usd can be
+        # re-derived per tier. NULL on pre-upgrade rows.
+        _ensure_column("agent_logs", "cache_write_tokens", "cache_write_tokens INTEGER")
+        _ensure_column("agent_logs", "cache_read_tokens", "cache_read_tokens INTEGER")
         # codex r7 P1 #3: pending_protection_restores table for older DBs
         # that pre-date the orphaned-stop-restore queue. Idempotent.
         try:
@@ -846,16 +855,25 @@ class Database:
                          tokens_used: int, input_message: str = "",
                          input_tokens: int | None = None,
                          output_tokens: int | None = None,
-                         cost_usd: float | None = None):
+                         cost_usd: float | None = None,
+                         cache_write_tokens: int | None = None,
+                         cache_read_tokens: int | None = None):
+        def _tok(v):
+            # Only a real int lands in the cache columns — callers pass
+            # getattr(result, ...) and test doubles may hand us a MagicMock.
+            return v if isinstance(v, int) and not isinstance(v, bool) else None
+
         def _do():
             self.conn.execute(
                 """INSERT INTO agent_logs (agent_name, run_id, input_summary, input_message,
                    output_summary, full_response, model, tokens_used,
-                   input_tokens, output_tokens, cost_usd)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                   input_tokens, output_tokens, cost_usd,
+                   cache_write_tokens, cache_read_tokens)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (agent_name, run_id, input_summary, input_message, output_summary,
                  full_response, model, tokens_used,
-                 input_tokens, output_tokens, cost_usd),
+                 input_tokens, output_tokens, cost_usd,
+                 _tok(cache_write_tokens), _tok(cache_read_tokens)),
             )
             self.conn.commit()
         self._locked_write(_do, label="insert_agent_log")

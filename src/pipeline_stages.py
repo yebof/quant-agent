@@ -282,6 +282,8 @@ class MorningResearchStage:
                 input_tokens=ma_result.input_tokens,
                 output_tokens=ma_result.output_tokens,
                 cost_usd=ma_result.cost_usd,
+                cache_write_tokens=getattr(ma_result, "cache_write_tokens", None),
+                cache_read_tokens=getattr(ma_result, "cache_read_tokens", None),
             )
             ctx.macro_summary = macro_summary
             ctx.macro_analysis = macro_analysis
@@ -330,6 +332,8 @@ class MorningResearchStage:
                     input_tokens=ta_result.input_tokens,
                     output_tokens=ta_result.output_tokens,
                     cost_usd=ta_result.cost_usd,
+                    cache_write_tokens=getattr(ta_result, "cache_write_tokens", None),
+                    cache_read_tokens=getattr(ta_result, "cache_read_tokens", None),
                 )
             logger.info("Technical analysis complete: %d symbols in 1 LLM call", len(analyses))
         except Exception as e:
@@ -498,6 +502,8 @@ class DecisionStage:
             input_tokens=pm_result.input_tokens,
             output_tokens=pm_result.output_tokens,
             cost_usd=pm_result.cost_usd,
+            cache_write_tokens=getattr(pm_result, "cache_write_tokens", None),
+            cache_read_tokens=getattr(pm_result, "cache_read_tokens", None),
         )
 
         if not portfolio_decision:
@@ -748,6 +754,8 @@ class RiskStage:
             input_tokens=rm_result.input_tokens,
             output_tokens=rm_result.output_tokens,
             cost_usd=rm_result.cost_usd,
+            cache_write_tokens=getattr(rm_result, "cache_write_tokens", None),
+            cache_read_tokens=getattr(rm_result, "cache_read_tokens", None),
         )
 
         if not verdict or not verdict.approved:

@@ -285,18 +285,21 @@ class TradingPipeline:
             api_key=_key_for(config.llm.tech_analyst_model),
             model=config.llm.tech_analyst_model,
             max_tokens=config.llm.get_max_tokens("tech_analyst"),
+            effort=config.llm.get_effort("tech_analyst"),
             **_fallback_kwargs("tech_analyst"),
         )
         self.portfolio_manager = PortfolioManagerAgent(
             api_key=_key_for(config.llm.portfolio_manager_model),
             model=config.llm.portfolio_manager_model,
             max_tokens=config.llm.get_max_tokens("portfolio_manager"),
+            effort=config.llm.get_effort("portfolio_manager"),
             **_fallback_kwargs("portfolio_manager"),
         )
         self.risk_manager = RiskManagerAgent(
             api_key=_key_for(config.llm.risk_manager_model),
             model=config.llm.risk_manager_model,
             max_tokens=config.llm.get_max_tokens("risk_manager"),
+            effort=config.llm.get_effort("risk_manager"),
             **_fallback_kwargs("risk_manager"),
         )
         self.risk_engine = RiskRuleEngine(RiskConfig(
@@ -317,24 +320,28 @@ class TradingPipeline:
             api_key=_key_for(config.llm.position_reviewer_model),
             model=config.llm.position_reviewer_model,
             max_tokens=config.llm.get_max_tokens("position_reviewer"),
+            effort=config.llm.get_effort("position_reviewer"),
             **_fallback_kwargs("position_reviewer"),
         )
         self.evening_analyst = EveningAnalystAgent(
             api_key=_key_for(config.llm.evening_analyst_model),
             model=config.llm.evening_analyst_model,
             max_tokens=config.llm.get_max_tokens("evening_analyst"),
+            effort=config.llm.get_effort("evening_analyst"),
             **_fallback_kwargs("evening_analyst"),
         )
         self.news_analyst = NewsAnalystAgent(
             api_key=_key_for(config.llm.news_analyst_model),
             model=config.llm.news_analyst_model,
             max_tokens=config.llm.get_max_tokens("news_analyst"),
+            effort=config.llm.get_effort("news_analyst"),
             **_fallback_kwargs("news_analyst"),
         )
         self.macro_analyst = MacroAnalystAgent(
             api_key=_key_for(config.llm.macro_analyst_model),
             model=config.llm.macro_analyst_model,
             max_tokens=config.llm.get_max_tokens("macro_analyst"),
+            effort=config.llm.get_effort("macro_analyst"),
             **_fallback_kwargs("macro_analyst"),
         )
         self.news_provider = NewsDataProvider()
@@ -345,12 +352,14 @@ class TradingPipeline:
             api_key=_key_for(config.llm.earnings_analyst_model),
             model=config.llm.earnings_analyst_model,
             max_tokens=config.llm.get_max_tokens("earnings_analyst"),
+            effort=config.llm.get_effort("earnings_analyst"),
             **_fallback_kwargs("earnings_analyst"),
         )
         self.meta_reflector = MetaReflectorAgent(
             api_key=_key_for(config.llm.meta_reflector_model),
             model=config.llm.meta_reflector_model,
             max_tokens=config.llm.get_max_tokens("meta_reflector"),
+            effort=config.llm.get_effort("meta_reflector"),
             **_fallback_kwargs("meta_reflector"),
         )
         self.earnings_provider = EarningsDataProvider()
@@ -4963,8 +4972,17 @@ class TradingPipeline:
             )
             if intel_report:
                 report_dict = intel_report.model_dump()
+                # Bounded tracker (placeholder carry-forward, value clip, key
+                # cap) is what EVERY consumer sees: the persisted narrative,
+                # today's report file and the in-memory report PM reads.
+                saved_narrative = self.news_store.save_macro_narrative(
+                    report_dict["macro_narrative"])
+                if isinstance(saved_narrative, dict) and isinstance(
+                        saved_narrative.get("key_state_tracker"), dict):
+                    report_dict["macro_narrative"] = saved_narrative
+                    intel_report.macro_narrative.key_state_tracker = dict(
+                        saved_narrative["key_state_tracker"])
                 self.news_store.save_daily_report(report_dict, session=session)
-                self.news_store.save_macro_narrative(report_dict["macro_narrative"])
                 if report_dict.get("stock_news"):
                     self.news_store.save_stock_alerts(report_dict["stock_news"])
                 self.news_store.save_raw_headlines(
@@ -4984,6 +5002,8 @@ class TradingPipeline:
                 input_tokens=result.input_tokens,
                 output_tokens=result.output_tokens,
                 cost_usd=result.cost_usd,
+                cache_write_tokens=getattr(result, "cache_write_tokens", None),
+                cache_read_tokens=getattr(result, "cache_read_tokens", None),
             )
             return intel_report
         except Exception as e:
@@ -6515,6 +6535,8 @@ class TradingPipeline:
                 input_tokens=md_result.input_tokens,
                 output_tokens=md_result.output_tokens,
                 cost_usd=md_result.cost_usd,
+                cache_write_tokens=getattr(md_result, "cache_write_tokens", None),
+                cache_read_tokens=getattr(md_result, "cache_read_tokens", None),
             )
 
             # Risk check: if daily loss limit breached, force-sell all. Else:
@@ -6739,6 +6761,8 @@ class TradingPipeline:
                     input_tokens=agent_result.input_tokens,
                     output_tokens=agent_result.output_tokens,
                     cost_usd=agent_result.cost_usd,
+                    cache_write_tokens=getattr(agent_result, "cache_write_tokens", None),
+                    cache_read_tokens=getattr(agent_result, "cache_read_tokens", None),
                 )
             except Exception as e:
                 logger.error("Earnings preprocess: log insert failed for %s: %s", sym, e)
@@ -7214,6 +7238,8 @@ class TradingPipeline:
             input_tokens=ev_result.input_tokens,
             output_tokens=ev_result.output_tokens,
             cost_usd=ev_result.cost_usd,
+            cache_write_tokens=getattr(ev_result, "cache_write_tokens", None),
+            cache_read_tokens=getattr(ev_result, "cache_read_tokens", None),
         )
 
         # True close-to-close ("4pm-to-4pm") P&L. account.last_equity is the
@@ -7692,6 +7718,8 @@ class TradingPipeline:
                     input_tokens=ev_result.input_tokens,
                     output_tokens=ev_result.output_tokens,
                     cost_usd=ev_result.cost_usd,
+                    cache_write_tokens=getattr(ev_result, "cache_write_tokens", None),
+                    cache_read_tokens=getattr(ev_result, "cache_read_tokens", None),
                 )
             except Exception as exc:
                 logger.warning("meta_reflector agent_log insert failed: %s", exc)

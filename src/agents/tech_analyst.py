@@ -26,6 +26,33 @@ _CHUNK_SIZE = 25
 _CHUNK_WORKERS = max(1, int(os.environ.get("QUANT_AGENT_TECH_CHUNK_WORKERS", "3") or 3))
 
 
+def _fmt_price(value) -> str:
+    """Bar price for the prompt. yfinance OHLC are float32 widened to float64
+    (753.97998046875); printed raw they were ~36% of tech's input chars.
+    2 decimals (4 below $1) is the executable precision anyway — broker
+    _quantize_price rounds to the same tick."""
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        return str(value)
+    return f"{v:.4f}" if abs(v) < 1 else f"{v:.2f}"
+
+
+def _fmt_volume(value) -> str:
+    """Compact share volume: 12345678 -> 12.35M, 845000 -> 845.0K."""
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        return str(value)
+    if abs(v) >= 1e9:
+        return f"{v / 1e9:.2f}B"
+    if abs(v) >= 1e6:
+        return f"{v / 1e6:.2f}M"
+    if abs(v) >= 1e3:
+        return f"{v / 1e3:.1f}K"
+    return f"{int(v)}"
+
+
 class TechAnalystAgent(BaseAgent):
     @property
     def name(self) -> str:
@@ -93,10 +120,11 @@ class TechAnalystAgent(BaseAgent):
             indicators = item["indicators"]
             recent_bars = bars[-_BARS_PER_SYMBOL:] if len(bars) > _BARS_PER_SYMBOL else bars
             bars_text = "\n".join(
-                f"  {b.date}: O={b.open} H={b.high} L={b.low} C={b.close} V={b.volume}"
+                f"  {b.date}: O={_fmt_price(b.open)} H={_fmt_price(b.high)} "
+                f"L={_fmt_price(b.low)} C={_fmt_price(b.close)} V={_fmt_volume(b.volume)}"
                 for b in recent_bars
             )
-            current_price = recent_bars[-1].close if recent_bars else "N/A"
+            current_price = _fmt_price(recent_bars[-1].close) if recent_bars else "N/A"
             sections.append(f"""### {symbol}{_prior_line(symbol)}{_valuation_line(symbol)}
 Price (last {len(recent_bars)} daily bars):
 {bars_text}
@@ -173,6 +201,8 @@ Current close: {current_price}""")
         total_tokens = 0
         total_input_tokens = 0
         total_output_tokens = 0
+        total_cache_write = 0
+        total_cache_read = 0
         # cost_usd is None until at least one chunk produces a known
         # value; if ANY chunk produces None (unknown model in cost
         # table), merged stays None — partial sum across same-model
@@ -211,6 +241,8 @@ Current close: {current_price}""")
                 total_tokens += chunk_result.tokens_used
                 total_input_tokens += chunk_result.input_tokens
                 total_output_tokens += chunk_result.output_tokens
+                total_cache_write += chunk_result.cache_write_tokens or 0
+                total_cache_read += chunk_result.cache_read_tokens or 0
                 if chunk_result.cost_usd is None:
                     any_unknown_cost = True
                 else:
@@ -234,6 +266,8 @@ Current close: {current_price}""")
             input_tokens=total_input_tokens,
             output_tokens=total_output_tokens,
             cost_usd=merged_cost,
+            cache_write_tokens=total_cache_write,
+            cache_read_tokens=total_cache_read,
         )
         return merged, merged_result
 
