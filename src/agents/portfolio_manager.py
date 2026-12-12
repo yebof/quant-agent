@@ -23,12 +23,25 @@ PROMPT_PATH = Path(__file__).parent.parent.parent / "config" / "prompts" / "port
 # ---------------------------------------------------------------------------
 
 _ACTIONABLE_TECH_RATINGS = frozenset({"buy", "strong_buy", "sell", "strong_sell"})
-# A filing this many calendar days old (or newer) always gets the full block.
+# A filing this many calendar days old (or newer) on a name that is not held
+# and has no actionable Tech rating gets the "recent" tier: the condensed line
+# plus its guidance. Full blocks are reserved for names the PM can act on
+# today — in earnings season the recency arm alone used to put 44-66 full
+# blocks (~200-275k chars) into the PM input.
 EARNINGS_FULL_BLOCK_MAX_AGE_DAYS = 10
 # Free-text paragraphs inside a full block (strategy_consistency,
 # data_quality) were 1-3k chars each and mostly truncation caveats.
 EARNINGS_FREE_TEXT_CAP = 300
 EARNINGS_COMPACT_THESIS_CAP = 120
+# Per-field caps inside a full block (real cache p90: guidance ~580,
+# competitive ~480, initiative ~290, risk item ~340 chars) — trims tails only.
+EARNINGS_FULL_GUIDANCE_CAP = 600
+# Each filing metric (revenue, YoY, margins, EPS) leads with the headline
+# figure, then a derivation paragraph; ~1k chars per block before this cap.
+EARNINGS_FULL_METRIC_CAP = 160
+EARNINGS_FULL_ITEM_CAP = 300
+# Guidance line attached to a recent-tier condensed line.
+EARNINGS_RECENT_GUIDANCE_CAP = 300
 
 
 def _cap(text, n: int) -> str:
@@ -76,30 +89,48 @@ def _fmt_earnings_queued(ea: dict) -> str:
     )
 
 
+def _m(section: dict, key: str) -> str:
+    return _cap(section.get(key, "N/A"), EARNINGS_FULL_METRIC_CAP)
+
+
 def _fmt_earnings_full(ea: dict, analysis: dict) -> str:
     sym = ea.get("symbol", "?")
     impl = analysis.get("investment_implications", {}) or {}
     rev = analysis.get("revenue", {}) or {}
     prof = analysis.get("profitability", {}) or {}
-    guidance = analysis.get("guidance", "N/A")
+    guidance = _cap(analysis.get("guidance", "N/A"), EARNINGS_FULL_GUIDANCE_CAP)
     filing_label = f"{ea.get('form_type', '?')} ({ea.get('filing_date', '?')})"
     source_note = " [from cache]" if not ea.get("is_new") else " [new filing]"
 
     strat = analysis.get("strategic_direction", {}) or {}
     initiatives = strat.get("key_initiatives", [])
-    initiatives_text = "; ".join(initiatives[:3]) if initiatives else "not disclosed"
-    competitive = strat.get("competitive_positioning", "not disclosed")
+    initiatives_text = (
+        "; ".join(_cap(i, EARNINGS_FULL_ITEM_CAP) for i in initiatives[:3])
+        if initiatives else "not disclosed"
+    )
+    competitive = _cap(strat.get("competitive_positioning", "not disclosed"),
+                       EARNINGS_FULL_ITEM_CAP)
 
     # Risk flags (structured or legacy list)
     risks = analysis.get("risk_flags", {})
     if isinstance(risks, dict):
         strat_risks = risks.get("strategic_risks", [])
         ops_risks = risks.get("operational_risks", [])
-        strat_risks_text = "; ".join(strat_risks[:2]) if strat_risks else "none flagged"
-        ops_risks_text = "; ".join(ops_risks[:2]) if ops_risks else "none flagged"
+        strat_risks_text = (
+            "; ".join(_cap(r, EARNINGS_FULL_ITEM_CAP) for r in strat_risks[:2])
+            if strat_risks else "none flagged"
+        )
+        ops_risks_text = (
+            "; ".join(_cap(r, EARNINGS_FULL_ITEM_CAP) for r in ops_risks[:2])
+            if ops_risks else "none flagged"
+        )
         risk_line = f"- Strategic risks: {strat_risks_text}\n- Operational risks: {ops_risks_text}"
     else:
-        risk_line = f"- Risk flags: {'; '.join(risks[:3]) if risks else 'none flagged'}"
+        legacy = (
+            "; ".join(_cap(r, EARNINGS_FULL_ITEM_CAP) for r in risks[:3])
+            if risks else "none flagged"
+        )
+        risk_line = f"- Risk flags: {legacy}"
 
     consistency = analysis.get("strategy_consistency", "")
     consistency_line = (
@@ -110,9 +141,9 @@ def _fmt_earnings_full(ea: dict, analysis: dict) -> str:
 
     return (
         f"### {sym} — {filing_label}{source_note}\n"
-        f"- Filing metrics: Revenue {rev.get('total', 'N/A')} (YoY: {rev.get('yoy_growth', 'N/A')}), "
-        f"Gross margin {prof.get('gross_margin', 'N/A')}, Operating margin {prof.get('operating_margin', 'N/A')}, "
-        f"EPS {prof.get('eps', 'N/A')}\n"
+        f"- Filing metrics: Revenue {_m(rev, 'total')} (YoY: {_m(rev, 'yoy_growth')}), "
+        f"Gross margin {_m(prof, 'gross_margin')}, Operating margin {_m(prof, 'operating_margin')}, "
+        f"EPS {_m(prof, 'eps')}\n"
         f"- Filing guidance: {guidance}\n"
         f"- Strategy: {initiatives_text}\n"
         f"- Competitive positioning: {competitive}\n"
@@ -142,6 +173,14 @@ def _fmt_earnings_compact(ea: dict, analysis: dict) -> str:
     return " | ".join(parts)
 
 
+def _fmt_earnings_recent(ea: dict, analysis: dict) -> str:
+    line = _fmt_earnings_compact(ea, analysis)
+    guidance = analysis.get("guidance")
+    if _is_sourced(guidance):
+        line += f"\n  Guidance: {_cap(guidance, EARNINGS_RECENT_GUIDANCE_CAP)}"
+    return line
+
+
 def _render_earnings_section(
     earnings_analyses: list[dict] | None,
     *,
@@ -152,13 +191,15 @@ def _render_earnings_section(
 
     (a) queued / JUST FILED placeholders — verbatim, always.
     (b) full block — held symbols, symbols with an actionable Tech rating
-        today, and filings ≤ EARNINGS_FULL_BLOCK_MAX_AGE_DAYS old; the
-        free-text strategy_consistency / data_quality are capped.
-    (c) one line for everything else.
+        today, and newly analyzed filings; the free-text fields are capped.
+    (c) recent — any other filing ≤ EARNINGS_FULL_BLOCK_MAX_AGE_DAYS old:
+        the condensed line plus a capped guidance line.
+    (d) one condensed line for everything else.
     """
     if not earnings_analyses:
         return "## Earnings Analysis\nNo recent earnings filings available."
     full_items: list[str] = []
+    recent_items: list[str] = []
     compact_items: list[str] = []
     for ea in earnings_analyses:
         if not isinstance(ea, dict):
@@ -172,15 +213,23 @@ def _render_earnings_section(
         sym = ea.get("symbol", "?")
         age = _filing_age_days(ea.get("filing_date"), as_of)
         recent = age is not None and age <= EARNINGS_FULL_BLOCK_MAX_AGE_DAYS
-        if sym in full_symbols or recent or ea.get("is_new"):
+        if sym in full_symbols or ea.get("is_new"):
             full_items.append(_fmt_earnings_full(ea, analysis))
+        elif recent:
+            recent_items.append(_fmt_earnings_recent(ea, analysis))
         else:
             compact_items.append(_fmt_earnings_compact(ea, analysis))
-    if not full_items and not compact_items:
+    if not full_items and not recent_items and not compact_items:
         return "## Earnings Analysis\nNo recent earnings filings available."
     out = "## Earnings Analysis (from SEC Filings)"
     if full_items:
         out += "\n\n" + "\n\n".join(full_items)
+    if recent_items:
+        out += (
+            f"\n\n### Recent filings (condensed — not held, no actionable Tech "
+            f"rating today, filed ≤ {EARNINGS_FULL_BLOCK_MAX_AGE_DAYS} days ago)\n"
+            + "\n".join(recent_items)
+        )
     if compact_items:
         out += (
             f"\n\n### Other cached filings (condensed — not held, no actionable "

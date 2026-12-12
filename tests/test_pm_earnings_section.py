@@ -8,7 +8,9 @@ from datetime import date
 from unittest.mock import patch
 
 from src.agents.portfolio_manager import (
-    EARNINGS_FREE_TEXT_CAP, PortfolioManagerAgent, _render_earnings_section,
+    EARNINGS_FREE_TEXT_CAP, EARNINGS_FULL_ITEM_CAP, EARNINGS_FULL_METRIC_CAP,
+    EARNINGS_RECENT_GUIDANCE_CAP, PortfolioManagerAgent,
+    _render_earnings_section,
 )
 from src.models import Position, TechAnalysisResult, TechReasoningChain
 
@@ -104,9 +106,9 @@ def test_section_shrinks_vs_full_dump():
     assert len(tiered) < len(every_full) * 0.25, (len(tiered), len(every_full))
 
 
-def test_held_actionable_and_recent_keep_full_blocks():
+def test_held_and_actionable_keep_full_blocks():
     sec = _section(_msg(_filings()))
-    for sym in ("HELD", "TBUY", "TSELL", "FRESH"):
+    for sym in ("HELD", "TBUY", "TSELL"):
         assert f"### {sym} — 10-Q" in sec, sym
     # Full block content is present for those names...
     held_block = sec.split("### HELD — 10-Q")[1].split("\n### ")[0]
@@ -160,3 +162,63 @@ def test_new_filing_with_analysis_gets_full_block():
 def test_no_filings_message_unchanged():
     out = _render_earnings_section([], full_symbols=set(), as_of=AS_OF)
     assert out == "## Earnings Analysis\nNo recent earnings filings available."
+
+
+def test_recent_unactionable_filing_is_condensed_with_guidance():
+    """Review of audit #8: the recency arm put 44-66 full blocks into the
+    peak-season PM input. A fresh filing on a name the PM can't act on
+    today gets the condensed line plus its guidance, not the full read."""
+    sec = _section(_msg(_filings()))
+    assert "### FRESH —" not in sec
+    assert "### Recent filings (condensed" in sec
+    recent = sec.split("### Recent filings (condensed")[1].split("\n### ")[0]
+    lines = recent.splitlines()
+    i = next(n for n, l in enumerate(lines) if l.startswith("- FRESH — "))
+    assert "10-Q (2026-12-05): neutral (low)" in lines[i]
+    g = lines[i + 1]
+    assert g.startswith("  Guidance: Guidance text")
+    assert len(g) <= len("  Guidance: ") + EARNINGS_RECENT_GUIDANCE_CAP
+    # Old filings stay in the plain condensed tier.
+    assert "- OLD0 — " not in recent
+
+
+def test_recent_filing_without_sourced_guidance_has_no_guidance_line():
+    ea = _ea("NOGUIDE", filing_date="2026-12-08")
+    ea["analysis"]["guidance"] = "N/A"
+    out = _render_earnings_section([ea], full_symbols=set(), as_of=AS_OF)
+    assert "- NOGUIDE — " in out
+    assert "Guidance:" not in out
+
+
+def test_peak_season_recent_filings_stay_within_budget():
+    """~60 fresh filings on unheld, non-actionable names (the 11/06 shape)
+    must not balloon the section the way 66 full blocks (274k chars) did."""
+    eas = [_ea(f"R{i}", filing_date="2026-12-08") for i in range(60)]
+    out = _render_earnings_section(eas, full_symbols=set(), as_of=AS_OF)
+    assert "### R0 —" not in out
+    assert len(out) < 60 * 750, len(out)
+
+
+def test_full_block_fields_are_capped():
+    a = _analysis("BIG", truncated=False)
+    a["revenue"]["total"] = "$10.0B headline; " + "derivation " * 100
+    a["profitability"]["eps"] = "$1.10; " + "derivation " * 100
+    a["guidance"] = "G " * 1000
+    a["strategic_direction"]["key_initiatives"] = ["I " * 500] * 3
+    a["strategic_direction"]["competitive_positioning"] = "C " * 500
+    a["risk_flags"] = {"strategic_risks": ["S " * 500] * 2,
+                       "operational_risks": ["O " * 500] * 2}
+    ea = {"symbol": "BIG", "analysis": a, "is_new": False,
+          "form_type": "10-Q", "filing_date": "2026-09-01"}
+    out = _render_earnings_section([ea], full_symbols={"BIG"}, as_of=AS_OF)
+    lines = {l.split(":")[0]: l for l in out.splitlines() if l.startswith("- ")}
+    metrics = lines["- Filing metrics"]
+    assert "Revenue $10.0B headline;" in metrics and "EPS $1.10;" in metrics
+    assert len(metrics) < 5 * EARNINGS_FULL_METRIC_CAP + 120
+    assert len(lines["- Competitive positioning"]) <= (
+        len("- Competitive positioning: ") + EARNINGS_FULL_ITEM_CAP)
+    assert len(lines["- Strategy"]) <= len("- Strategy: ") + 3 * (EARNINGS_FULL_ITEM_CAP + 2)
+    assert len(lines["- Strategic risks"]) <= (
+        len("- Strategic risks: ") + 2 * (EARNINGS_FULL_ITEM_CAP + 2))
+    assert len(lines["- Filing guidance"]) < 700
+    assert len(out) < 4600, len(out)   # uncapped: ~12k

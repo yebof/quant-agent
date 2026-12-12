@@ -176,11 +176,12 @@ Read **PM Briefing** first for orientation, then drill down:
 
 Read the Earnings Analyst's output for each symbol with filings. The
 full read (metrics, guidance, strategy, risks, data quality) is shown
-for names you hold, names Tech rates buy/strong_buy/sell/strong_sell
-today, and filings ≤ 10 days old. Every other cached filing is one
-condensed line (sentiment/conviction, sourced revenue, thesis,
-data-quality flag `OK`/`TRUNCATED`) — enough to check for a red flag,
-not a reason on its own to open a position.
+for names you hold and names Tech rates buy/strong_buy/sell/strong_sell
+today. Every other cached filing is one condensed line
+(sentiment/conviction, sourced revenue, thesis, data-quality flag
+`OK`/`TRUNCATED`), plus its guidance when the filing is ≤ 10 days old —
+enough to check for a red flag, not a reason on its own to open a
+position.
 
 - Are filing metrics (revenue, margins) strong or weak?
 - Is management guidance optimistic or cautious?
