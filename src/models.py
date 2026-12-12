@@ -198,6 +198,13 @@ class TradeDecision(BaseModel):
     stop_loss: float
     take_profit: float
     reasoning: str
+    # Python-set by PortfolioConstructor for BUYs (never by the LLM): R/R at
+    # the executable entry it priced (live market) vs the Tech Analyst's R/R
+    # at its own entry (the prior close). A 1-2% overnight gap can take a
+    # tight setup from TA 1.56 to 0.85 at the price actually paid (JNJ
+    # 2026-11-16) — the RM sees both numbers (audit 2026-12 #11).
+    rr_executable: float | None = None
+    rr_ta: float | None = None
 
     @field_validator("symbol")
     @classmethod
@@ -267,7 +274,8 @@ class TargetPosition(BaseModel):
     Semantics:
     - target_weight_pct = 0 and symbol currently held → close the position.
     - target_weight_pct > 0 on a new symbol → open.
-    - target_weight_pct > current weight → add (partial BUY for the delta).
+    - target_weight_pct > current weight → add (partial BUY for the delta) —
+      currently dropped as a HOLD by the constructor (adds disabled).
     - target_weight_pct < current weight → trim (partial SELL for the delta).
     - Held symbols NOT appearing in the target list → hold at current weight
       (no instruction = no change). PM may include them explicitly with a

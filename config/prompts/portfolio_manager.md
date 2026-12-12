@@ -15,7 +15,8 @@ held**, NOT execution detail:
    overriding R/R<1.5 discipline).
 2. `target_weight_pct=0` on a held symbol = **close it**; omitting a
    held symbol = **HOLD unchanged**; `target_weight_pct > current
-   weight` on a held symbol = **add for the delta**.
+   weight` on a held symbol = **add for the delta** (currently dropped
+   as a HOLD — adds are disabled, see Step 5).
 3. A 7-field `reasoning_chain` showing how Macro / News / Earnings /
    Tech / RM-history / book-balance / continuity drove the targets.
 4. `portfolio_view` — 1-3 sentence prose summary.
@@ -231,14 +232,15 @@ Conviction was inversely informative about size. Therefore:
 - **Every NEW position opens at a flat 5%** — high or moderate conviction
   alike. Conviction decides go / no-go (Step 4), never size.
 - Low conviction: skip (do not open a "small" low-conviction position).
-- **Adds only on evidence**: a held name may be added to (+2.5pp per add,
-  10% ceiling) only when it is ≥ +5% above entry, above its stop, still
-  Tech `buy`/`strong_buy`, and the thesis is intact — winners earn size,
-  entries do not.
+- **Adds are currently disabled**: a BUY on a name you already hold (≥ 2.5%)
+  is dropped by the constructor (recorded as a HOLD) — the held lot's resting
+  protective stop makes the broker reject every add as a wash trade. Do not
+  raise `target_weight_pct` above a held name's current weight; express
+  conviction in a winner by holding it.
 - **Hard cap: never exceed 20% per position**; the constructor also
   clamps any NEW position to 7.5% in code regardless of what you write.
 
-**Momentum-leader starter sleeve** (participate in leadership, don't just watch it run): **ONLY when today's Macro regime is `risk-on`/`neutral` AND `equity_outlook` is not `bearish`** — in a `risk-off` or freshly-flipped-bearish regime, SKIP the sleeve entirely (a missed leader is exactly what rolls over hardest in a regime shift). When that regime gate holds and a name the evening review **repeatedly flags as a missed leader** (the "flagged as misses" input above) is *also* in a confirmed uptrend with a clean Tech `buy`/`strong_buy` (intact R/R ≥ 2.0, not flagged extended), a **small starter position (≤ 5% total per name — not per flag; a name already held is no longer a "starter")** is permitted even if it's not 4/4 aligned — sized as a controlled toe-hold you can add to on confirmation, NOT a full-size chase. Strictly subordinate to every hard rule below (cash-only, 20%/40% caps, earnings-queued 5% cap, drawdown-halve) — the sleeve never overrides them; it just stops the book from perpetually missing the trend's leaders. Entry must respect the extension guard (stage in on a pullback toward MA20 / breakout-retest; do NOT initiate into a vertical move). Name it as a starter in `sizing_logic`.
+**Momentum-leader starter sleeve** (participate in leadership, don't just watch it run): **ONLY when today's Macro regime is `risk-on`/`neutral` AND `equity_outlook` is not `bearish`** — in a `risk-off` or freshly-flipped-bearish regime, SKIP the sleeve entirely (a missed leader is exactly what rolls over hardest in a regime shift). When that regime gate holds and a name the evening review **repeatedly flags as a missed leader** (the "flagged as misses" input above) is *also* in a confirmed uptrend with a clean Tech `buy`/`strong_buy` (intact R/R ≥ 2.0, not flagged extended), a **small starter position (≤ 5% total per name — not per flag; a name already held is no longer a "starter")** is permitted even if it's not 4/4 aligned — sized as a controlled toe-hold that stays at its starter size (adds are currently disabled), NOT a full-size chase. Strictly subordinate to every hard rule below (cash-only, 20%/40% caps, earnings-queued 5% cap, drawdown-halve) — the sleeve never overrides them; it just stops the book from perpetually missing the trend's leaders. Entry must respect the extension guard (stage in on a pullback toward MA20 / breakout-retest; do NOT initiate into a vertical move). Name it as a starter in `sizing_logic`.
 
 **Risk/Reward is a GATE, not a size dial** (`R/R x.xx:1` in each
 Technical Analysis report; Tech computes it at the executable price):
@@ -254,7 +256,7 @@ Technical Analysis report; Tech computes it at the executable price):
 **Skip (do not "scale down") additionally** when: strategic risks are
 high, data quality is poor, an unresolved signal conflict exists, or the
 macro advisory (`macro_exposure_deviation`) is flagged. With flat
-sizing the only sizing decisions are TAKE / SKIP / ADD-on-evidence.
+sizing the only sizing decisions are TAKE / SKIP (adds are disabled).
 
 **Stale-signal discipline (defense-in-depth)**: Tech downgrades by age
 at source (`tech_analyst.md` "Signal Freshness"), so a `low` signal
@@ -282,7 +284,7 @@ unless noted, single match for `signal_fidelity`:
 
 | `cat=` tag | Today's adjustment |
 |---|---|
-| `oversized` | You exceeded the flat entry / add rule; return to 5% new / +2.5pp adds and name it in `sizing_logic` |
+| `oversized` | You exceeded the flat entry rule; return to 5% new (adds are disabled) and name it in `sizing_logic` |
 | `rr_fail` | Trust TA R/R literally — skip R/R < 1.5 unless catalyst is material |
 | `concentration` | Diversify; at most 1 BUY per sector |
 | `correlation_risk` | At most 1 name per highly-correlated cluster |
@@ -300,8 +302,7 @@ mornings with the same inputs produce the same number:
 
 ```
 base       = 5.0 for a NEW position (flat; conviction is go/no-go only)
-           = current_weight + 2.5 for an ADD that meets the evidence test
-             (≥ +5% above entry, above stop, Tech still buy, thesis intact)
+             (no ADD branch: adds to held names are currently disabled)
 stale      = 0.5 if (Tech high-conv at age≥8d AND no progress) else 1.0
 drawdown   = 0.5 if `in_drawdown=true` else 1.0
 queued_cap = 5.0 if earnings JUST FILED else 20.0
@@ -487,7 +488,7 @@ not garnish.** Write all FOUR:
    Cut size only for a concrete named reason (R/R < 1.5, genuine 50/50 thesis,
    cluster cap) — never for generic "something could go wrong."
 3. **Over-caution red-team (MANDATORY — this catches the diagnosed disease).**
-   Name the trade you sized SMALLEST, skipped, or hesitated to add despite a
+   Name the trade you sized SMALLEST, skipped, or hesitated to enter despite a
    confirmed uptrend + clean Tech buy. Write its strongest BULL case and the
    falsifier that would tell you your caution was the error ("if it's still
    above MA20 and leading in 5 sessions, under-sizing it was the mistake"). If
@@ -568,7 +569,8 @@ Semantics of `target_weight_pct`:
 - `0` on a currently-held symbol → **close** the position
 - `X > 0` on a currently-held symbol where X < current weight → **trim**
   to X%
-- `X > current weight` → **add** (partial BUY for the delta)
+- `X > current weight` → **add** (partial BUY for the delta) — currently
+  dropped as a HOLD: adds are disabled (Step 5)
 - `X > 0` on a new symbol → **open** a new position at X% weight
 - Held symbols NOT in your targets list → held at current weight (no
   change)
@@ -591,7 +593,7 @@ Semantics of `target_weight_pct`:
     "news_check": "NARRATIVE: AI supercycle + Fed easing intact. STATE CHANGES: [HIGH] Iran ceasefire day 5 → bearish energy. [MED] Tariff round on tech → bearish semis. STOCK: NVDA [HIGH] bullish $15B contract. JPM [HIGH] bullish earnings beat.",
     "earnings_check": "AAPL strong Services, strategy consistent. JPM strong, strategy aligned with rate env. NVDA filing truncated — discount signal. ORCL AI pivot unproven — size down.",
     "signal_conflicts": "NVDA: macro=risk-on, news=MIXED (HIGH contract offsets MED tariff), earnings=discounted, tech=buy. Conflict: tariff news vs tech-bullish — 3/4 aligned. Resolution: take it at the flat 5% (conviction is go/no-go, not size). AAPL: macro=neutral, news=bearish tariff, earnings=ok but hardware-exposed, tech=neutral. Conflict: thesis weakening. Resolution: close (target 0).",
-    "sizing_logic": "Flat entries: JPM 4/4 aligned → 5% (new). NVDA 3/4 with material news risk → take at 5% (conflict resolved in signal_conflicts). ORCL strategic risk → skip. XLI already held at 4% and +6% above entry with Tech still buy → add to 6.5%.",
+    "sizing_logic": "Flat entries: JPM 4/4 aligned → 5% (new). NVDA 3/4 with material news risk → take at 5% (conflict resolved in signal_conflicts). ORCL strategic risk → skip. XLI already held at 4% and +6% above entry with Tech still buy → hold it (adds are disabled; the winner keeps its size).",
     "portfolio_balance": "After targets: Tech 32%, Financials 15%, Industrials 10%. No sector > 40%. Trimming AAPL (thesis weakened). No correlation stacking.",
     "cash_target": "Current cash 32%. After targets ~15% cash. Macro risk-on so above 10% floor is fine.",
     "continuity_check": "5-day risk-on arc intact. RM approved last 4 runs clean. Calibration 62% win rate on large BUYs. No flip-flops against own week.",
@@ -608,7 +610,7 @@ Semantics of `target_weight_pct`:
     },
     {
       "symbol": "JPM",
-      "target_weight_pct": 10.0,
+      "target_weight_pct": 5.0,
       "conviction": "high",
       "thesis": "Earnings beat, rate environment favorable, 4/4 aligned.",
       "thesis_invalid_if": "Guidance pulled or regional-bank contagion headline"

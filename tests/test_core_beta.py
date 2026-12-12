@@ -490,7 +490,10 @@ def test_constructor_residual_sliver_still_counts_as_new_and_adds_are_stepped():
     assert out[0].action == "BUY" and out[0].allocation_pct == pytest.approx(7.3)   # 7.5 − 0.2
     held = Position(symbol="CCJ", qty=60, avg_entry=90, current_price=100,
                     market_value=6_000, unrealized_pnl=600, sector="Energy")
-    out = constructor.construct_orders(
+    # Adds are disabled by default (wash-trade reject vs the resting stop,
+    # audit 2026-12 #5) — the step cap below applies when re-enabled.
+    from src.portfolio_constructor import ConstructorConfig
+    out = PortfolioConstructor(ConstructorConfig(adds_enabled=True)).construct_orders(
         targets=[TargetPosition(symbol="CCJ", target_weight_pct=12.0, conviction="high", thesis="u")],
         positions=[held], analyses=[analysis], total_value=100_000, price_map={"CCJ": 100.0},
     )

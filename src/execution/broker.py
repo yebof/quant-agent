@@ -1136,6 +1136,78 @@ class AlpacaBroker:
 
         return last_status
 
+    # States in which a cancelled protective stop no longer holds shares
+    # (held_for_orders released). `filled` counts: the stop triggered while
+    # pending_cancel — its shares are gone, which the caller's live-qty
+    # re-read then sees.
+    _CANCEL_SETTLED_STATES = frozenset({
+        "canceled", "cancelled", "expired", "filled", "replaced", "rejected",
+    })
+
+    def wait_for_cancels_settled(
+        self,
+        symbol: str,
+        cancelled_ids: list[str],
+        timeout_seconds: float = 15.0,
+        poll_interval: float = 0.5,
+    ) -> tuple[bool, dict[str, dict]]:
+        """Poll each cancelled stop until Alpaca reports it terminal.
+
+        Alpaca acknowledges ``cancel_order_by_id`` immediately but keeps the
+        stop's shares ``held_for_orders`` until the order actually reaches
+        ``canceled`` — 1-11s observed at the open (2026-09-25..10-06: 5 of 20
+        morning protected SELLs were rejected 40310000 'insufficient qty
+        available' ~0.5s after the cancel, the in-line restore then failed the
+        same way, and the position rode stopless ~25 min until the next WAL
+        drain). A stop that is still ``pending_cancel`` can also still
+        trigger, so the caller's live-qty re-read is only trustworthy after
+        this returns settled.
+
+        Returns ``(settled, outcomes)``: ``settled`` is True iff every id
+        reached a settled state before the deadline; ``outcomes`` maps id →
+        ``{"status", "filled_qty"}`` for the ids that settled (a stop that
+        ended ``filled`` / partially filled reduced the position). A poll
+        error counts as not-yet-settled for that round — it never fails open.
+        """
+        ids = [str(i) for i in cancelled_ids if i]
+        outcomes: dict[str, dict] = {}
+        if not ids:
+            return True, outcomes
+        deadline = time.monotonic() + timeout_seconds
+        last_status: dict[str, str] = {}
+        while True:
+            for oid in ids:
+                if oid in outcomes:
+                    continue
+                try:
+                    order = self.client.get_order_by_id(oid)
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(
+                        "wait_for_cancels_settled: poll failed for %s stop %s: %s",
+                        symbol, oid, exc,
+                    )
+                    continue
+                status = str(getattr(getattr(order, "status", None), "value",
+                                     getattr(order, "status", ""))).lower()
+                last_status[oid] = status
+                if status in self._CANCEL_SETTLED_STATES:
+                    try:
+                        filled_qty = float(getattr(order, "filled_qty", 0) or 0)
+                    except (TypeError, ValueError):
+                        filled_qty = 0.0
+                    outcomes[oid] = {"status": status, "filled_qty": filled_qty}
+            if len(outcomes) == len(ids):
+                return True, outcomes
+            if time.monotonic() >= deadline:
+                pending = {oid: last_status.get(oid, "unknown")
+                           for oid in ids if oid not in outcomes}
+                logger.error(
+                    "wait_for_cancels_settled: %s stop cancel(s) not settled "
+                    "after %.0fs: %s", symbol, timeout_seconds, pending,
+                )
+                return False, outcomes
+            time.sleep(poll_interval)
+
     def submit_order(self, symbol: str, qty: float, side: str,
                      limit_price: float | None = None,
                      stop_loss_price: float | None = None,

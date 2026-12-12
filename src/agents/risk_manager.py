@@ -59,9 +59,19 @@ class RiskManagerAgent(BaseAgent):
                 )
             else:
                 alloc = f"{d.allocation_pct}% of portfolio"
+            # audit 2026-12 #11: the RM's only R/R number used to be TA's,
+            # computed at TA's entry (prior close); the constructor prices at
+            # the live market with TA's stop/target, so a gap-up silently
+            # shrinks it. Show the executable R/R next to TA's.
+            rr_bit = ""
+            rr_exec = getattr(d, "rr_executable", None)
+            if d.action == "BUY" and isinstance(rr_exec, (int, float)):
+                rr_ta = getattr(d, "rr_ta", None)
+                ta_str = f"{rr_ta:.2f}" if isinstance(rr_ta, (int, float)) else "n/a"
+                rr_bit = f" | R/R {rr_exec:.2f} (executable) vs TA {ta_str}"
             return (
                 f"- {d.action} {d.symbol}: {alloc} | Entry: ${d.entry_price} | "
-                f"Stop: ${d.stop_loss} | Target: ${d.take_profit}\n  Reasoning: {d.reasoning}"
+                f"Stop: ${d.stop_loss} | Target: ${d.take_profit}{rr_bit}\n  Reasoning: {d.reasoning}"
             )
 
         decisions_text = "\n".join(
