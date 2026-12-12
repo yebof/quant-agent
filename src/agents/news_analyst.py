@@ -152,7 +152,10 @@ State changes captured earlier:
                 summary = getattr(item_by_key[key], "summary", "")
                 if summary:
                     stock_lines.append(f"    > {summary[:200]}")
-            stock_section = f"## Stock-Specific News (mentions of universe symbols)\n\n" + "\n".join(stock_lines)
+            stock_section = (
+                "## Stock-Specific News (symbol-tagged [Alpaca/...] items + "
+                "headlines naming a universe company)\n\n" + "\n".join(stock_lines)
+            )
         else:
             stock_section = "## Stock-Specific News\nNo universe symbols detected in today's headlines."
 
@@ -300,8 +303,18 @@ Analyze all the above and produce your intelligence report as JSON."""
         except Exception as e:
             logger.error("Failed to parse news intelligence report: %s", e)
             return None, result
+        # Ground against everything the model was shown: the general block
+        # AND the stock-specific block (Alpaca symbol-tagged items are not
+        # in news_text) — the prompt tells it either block counts.
+        grounding_text = news_text
+        if isinstance(stock_mentions, dict) and stock_mentions:
+            extra = [
+                f"{getattr(i, 'title', '')} {getattr(i, 'summary', '')}"
+                for items in stock_mentions.values() for i in (items or [])
+            ]
+            grounding_text = news_text + "\n" + "\n".join(extra)
         report = self._filter_hallucinated_state_changes(
-            report, news_text, prior_session_report=prior_session_report,
+            report, grounding_text, prior_session_report=prior_session_report,
         )
         return report, result
 

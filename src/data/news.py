@@ -12,13 +12,16 @@ logger = logging.getLogger(__name__)
 
 RSS_FEEDS = {
     # Financial / Markets
-    "Reuters Business": "https://www.reutersagency.com/feed/?best-topics=business-finance",
+    # 2026-12 audit: Reuters (reutersagency.com, HTTP 404), AP (rsshub.app,
+    # HTTP 403) and MarketWatch Markets (marketpulse, frozen since
+    # 2025-07-03 so the 24h cutoff drops every entry) were removed — none of
+    # the three ever produced a single item across 168 snapshots
+    # (2026-04-15..12-11). Per-stock coverage now comes from the
+    # symbol-tagged Alpaca News source (`fetch_alpaca_symbol_news`).
     "CNBC Top News": "https://search.cnbc.com/rs/search/combinedcms/view.xml?partnerId=wrss01&id=100003114",
     "CNBC Economy": "https://search.cnbc.com/rs/search/combinedcms/view.xml?partnerId=wrss01&id=20910258",
     "MarketWatch Top": "https://feeds.marketwatch.com/marketwatch/topstories/",
-    "MarketWatch Markets": "https://feeds.marketwatch.com/marketwatch/marketpulse/",
     # Macro / Policy / Politics
-    "AP Business": "https://rsshub.app/apnews/topics/business",
     "BBC Business": "https://feeds.bbci.co.uk/news/business/rss.xml",
     "NPR Economy": "https://feeds.npr.org/1017/rss.xml",
     # Fed / Treasury
@@ -27,6 +30,156 @@ RSS_FEEDS = {
 
 USER_AGENT = "Mozilla/5.0 (quant-agent/0.1)"
 FETCH_TIMEOUT = 10
+
+# Prompt item cap for the general-news block. A normal 24h run carries
+# ~56-72 items (2026-04..12 snapshots); the old flat 50 dropped the oldest
+# 10-24 on every run and squeezed a Monday 72h window to the newest 50.
+# The cap now scales with the lookback (60 per 24h, ceiling 100) and is
+# shared out per source (`_select_for_prompt`), so one long-retention feed
+# can't crowd the others out of the window.
+PROMPT_ITEMS_PER_DAY = 60
+PROMPT_ITEMS_MAX = 100
+
+# Alpaca News (symbol-tagged, existing Alpaca keys). Bounded on every axis:
+# priority request (held names + recent PM targets) then one request for
+# the rest of the universe; short HTTP timeout; any failure degrades to {}.
+# Feeds ONLY the news analyst's stock-specific section — never the PM.
+ALPACA_NEWS_TIMEOUT_S = 10.0
+ALPACA_NEWS_PRIORITY_LIMIT = 30
+ALPACA_NEWS_REST_LIMIT = 20
+ALPACA_NEWS_MAX_PRIORITY_SYMBOLS = 40
+ALPACA_NEWS_PER_SYMBOL = 3
+# Market wraps / "stocks to watch" items are tagged with a dozen tickers and
+# say nothing specific about any one of them.
+ALPACA_NEWS_MAX_TAGS = 4
+
+# Tickers that are ordinary English words / common acronyms. A bare
+# uppercase hit on these is not evidence the company is in the news
+# ("NOW", "COST", "LOW", "SO", BBC's "MP" = Member of Parliament, "BA" =
+# British Airways, "LNG" the commodity, "RTX" the Nvidia GPU line, "AMT"
+# the tax, "CRM"/"EMR" the software categories, "HD" the resolution, "GE
+# Vernova" ≠ GE). They count only in an explicit ticker form — cashtag
+# ($NOW), parenthesized (NOW) or exchange-prefixed (NYSE: NOW) — or via a
+# company-name alias below.
+_AMBIGUOUS_TICKERS = frozenset({
+    "NOW", "COST", "SO", "LOW", "NET", "DE", "O", "V", "CAT", "PATH", "MP",
+    "SPY", "GE", "MA", "MS", "BA", "HD", "LNG", "RTX", "AMT", "CRM", "EMR",
+    "ON", "IT", "ALL", "A", "KO", "SH", "DIS", "PG", "GD",
+})
+
+# Company name → ticker aliases (case-sensitive, word-bounded). Headlines
+# name companies far more often than they print tickers: across the last 60
+# snapshots "Nvidia" appeared in 267 headlines with 0 NVDA tags. Only names
+# that are unambiguous when capitalized are listed (no "Visa", "Freeport",
+# "Constellation", "Williams"); filtered to the live universe at match time.
+_NAME_ALIASES: dict[str, tuple[str, ...]] = {
+    "NVDA": ("Nvidia", "NVIDIA"),
+    "MSFT": ("Microsoft",),
+    "GOOGL": ("Alphabet", "Google"),
+    "AMZN": (r"Amazon(?!\s+(?:rainforest|river|basin|jungle))",),
+    "AAPL": ("Apple",),
+    "META": ("Meta Platforms", r"Meta(?![-\w])"),
+    "TSLA": ("Tesla",),
+    "MU": ("Micron",),
+    "AVGO": ("Broadcom",),
+    "AMD": ("Advanced Micro Devices",),
+    "ORCL": ("Oracle",),
+    "CRM": ("Salesforce",),
+    "MRVL": ("Marvell",),
+    "TSM": ("TSMC", "Taiwan Semiconductor"),
+    "PLTR": ("Palantir",),
+    "NET": ("Cloudflare",),
+    "PATH": ("UiPath",),
+    "JPM": ("JPMorgan", "JP Morgan"),
+    "GS": ("Goldman Sachs",),
+    "MA": ("Mastercard",),
+    "BAC": ("Bank of America",),
+    "BRK-B": ("Berkshire Hathaway",),
+    "UNH": ("UnitedHealth",),
+    "JNJ": ("Johnson & Johnson",),
+    "LLY": ("Eli Lilly",),
+    "PFE": ("Pfizer",),
+    "XOM": ("Exxon", "ExxonMobil"),
+    "CVX": ("Chevron",),
+    "COP": ("ConocoPhillips",),
+    "EQNR": ("Equinor",),
+    "OXY": ("Occidental Petroleum",),
+    "VLO": ("Valero",),
+    "COST": ("Costco",),
+    "WMT": ("Walmart",),
+    "MCD": ("McDonald[\u2019']s",),
+    "PG": ("Procter & Gamble",),
+    "KO": ("Coca-Cola",),
+    "SBUX": ("Starbucks",),
+    "NKE": ("Nike",),
+    "HD": ("Home Depot",),
+    "GME": ("GameStop",),
+    "CAT": ("Caterpillar",),
+    "GE": ("GE Aerospace",),
+    "GEV": ("GE Vernova",),
+    "HON": ("Honeywell",),
+    "UPS": ("United Parcel Service",),
+    "BA": ("Boeing",),
+    "DE": ("John Deere", "Deere & Co"),
+    "RKLB": ("Rocket Lab",),
+    "ZS": ("Zscaler",),
+    "NOK": ("Nokia",),
+    "NFLX": ("Netflix",),
+    "DIS": ("Disney",),
+    "CMCSA": ("Comcast",),
+    "MP": ("MP Materials",),
+    "NEE": ("NextEra",),
+    "VST": ("Vistra",),
+    "OKLO": ("Oklo",),
+    "CEG": ("Constellation Energy",),
+    "ENPH": ("Enphase",),
+    "CCJ": ("Cameco",),
+    "NUE": ("Nucor",),
+    "WDC": ("Western Digital",),
+    "SNDK": ("SanDisk", "Sandisk"),
+    "AMT": ("American Tower",),
+    "EQIX": ("Equinix",),
+    "NOW": ("ServiceNow",),
+    "ADBE": ("Adobe",),
+    "PANW": ("Palo Alto Networks",),
+    "CRWD": ("CrowdStrike",),
+    "AMAT": ("Applied Materials",),
+    "LRCX": ("Lam Research",),
+    "QCOM": ("Qualcomm",),
+    "ANET": ("Arista Networks",),
+    "VRT": ("Vertiv",),
+    "ABBV": ("AbbVie",),
+    "MRK": ("Merck",),
+    "TMO": ("Thermo Fisher",),
+    "ISRG": ("Intuitive Surgical",),
+    "NVO": ("Novo Nordisk",),
+    "AXP": ("American Express",),
+    "BLK": ("BlackRock",),
+    "MS": ("Morgan Stanley",),
+    "SPGI": ("S&P Global",),
+    "COIN": ("Coinbase",),
+    "BKNG": ("Booking Holdings",),
+    "LOW": ("Lowe[\u2019']s",),
+    "UBER": ("Uber",),
+    "PEP": ("PepsiCo",),
+    "LMT": ("Lockheed Martin", "Lockheed"),
+    "RTX": ("Raytheon", "RTX Corp"),
+    "NOC": ("Northrop Grumman", "Northrop"),
+    "GD": ("General Dynamics",),
+    "EMR": ("Emerson Electric",),
+    "UNP": ("Union Pacific",),
+    "LNG": ("Cheniere",),
+    "KMI": ("Kinder Morgan",),
+    "SO": ("Southern Company", "Southern Co"),
+    "DUK": ("Duke Energy",),
+    "TLN": ("Talen Energy",),
+    "FSLR": ("First Solar",),
+    "FCX": ("Freeport-McMoRan",),
+    "NEM": ("Newmont",),
+    "SHW": ("Sherwin-Williams",),
+    "O": ("Realty Income",),
+    "LIN": ("Linde",),
+}
 
 
 @dataclass
@@ -39,9 +192,21 @@ class NewsItem:
 
 
 class NewsDataProvider:
-    def __init__(self, feeds: dict[str, str] | None = None, lookback_hours: int = 24):
-        self.feeds = feeds or RSS_FEEDS
+    def __init__(self, feeds: dict[str, str] | None = None, lookback_hours: int = 24,
+                 alpaca_api_key: str | None = None,
+                 alpaca_secret_key: str | None = None):
+        # `feeds={}` means "no feeds" (tests) — not "use the defaults".
+        self.feeds = RSS_FEEDS if feeds is None else feeds
         self.lookback_hours = lookback_hours
+        # Effective lookback of the most recent fetch_news() (72h on
+        # Mondays) — drives the prompt item cap and the Alpaca window.
+        self.last_lookback_hours = lookback_hours
+        # Per-feed item count of the most recent fetch_news() (post-cutoff,
+        # pre-dedup). 0 = the feed failed or returned nothing fresh.
+        self.last_feed_counts: dict[str, int] = {}
+        self._alpaca_api_key = alpaca_api_key or None
+        self._alpaca_secret_key = alpaca_secret_key or None
+        self._alpaca_news_client = None
 
     def fetch_news(self, lookback_hours_override: int | None = None) -> list[NewsItem]:
         """Fetch recent news from all RSS feeds.
@@ -72,15 +237,21 @@ class NewsDataProvider:
                 )
             else:
                 effective_lookback = self.lookback_hours
+        self.last_lookback_hours = effective_lookback
         cutoff = datetime.now(timezone.utc) - timedelta(hours=effective_lookback)
         all_items: list[NewsItem] = []
+        feed_counts: dict[str, int] = {}
 
         for source_name, url in self.feeds.items():
             try:
                 items = self._fetch_feed(source_name, url, cutoff)
                 all_items.extend(items)
+                feed_counts[source_name] = len(items)
             except Exception as e:
                 logger.warning("Failed to fetch %s: %s", source_name, e)
+                feed_counts[source_name] = 0
+        self.last_feed_counts = feed_counts
+        self._log_feed_health(feed_counts)
 
         # Deduplicate by title similarity and sort by time (newest first)
         deduped = self._deduplicate(all_items)
@@ -89,6 +260,22 @@ class NewsDataProvider:
         logger.info("Fetched %d news items from %d sources (after dedup from %d)",
                      len(deduped), len(self.feeds), len(all_items))
         return deduped
+
+    @staticmethod
+    def _log_feed_health(feed_counts: dict[str, int]) -> None:
+        """One WARNING per run naming every feed that contributed 0 items.
+
+        Before 2026-12 a dead feed only produced a per-fetch "fetch failed"
+        line, and a feed that answers 200 with nothing fresh (MarketWatch
+        Markets, frozen since 2025-07) produced nothing at all — three of
+        nine feeds were dead for eight months without anyone noticing.
+        """
+        empty = sorted(name for name, n in feed_counts.items() if n <= 0)
+        if empty:
+            logger.warning(
+                "News feed health: %d of %d feeds returned 0 items this run: %s",
+                len(empty), len(feed_counts), ", ".join(empty),
+            )
 
     def _fetch_feed(self, source_name: str, url: str, cutoff: datetime) -> list[NewsItem]:
         """Fetch and parse a single RSS feed."""
@@ -211,28 +398,109 @@ class NewsDataProvider:
 
         return unique
 
-    def tag_symbol_mentions(self, items: list[NewsItem], universe: list[str]) -> dict[str, list[NewsItem]]:
-        """Tag which news items mention symbols from the universe. Uses word-boundary matching."""
+    @staticmethod
+    def _symbol_patterns(universe: list[str]) -> dict[str, list]:
+        """Case-sensitive patterns per universe symbol (see tag_symbol_mentions)."""
         import re
-        # Short symbols (1-3 chars) are prone to false positives; require word boundaries
-        patterns: dict[str, re.Pattern] = {}
+        patterns: dict[str, list] = {}
         for s in universe:
-            sym = s.upper()
-            patterns[sym] = re.compile(r'\b' + re.escape(sym) + r'\b')
+            sym = (s or "").strip().upper()
+            if not sym or sym in patterns:
+                continue
+            forms = {sym}
+            if "-" in sym:            # BRK-B is printed as BRK.B in the wild
+                forms.add(sym.replace("-", "."))
+            alt = "|".join(re.escape(f) for f in sorted(forms))
+            pats = [
+                # Explicit ticker forms — trusted even for English-word tickers.
+                re.compile(r"\$(?:" + alt + r")(?![A-Za-z0-9])"),
+                re.compile(r"\((?:" + alt + r")\)"),
+                re.compile(
+                    r"\b(?:NASDAQ|Nasdaq|NYSE(?:\s+American)?|NYSE\s+Arca)\s*:\s*(?:"
+                    + alt + r")(?![A-Za-z0-9])"
+                ),
+            ]
+            if sym not in _AMBIGUOUS_TICKERS:
+                # Bare uppercase ticker on the ORIGINAL-case text.
+                pats.append(re.compile(
+                    r"(?<![A-Za-z0-9$])(?:" + alt + r")(?![A-Za-z0-9])"
+                ))
+            for alias in _NAME_ALIASES.get(sym, ()):
+                pats.append(re.compile(r"(?<![\w])" + alias + r"(?![\w])"))
+            patterns[sym] = pats
+        return patterns
+
+    def tag_symbol_mentions(self, items: list[NewsItem], universe: list[str]) -> dict[str, list[NewsItem]]:
+        """Tag which news items mention symbols from the universe.
+
+        Matching runs on the ORIGINAL-case title + summary. The old version
+        upper-cased the text first, so every English-word ticker matched
+        ordinary prose — "for now" → NOW, "cost of living" → COST, "two-year
+        low" → LOW — ~80% of the 'Stock-Specific News' section was noise,
+        while "Nvidia" (267 headlines) never produced a single NVDA tag.
+
+        A symbol is tagged when the text contains:
+          - an explicit ticker form: $NVDA, (NVDA), NASDAQ: NVDA / NYSE: X;
+          - a bare uppercase ticker, unless it is in `_AMBIGUOUS_TICKERS`;
+          - a capitalized company-name alias from `_NAME_ALIASES`.
+        """
+        patterns = self._symbol_patterns(universe)
         result: dict[str, list[NewsItem]] = {}
         for item in items:
-            text = f"{item.title} {item.summary}".upper()
-            for sym, pat in patterns.items():
-                if pat.search(text):
+            text = f"{item.title} {item.summary}"
+            for sym, pats in patterns.items():
+                if any(p.search(text) for p in pats):
                     result.setdefault(sym, []).append(item)
         return result
 
-    def format_for_prompt(self, items: list[NewsItem], max_items: int = 50) -> str:
-        """Format news items into a text block for the LLM prompt."""
+    def _prompt_item_cap(self) -> int:
+        """60 items per 24h of lookback, capped at PROMPT_ITEMS_MAX."""
+        hours = max(int(self.last_lookback_hours or self.lookback_hours or 24), 24)
+        return min(PROMPT_ITEMS_MAX, round(PROMPT_ITEMS_PER_DAY * hours / 24))
+
+    @staticmethod
+    def _select_for_prompt(items: list[NewsItem], cap: int) -> list[NewsItem]:
+        """Trim to `cap` items with a per-source fair share.
+
+        Round-robin across sources (each source's items in input order,
+        newest first), so a source with a handful of items keeps all of
+        them and the trimming falls on the oldest items of the heaviest
+        sources. The result keeps the input's relative order.
+        """
+        if cap <= 0:
+            return []
+        if len(items) <= cap:
+            return list(items)
+        queues: dict[str, list[int]] = {}
+        for idx, item in enumerate(items):
+            queues.setdefault(item.source, []).append(idx)
+        chosen: set[int] = set()
+        while len(chosen) < cap:
+            progressed = False
+            for q in queues.values():
+                if q and len(chosen) < cap:
+                    chosen.add(q.pop(0))
+                    progressed = True
+            if not progressed:
+                break
+        return [items[i] for i in sorted(chosen)]
+
+    def format_for_prompt(self, items: list[NewsItem], max_items: int | None = None) -> str:
+        """Format news items into a text block for the LLM prompt.
+
+        `max_items=None` → lookback-aware cap (`_prompt_item_cap`), trimmed
+        with a per-source fair share (`_select_for_prompt`).
+        """
         if not items:
             return "No recent news available."
 
-        limited = items[:max_items]
+        cap = self._prompt_item_cap() if max_items is None else max_items
+        limited = self._select_for_prompt(items, cap)
+        if len(limited) < len(items):
+            logger.info(
+                "format_for_prompt: %d of %d news items kept (cap %d, per-source share)",
+                len(limited), len(items), cap,
+            )
         lines = []
         for item in limited:
             time_str = item.published.strftime("%Y-%m-%d %H:%M UTC") if item.published else "unknown"
@@ -241,3 +509,150 @@ class NewsDataProvider:
                 lines.append(f"  > {item.summary}")
 
         return "\n".join(lines)
+
+    # --- Alpaca News (symbol-tagged) -------------------------------------
+
+    def _make_alpaca_news_client(self):
+        """Lazily build the Alpaca NewsClient with a short HTTP timeout."""
+        if self._alpaca_news_client is not None:
+            return self._alpaca_news_client
+        from alpaca.data.historical.news import NewsClient
+        from src.execution.broker import _install_http_timeout
+        client = NewsClient(
+            api_key=self._alpaca_api_key, secret_key=self._alpaca_secret_key,
+        )
+        _install_http_timeout(client, timeout=ALPACA_NEWS_TIMEOUT_S)
+        self._alpaca_news_client = client
+        return client
+
+    @staticmethod
+    def _alpaca_attr(obj, name, default=None):
+        if isinstance(obj, dict):
+            return obj.get(name, default)
+        return getattr(obj, name, default)
+
+    def fetch_alpaca_symbol_news(
+        self,
+        priority_symbols: list[str],
+        universe: list[str],
+        lookback_hours: int | None = None,
+    ) -> dict[str, list[NewsItem]]:
+        """Symbol-tagged news from the Alpaca News API, keyed by universe symbol.
+
+        Two bounded requests: (1) the priority symbols (held names + the
+        PM's recent targets, capped at ALPACA_NEWS_MAX_PRIORITY_SYMBOLS),
+        (2) the rest of the universe. Roundup items tagged with more than
+        ALPACA_NEWS_MAX_TAGS tickers are skipped; at most
+        ALPACA_NEWS_PER_SYMBOL items per symbol. No keys, SDK missing, or
+        any API error → {} / whatever was collected so far (never raises).
+        The output feeds only the news analyst's stock-specific section.
+        """
+        if not self._alpaca_api_key or not self._alpaca_secret_key:
+            return {}
+        try:
+            from alpaca.data.requests import NewsRequest
+            from src.execution.broker import _from_alpaca_symbol, _to_alpaca_symbol
+            client = self._make_alpaca_news_client()
+        except Exception as e:  # noqa: BLE001 — optional source
+            logger.warning("Alpaca news unavailable: %s", e)
+            return {}
+
+        universe_set = {(s or "").strip().upper() for s in universe if s}
+        seen: set[str] = set()
+        priority: list[str] = []
+        for s in priority_symbols or []:
+            sym = (s or "").strip().upper()
+            if sym in universe_set and sym not in seen:
+                seen.add(sym)
+                priority.append(sym)
+        priority = priority[:ALPACA_NEWS_MAX_PRIORITY_SYMBOLS]
+        rest = sorted(universe_set - set(priority))
+
+        hours = lookback_hours or self.last_lookback_hours or self.lookback_hours
+        start = datetime.now(timezone.utc) - timedelta(hours=hours)
+        result: dict[str, list[NewsItem]] = {}
+        seen_ids: set = set()
+        for batch, limit in ((priority, ALPACA_NEWS_PRIORITY_LIMIT),
+                             (rest, ALPACA_NEWS_REST_LIMIT)):
+            if not batch:
+                continue
+            try:
+                req = NewsRequest(
+                    symbols=",".join(_to_alpaca_symbol(s) for s in batch),
+                    start=start, limit=limit, sort="desc",
+                    exclude_contentless=False,
+                )
+                resp = client.get_news(req)
+                data = self._alpaca_attr(resp, "data", resp)
+                articles = (data or {}).get("news", []) if isinstance(data, dict) else []
+            except Exception as e:  # noqa: BLE001 — degrade, never fail the session
+                logger.warning("Alpaca news request failed (%d symbols): %s", len(batch), e)
+                continue
+            for art in articles or []:
+                try:
+                    aid = self._alpaca_attr(art, "id")
+                    if aid is not None and aid in seen_ids:
+                        continue
+                    seen_ids.add(aid)
+                    tags = [
+                        _from_alpaca_symbol(str(t).upper())
+                        for t in (self._alpaca_attr(art, "symbols") or [])
+                    ]
+                    if not tags or len(tags) > ALPACA_NEWS_MAX_TAGS:
+                        continue
+                    headline = (self._alpaca_attr(art, "headline") or "").strip()
+                    if not headline:
+                        continue
+                    summary = (self._alpaca_attr(art, "summary") or "").strip()
+                    if len(summary) > 300:
+                        summary = summary[:297] + "..."
+                    published = self._alpaca_attr(art, "created_at")
+                    if isinstance(published, str):
+                        published = datetime.fromisoformat(published.replace("Z", "+00:00"))
+                    if not isinstance(published, datetime):
+                        published = None
+                    elif published.tzinfo is None:
+                        published = published.replace(tzinfo=timezone.utc)
+                    item = NewsItem(
+                        title=headline,
+                        summary=summary,
+                        source=f"Alpaca/{self._alpaca_attr(art, 'source') or 'news'}",
+                        published=published,
+                        link=self._alpaca_attr(art, "url") or "",
+                    )
+                except Exception as e:  # noqa: BLE001 — one bad article only
+                    logger.debug("Alpaca news: skipping malformed article: %s", e)
+                    continue
+                for sym in tags:
+                    if sym in universe_set:
+                        bucket = result.setdefault(sym, [])
+                        if len(bucket) < ALPACA_NEWS_PER_SYMBOL:
+                            bucket.append(item)
+        logger.info(
+            "Alpaca news: %d symbol-tagged item(s) across %d symbol(s)",
+            len({id(i) for v in result.values() for i in v}), len(result),
+        )
+        return result
+
+
+def merge_stock_mentions(
+    primary: dict[str, list[NewsItem]] | None,
+    secondary: dict[str, list[NewsItem]] | None,
+) -> dict[str, list[NewsItem]]:
+    """Per-symbol merge: `primary` items first, then `secondary` items whose
+    title isn't already present for that symbol. Non-dict inputs are ignored
+    (a degraded source must not poison the other)."""
+    merged: dict[str, list[NewsItem]] = {}
+    for src in (primary, secondary):
+        if not isinstance(src, dict):
+            continue
+        for sym, items in src.items():
+            bucket = merged.setdefault(sym, [])
+            titles = {getattr(i, "title", "").strip().lower() for i in bucket}
+            for it in items or []:
+                t = getattr(it, "title", "").strip().lower()
+                if t and t in titles:
+                    continue
+                titles.add(t)
+                bucket.append(it)
+    return merged

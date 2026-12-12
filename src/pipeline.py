@@ -337,7 +337,10 @@ class TradingPipeline:
             max_tokens=config.llm.get_max_tokens("macro_analyst"),
             **_fallback_kwargs("macro_analyst"),
         )
-        self.news_provider = NewsDataProvider()
+        self.news_provider = NewsDataProvider(
+            alpaca_api_key=config.api_keys.alpaca_key,
+            alpaca_secret_key=config.api_keys.alpaca_secret,
+        )
         self.news_store = NewsStore()
         self.macro_store = MacroStore()
         self.tech_store = TechStore()
@@ -4926,6 +4929,37 @@ class TradingPipeline:
         price_map = {p.symbol: p.current_price for p in positions}
         return account, positions, price_map
 
+    def _news_priority_symbols(self) -> list[str]:
+        """Held names first, then the PM's last two target lists — the
+        symbols whose news can move today's decisions. Best-effort: any
+        lookup failure just shortens the list. Reads the local positions
+        table (not the broker) — a prioritization hint isn't worth an extra
+        Alpaca round-trip inside the research stage."""
+        out: list[str] = []
+        try:
+            for row in self.db.get_positions(open_only=True) or []:
+                sym = str((row or {}).get("symbol") or "").upper()
+                if sym and sym not in out:
+                    out.append(sym)
+        except Exception as e:  # noqa: BLE001
+            logger.debug("news priority: positions unavailable: %s", e)
+        try:
+            rows = self.db.get_recent_agent_outputs(agent_name="portfolio_manager", limit=2)
+        except Exception as e:  # noqa: BLE001
+            logger.debug("news priority: PM targets unavailable: %s", e)
+            rows = []
+        for row in rows or []:
+            try:
+                data = load_logged_json(row.get("full_response"))
+                for tgt in (data.get("targets") or []):
+                    if isinstance(tgt, dict) and tgt.get("symbol"):
+                        sym = str(tgt["symbol"]).upper()
+                        if sym not in out:
+                            out.append(sym)
+            except Exception:  # noqa: BLE001 — one bad row loses only its own targets
+                continue
+        return out
+
     def _run_news_update(self, run_id: str, session: str = "morning") -> "NewsIntelligenceReport | None":
         """Fetch news, run intelligence analysis, save report. Session-aware.
 
@@ -4941,6 +4975,18 @@ class TradingPipeline:
             news_text = self.news_provider.format_for_prompt(news_items)
             stock_mentions = self.news_provider.tag_symbol_mentions(
                 news_items, self.config.trading.universe)
+            # Symbol-tagged Alpaca News (held names + recent PM targets
+            # first). Feeds only the news analyst's stock-specific section;
+            # best-effort — any failure leaves the RSS mentions untouched.
+            try:
+                from src.data.news import merge_stock_mentions
+                alpaca_mentions = self.news_provider.fetch_alpaca_symbol_news(
+                    self._news_priority_symbols(), self.config.trading.universe,
+                )
+                if isinstance(alpaca_mentions, dict) and alpaca_mentions:
+                    stock_mentions = merge_stock_mentions(alpaca_mentions, stock_mentions)
+            except Exception as e:  # noqa: BLE001 — optional source
+                logger.warning("[%s] Alpaca news merge skipped: %s", session, e)
             previous_narrative = self.news_store.load_macro_narrative()
             # For midday/evening, load the most recent prior session report as
             # a diff baseline. Prefer midday over morning when both exist
