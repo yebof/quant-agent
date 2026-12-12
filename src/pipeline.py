@@ -50,7 +50,7 @@ from src.data.news import NewsDataProvider
 from src.data.news_store import NewsStore
 from src.data.macro_store import MacroStore
 from src.data.tech_store import TechStore
-from src.agents.base import load_logged_json
+from src.agents.base import load_logged_json, load_logged_tech_analyses
 from src.agents.tech_analyst import TechAnalystAgent
 # Re-exported for backward-compat with tests that patch
 # `src.pipeline.compute_indicators` (the name historically lived here).
@@ -3929,9 +3929,8 @@ class TradingPipeline:
         `lookback_days` of tech_analyst logs. Returns {sym: ["buy","hold",
         "buy","strong_buy"]} newest-first. Uses the same shape-normalizer
         as the missed_ops digest so bare-list / dict-wrapped / symbol-keyed
-        shapes all work. Empty dict on failure."""
-        import json as _json
-        from src.evolution.quarterly_digest import _tech_analyses_from_data
+        shapes all work, and every chunk of a multi-chunk log is read
+        (load_logged_tech_analyses). Empty dict on failure."""
         try:
             rows = self.db.get_recent_agent_outputs(
                 agent_name="tech_analyst",
@@ -3943,11 +3942,7 @@ class TradingPipeline:
             return {}
         by_sym: dict[str, list[str]] = {}
         for row in rows:
-            try:
-                data = load_logged_json(row.get("full_response"))
-            except (_json.JSONDecodeError, TypeError):
-                continue
-            for a in _tech_analyses_from_data(data):
+            for a in load_logged_tech_analyses(row.get("full_response")):
                 sym = (a.get("symbol") or "").upper()
                 rating = a.get("rating")
                 if sym and rating:
@@ -4439,13 +4434,12 @@ class TradingPipeline:
 
         Production tech_analyst emits two different JSON shapes depending on
         which code path wrote the log — either ``{"analyses": [...]}`` or a
-        BARE LIST of per-symbol dicts. We delegate shape normalization to
-        `quarterly_digest._tech_analyses_from_data` so both paths stay in
-        sync — adding a third shape should only require editing that helper.
+        BARE LIST of per-symbol dicts, and a >25-symbol batch is logged as
+        ``--- chunk i/N ---`` segments. `base.load_logged_tech_analyses`
+        handles both (shared with the quarterly digest and the thesis
+        trajectory map) so every reader sees every chunk.
         """
-        import json as _json
         from datetime import timedelta
-        from src.evolution.quarterly_digest import _tech_analyses_from_data
         try:
             rows = self.db.get_recent_agent_outputs(
                 agent_name="tech_analyst", limit=lookback_days * 3,
@@ -4460,11 +4454,7 @@ class TradingPipeline:
             ts_date = (row.get("timestamp") or "")[:10]
             if not ts_date or ts_date < cutoff_str:
                 continue
-            try:
-                data = load_logged_json(row.get("full_response"))
-            except (_json.JSONDecodeError, TypeError):
-                continue
-            for a in _tech_analyses_from_data(data):
+            for a in load_logged_tech_analyses(row.get("full_response")):
                 sym = (a.get("symbol") or "").upper()
                 rating = a.get("rating")
                 if not sym or not rating:

@@ -36,7 +36,10 @@ from datetime import date, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from src.agents.base import load_logged_json
+from src.agents.base import (
+    load_logged_json,
+    load_logged_tech_analyses,
+)
 
 if TYPE_CHECKING:
     from src.data.market import MarketDataProvider
@@ -714,11 +717,13 @@ def _agent_signal_activity(
     performance numbers.
 
     Fields per agent:
-      - tech_analyst:    n_strong_buy, n_buy, n_hold, n_sell
+      - tech_analyst:    n_sessions, n_ratings_total, n_strong_buy, n_buy,
+                         n_neutral, n_hold (= neutral + legacy hold), n_sell
       - news_analyst:    n_high_conviction_state_changes, n_low_sentiment_reports
       - macro_analyst:   n_regime_shifts, distribution_by_regime
       - earnings_analyst: n_bullish, n_bearish, n_mixed
-      - portfolio_manager: n_sessions, n_decisions_total, n_buy_decisions
+      - portfolio_manager: n_sessions, n_targets_total, n_open_or_add_targets,
+                           n_exit_targets, n_decisions_total, n_buy_decisions
       - risk_manager:    n_approved, n_rejected, n_scale_down
     """
     return {
@@ -731,12 +736,12 @@ def _agent_signal_activity(
     }
 
 
-def _iter_agent_logs_in_window(
+def _iter_agent_rows_in_window(
     db: "Database", agent_name: str, period_start: date, period_end: date,
     limit_hint: int = 500,
 ):
-    """Yield parsed full_response dicts for `agent_name` logs within the
-    [period_start, period_end] window. Skips rows that fail to parse."""
+    """Yield raw agent_logs rows for `agent_name` within the
+    [period_start, period_end] window (unparsed)."""
     try:
         rows = db.get_recent_agent_outputs(
             agent_name=agent_name, limit=limit_hint, before_date=None,
@@ -751,6 +756,18 @@ def _iter_agent_logs_in_window(
         ts_date = (row.get("timestamp") or "")[:10]
         if not ts_date or ts_date < start_str or ts_date >= end_str:
             continue
+        yield row
+
+
+def _iter_agent_logs_in_window(
+    db: "Database", agent_name: str, period_start: date, period_end: date,
+    limit_hint: int = 500,
+):
+    """Yield parsed full_response dicts for `agent_name` logs within the
+    [period_start, period_end] window. Skips rows that fail to parse."""
+    for row in _iter_agent_rows_in_window(
+        db, agent_name, period_start, period_end, limit_hint=limit_hint,
+    ):
         raw = row.get("full_response") or "{}"
         try:
             data = load_logged_json(raw)
@@ -759,54 +776,43 @@ def _iter_agent_logs_in_window(
         yield row, data
 
 
-def _tech_analyses_from_data(data) -> list[dict]:
-    """Normalize tech_analyst full_response across historical shape drift.
-
-    Production has emitted at least two JSON shapes for the batch call:
-      - DICT wrapper:  ``{"analyses": [...]}``  (expected)
-      - BARE LIST:     ``[{"symbol": ...}, ...]`` (observed on 2026-04-19
-        tech_analyst logs — 60 items, one per universe symbol)
-
-    Also tolerates a symbol-keyed dict shape ``{"NVDA": {...}, "MSFT": {...}}``
-    as a cheap belt against future drift. Returns a flat list of dicts
-    with at minimum ``symbol`` + ``rating`` keys filled in.
-    """
-    if isinstance(data, list):
-        return [x for x in data if isinstance(x, dict)]
-    if isinstance(data, dict):
-        nested = data.get("analyses")
-        if isinstance(nested, list):
-            return [x for x in nested if isinstance(x, dict)]
-        # Symbol-keyed dict: convert to flat list injecting the key as symbol.
-        if data and all(isinstance(v, dict) for v in data.values()):
-            out: list[dict] = []
-            for sym, stats in data.items():
-                if isinstance(stats, dict):
-                    merged = {"symbol": sym, **stats}
-                    out.append(merged)
-            return out
-    return []
-
-
 def _count_tech_signals(
     db: "Database", period_start: date, period_end: date
 ) -> dict:
+    """Tech rating volume over the window.
+
+    Reads every chunk of each multi-chunk log via load_logged_tech_analyses
+    (the single-document parse saw ~25 of ~130-156 ratings per row, 0
+    before 2026-10-21 — Q3's "tech emitted 0 ratings" blindspot was this).
+    The agent's no-action rating is ``neutral`` (TechAnalysisResult has no
+    ``hold``): it is reported as ``n_neutral``, and ``n_hold`` keeps its
+    old key for compatibility as neutral + any legacy ``hold`` rows, so the
+    reflector never reads a structural zero there.
+    """
     counts: Counter = Counter()
     distinct_syms_buy: set[str] = set()
-    for _, data in _iter_agent_logs_in_window(
+    n_sessions = 0
+    for row in _iter_agent_rows_in_window(
         db, "tech_analyst", period_start, period_end, limit_hint=500,
     ):
-        for a in _tech_analyses_from_data(data):
-            rating = (a.get("rating") or "").strip()
+        analyses = load_logged_tech_analyses(row.get("full_response"))
+        if not analyses:
+            continue
+        n_sessions += 1
+        for a in analyses:
+            rating = str(a.get("rating") or "").strip().lower()
             if rating:
                 counts[rating] += 1
-            sym = (a.get("symbol") or "").strip().upper()
+            sym = str(a.get("symbol") or "").strip().upper()
             if sym and rating in ("buy", "strong_buy"):
                 distinct_syms_buy.add(sym)
     return {
+        "n_sessions": n_sessions,
+        "n_ratings_total": sum(counts.values()),
         "n_strong_buy": counts.get("strong_buy", 0),
         "n_buy": counts.get("buy", 0),
-        "n_hold": counts.get("hold", 0),
+        "n_neutral": counts.get("neutral", 0),
+        "n_hold": counts.get("neutral", 0) + counts.get("hold", 0),
         "n_sell": counts.get("sell", 0),
         "n_strong_sell": counts.get("strong_sell", 0),
         "distinct_symbols_with_buy_call": len(distinct_syms_buy),
@@ -931,10 +937,23 @@ def _count_earnings_signals(
 def _count_pm_signals(
     db: "Database", period_start: date, period_end: date
 ) -> dict:
+    """PM decision volume over the window.
+
+    PM has emitted ``{portfolio_view, reasoning_chain, targets}`` since the
+    target-weight redesign; the old ``decisions`` key is gone, so counting
+    only it reported n_decisions_total = n_buy_decisions = 0 every quarter
+    (Q3's "PM activity instrumentation is inconsistent" blindspot). Each
+    target is one decision: ``target_weight_pct > 0`` opens or adds (the
+    BUY side — current holdings are not in the logged row, so new opens
+    and adds are not separated), ``== 0`` closes. Legacy rows that still
+    carry ``decisions`` are counted too.
+    """
     n_sessions = 0
     n_targets_total = 0
-    n_decisions_total = 0
-    n_buy_decisions = 0
+    n_open_or_add_targets = 0
+    n_exit_targets = 0
+    n_legacy_decisions = 0
+    n_legacy_buy_decisions = 0
     for _, data in _iter_agent_logs_in_window(
         db, "portfolio_manager", period_start, period_end,
     ):
@@ -942,20 +961,34 @@ def _count_pm_signals(
             continue
         n_sessions += 1
         targets = data.get("targets") or []
-        decisions = data.get("decisions") or []
         if isinstance(targets, list):
-            n_targets_total += len(targets)
+            for t in targets:
+                if not isinstance(t, dict):
+                    continue
+                n_targets_total += 1
+                try:
+                    weight = float(t.get("target_weight_pct") or 0.0)
+                except (TypeError, ValueError):
+                    continue
+                if weight > 0:
+                    n_open_or_add_targets += 1
+                else:
+                    n_exit_targets += 1
+        decisions = data.get("decisions") or []
         if isinstance(decisions, list):
-            n_decisions_total += len(decisions)
-            n_buy_decisions += sum(
+            n_legacy_decisions += len(decisions)
+            n_legacy_buy_decisions += sum(
                 1 for d in decisions
                 if isinstance(d, dict) and d.get("action") == "BUY"
             )
     return {
         "n_sessions": n_sessions,
         "n_targets_total": n_targets_total,
-        "n_decisions_total": n_decisions_total,
-        "n_buy_decisions": n_buy_decisions,
+        "n_open_or_add_targets": n_open_or_add_targets,
+        "n_exit_targets": n_exit_targets,
+        # Back-compat keys, now derived from targets (+ legacy decisions).
+        "n_decisions_total": n_targets_total + n_legacy_decisions,
+        "n_buy_decisions": n_open_or_add_targets + n_legacy_buy_decisions,
     }
 
 
