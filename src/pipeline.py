@@ -567,8 +567,9 @@ class TradingPipeline:
                 mv = parked.market_value
                 if isinstance(mv, (int, float)) and math.isfinite(mv) and mv > 0:
                     cash = cash + mv
-        # Core beta sleeve: same contract — hidden from exposure math (it
-        # shrinks 1:1 as single names deploy) and credited as FUNDABLE cash
+        # Core beta sleeve: same contract — hidden from exposure math (its
+        # target falls by regime fraction × 1pp per pp of single names
+        # deployed) and credited as FUNDABLE cash
         # (ExecutionStage sells it, after the T-bills, before BUYs submit).
         core = self._core_beta()
         if core is not None:

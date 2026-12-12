@@ -587,3 +587,16 @@ def test_pm_prompt_core_beta_funding_is_accurate():
     assert "sold FIRST (before T-bills" not in section
     assert "funded from T-bills first, then from the sleeve" in section
     assert "fraction × 1pp" in section
+    # Review: the cash-ceiling bullet must not claim the sleeve holds the
+    # whole gap in every regime.
+    assert "already holds index beta in\n  whatever gap you leave" not in text
+    assert "holds fraction × the gap you\n  leave in index beta" in text
+
+
+def test_core_beta_code_comments_do_not_claim_one_to_one():
+    from pathlib import Path
+    root = Path(__file__).resolve().parent.parent
+    assert "shrinks 1:1 as single names deploy" not in (
+        root / "src/pipeline.py").read_text()
+    assert "the sleeve shrinks 1:1 as the PM deploys" not in (
+        root / "src/execution/core_beta.py").read_text()

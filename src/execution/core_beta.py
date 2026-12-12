@@ -23,7 +23,8 @@ Design contract:
      - `fund_buys(ctx, planned_notional)` before the BUY phase: after the
        T-bill sweep has been unparked, sell just enough of the sleeve that
        raw cash covers the planned single-name BUYs. Single names always
-       have priority — the sleeve shrinks 1:1 as the PM deploys.
+       have priority — in steady state the sleeve target falls by regime
+       fraction × 1pp per pp the PM deploys (1:1 only in risk-on).
 
 2. The vehicle (default SPY) is hidden from every LLM position view and
    its market value is credited as FUNDABLE CASH to the PM / RM /

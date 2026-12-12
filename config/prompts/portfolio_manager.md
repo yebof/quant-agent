@@ -410,8 +410,10 @@ Rules:
   under-deploying in SINGLE NAMES; propose more names that pass the
   quality filters. Do NOT size up (entries are flat) and do NOT lower
   your quality bar to fill the gap — the rule-managed **core beta
-  sleeve** (see the Account Status line) already holds index beta in
-  whatever gap you leave, so an empty slot costs beta, not alpha.
+  sleeve** (see the Account Status line) holds fraction × the gap you
+  leave in index beta (all of it in `risk-on`, half in
+  `neutral`/`transitional`, none in `risk-off`), so in risk-on an empty
+  slot costs beta, not alpha.
 - **DEPLOYMENT GAP fact (when present in your facts block): answer it
   here, explicitly.** The facts may show invested% more than 15pp under
   macro's `target_invested_pct`. That gap was measured as the single
