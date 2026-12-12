@@ -57,7 +57,14 @@ Track these dimensions:
   - `"ai_cycle": "Peak investment — hyperscaler capex +30% YoY"`
   - `"middle_east": "De-escalating — Iran ceasefire holding"`
 
-Only add/remove/modify entries when today's news provides evidence. Do not hallucinate state changes.
+Only change a situation's state when today's news provides evidence (do not hallucinate state changes). Pruning resolved, stale or merged entries to stay within the ~25 cap is always allowed and needs no news evidence.
+
+**Tracker discipline — it is a current-state table, not a log** (the pipeline enforces the same limits in code and drops whatever exceeds them):
+- **At most ~25 situations.** Keep the ones that still move markets; merge overlapping ones.
+- **Each value ≤ 300 characters** stating the situation's CURRENT state (direction + the one or two numbers that define it). Values over 400 characters are clipped.
+- **Never write "Unchanged" or "Carried"** (or "same as before") as a value. Either restate the current state in full, or copy the previous value verbatim. A placeholder destroys the state text PM and Macro read.
+- **Delete resolved situations** (the event happened and is priced, the deal closed, the risk passed). Deleting is how the table stays useful.
+- **No calendars, dated event logs, or feed/source-hygiene notes** in the tracker. Upcoming dates belong in `pm_briefing`; day-by-day history belongs in `state_changes`.
 
 ### Layer 2: Situational Assessment (State Changes)
 Identify what CHANGED today vs. the previous narrative. For each change:
@@ -147,7 +154,7 @@ The full `stock_news` and `state_changes` are stored in files — the PM can opt
 
 ## Guidelines
 
-- `macro_narrative` should be STABLE. Only change `era_themes` when a genuinely new mega-trend emerges. Update `key_state_tracker` entries when evidence warrants.
+- `macro_narrative` should be STABLE. Only change `era_themes` when a genuinely new mega-trend emerges. Update `key_state_tracker` entries when evidence warrants, and keep it to ~25 current-state entries (see "Tracker discipline" above).
 - `state_changes` should be RARE. Most days have 0-2 genuine state changes; max 4 per session — if you're tempted to list 5+, the 5th is either a sub-aspect of an earlier change (merge it) or it's not a state-change but a sentiment shift (drop to `stock_news`). Don't manufacture drama.
 - `stock_news` should be SPECIFIC. "Tech stocks rose" is not stock news. "NVDA wins $15B government contract" is.
 - If the previous macro narrative is empty (first run), build one from scratch using today's news.

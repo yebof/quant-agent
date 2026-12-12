@@ -101,15 +101,14 @@ def test_extract_anthropic_usage_handles_missing_usage_object():
     response_no_usage = MagicMock(spec=["content", "stop_reason"])
     # MagicMock(spec=[...]) raises AttributeError for any other attr,
     # mimicking a usage-less response.
-    assert _extract_anthropic_usage(response_no_usage, "test_agent") == (0, 0)
+    assert _extract_anthropic_usage(response_no_usage, "test_agent") == (0, 0, 0, 0)
 
 
 def test_extract_anthropic_usage_sums_cache_tokens():
-    """When prompt caching is enabled in a future change, Anthropic
-    splits input tokens into input_tokens (uncached) +
-    cache_creation_input_tokens + cache_read_input_tokens. The token
-    COUNT we record needs all three for correct total accounting,
-    even though cost-rate math would later need separate handling."""
+    """Prompt caching is on, so Anthropic splits the prompt into
+    input_tokens (uncached) + cache_creation_input_tokens +
+    cache_read_input_tokens. The total input COUNT keeps all three; the
+    two cache tiers are reported separately for tier-correct pricing."""
     from src.agents.base import _extract_anthropic_usage
     from types import SimpleNamespace
 
@@ -121,9 +120,11 @@ def test_extract_anthropic_usage_sums_cache_tokens():
             output_tokens=1000,
         ),
     )
-    in_tok, out_tok = _extract_anthropic_usage(response, "test_agent")
-    assert in_tok == 5000 + 2000 + 8000  # all three input fields summed
-    assert out_tok == 1000
+    usage = _extract_anthropic_usage(response, "test_agent")
+    assert usage.input_tokens == 5000 + 2000 + 8000  # all three input fields summed
+    assert usage.output_tokens == 1000
+    assert usage.cache_write_tokens == 2000
+    assert usage.cache_read_tokens == 8000
 
 
 def test_extract_openai_usage_handles_missing_usage_object():
