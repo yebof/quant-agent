@@ -137,6 +137,13 @@ fi
 LOCK_ACQUIRED=0
 LOCK_OWNER_FILE="${SESSION_LOCK_DIR}/owner"
 
+# Kernel boot id: a random UUID minted per boot, immune to wall-clock steps
+# (unlike /proc/stat btime, which is derived from the CURRENT clock and moves
+# when NTP steps it). Empty where unavailable (macOS) — the boot rule then
+# simply doesn't apply and the age rule is the fallback.
+CURRENT_BOOT_ID="${BOOT_ID_OVERRIDE-$(cat /proc/sys/kernel/random/boot_id 2>/dev/null || true)}"
+CURRENT_BOOT_ID="${CURRENT_BOOT_ID//[[:space:]]/}"
+
 acquire_session_lock() {
     if [[ "$MODE" == "intra_check" ]]; then
         return 0
@@ -144,7 +151,7 @@ acquire_session_lock() {
 
     if mkdir "$SESSION_LOCK_DIR" 2>/dev/null; then
         LOCK_ACQUIRED=1
-        echo "${MODE} ${ET_DATE} ${NOW_UNIX} $$" > "$LOCK_OWNER_FILE"
+        echo "${MODE} ${ET_DATE} ${NOW_UNIX} $$ ${CURRENT_BOOT_ID}" > "$LOCK_OWNER_FILE"
         return 0
     fi
 
@@ -152,7 +159,7 @@ acquire_session_lock() {
     LOCK_TS=""
     if [[ -f "$LOCK_OWNER_FILE" ]]; then
         LOCK_VALUE="$(cat "$LOCK_OWNER_FILE" 2>/dev/null || true)"
-        read -r _LOCK_MODE _LOCK_DATE LOCK_TS _LOCK_PID <<< "$LOCK_VALUE"
+        read -r _LOCK_MODE _LOCK_DATE LOCK_TS _LOCK_PID _LOCK_BOOT_ID <<< "$LOCK_VALUE"
     fi
 
     # A lock is stale when ANY of these holds:
@@ -163,9 +170,13 @@ acquire_session_lock() {
     #       SIGKILLed wrapper or a host reboot mid-session (2026-09-29: a
     #       pre-market reboot left a dead-PID lock that blocked the next
     #       tick until it aged out);
-    #   (3) the owner file predates the current boot. Guards PID reuse after
-    #       a reboot: a recycled PID can make (2) report a false "alive", but
-    #       no lock written before boot can belong to a live session.
+    #   (3) the owner file records a DIFFERENT kernel boot_id than the
+    #       current one. Guards PID reuse after a reboot: a recycled PID can
+    #       make (2) report a false "alive", but no lock from a previous boot
+    #       can belong to a live session. boot_id (not an mtime-vs-btime
+    #       comparison) because btime follows wall-clock steps: an NTP step
+    #       right after boot could make a LIVE lock look pre-boot. Lock files
+    #       without a boot_id (older wrapper, macOS) skip this rule.
     # A false "alive" from (2) only falls back to rule (1), so these checks
     # can only ever shorten a stale lock's lifetime, never steal a live one.
     LOCK_STALE_REASON=""
@@ -180,12 +191,9 @@ acquire_session_lock() {
             LOCK_STALE_REASON="owner pid ${_LOCK_PID} not alive"
         fi
     fi
-    if [[ -z "$LOCK_STALE_REASON" && -f "$LOCK_OWNER_FILE" ]]; then
-        _BOOT_TIME="${BOOT_TIME_OVERRIDE:-$(awk '/^btime/ {print $2}' /proc/stat 2>/dev/null || true)}"
-        _LOCK_MTIME="$(stat -c %Y "$LOCK_OWNER_FILE" 2>/dev/null || stat -f %m "$LOCK_OWNER_FILE" 2>/dev/null || true)"
-        if [[ "$_BOOT_TIME" =~ ^[0-9]+$ && "$_LOCK_MTIME" =~ ^[0-9]+$ && "$_LOCK_MTIME" -lt "$_BOOT_TIME" ]]; then
-            LOCK_STALE_REASON="written before current boot"
-        fi
+    if [[ -z "$LOCK_STALE_REASON" && -n "${_LOCK_BOOT_ID:-}" && -n "$CURRENT_BOOT_ID" \
+          && "$_LOCK_BOOT_ID" != "$CURRENT_BOOT_ID" ]]; then
+        LOCK_STALE_REASON="written before current boot (boot_id ${_LOCK_BOOT_ID})"
     fi
 
     if [[ -n "$LOCK_STALE_REASON" ]]; then
@@ -194,7 +202,7 @@ acquire_session_lock() {
         rmdir "$SESSION_LOCK_DIR" 2>/dev/null || true
         if mkdir "$SESSION_LOCK_DIR" 2>/dev/null; then
             LOCK_ACQUIRED=1
-            echo "${MODE} ${ET_DATE} ${NOW_UNIX} $$" > "$LOCK_OWNER_FILE"
+            echo "${MODE} ${ET_DATE} ${NOW_UNIX} $$ ${CURRENT_BOOT_ID}" > "$LOCK_OWNER_FILE"
             return 0
         fi
     fi

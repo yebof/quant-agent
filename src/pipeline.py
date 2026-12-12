@@ -3710,9 +3710,11 @@ class TradingPipeline:
         """Retention for data/checkpoints + data/evening_replays (audit #41).
 
         Old morning checkpoints are deleted after 14 days (load() only ever
-        reads today's file); evening replays are gzipped after 30 days and
-        never deleted (they are replay / paper evidence). Each step is
-        best-effort: housekeeping must never fail the evening session.
+        reads today's file); evening replays are never deleted (replay /
+        paper evidence) and are gzipped after 30 days ONLY when
+        QUANT_AGENT_GZIP_EVENING_REPLAYS is set — out-of-repo paper scripts
+        read the plain <date>.json files. Each step is best-effort:
+        housekeeping must never fail the evening session.
         """
         from src import decision_checkpoint, housekeeping
         from src.trading_calendar import et_today
@@ -3728,6 +3730,8 @@ class TradingPipeline:
                 logger.info("Pruned %d old decision checkpoint(s)", n)
         except Exception as e:  # noqa: BLE001
             logger.warning("checkpoint prune failed: %s", e)
+        if not housekeeping.replay_gzip_enabled():
+            return
         try:
             n = housekeeping.gzip_old_evening_replays(housekeeping.EVENING_REPLAY_DIR, today)
             if n:

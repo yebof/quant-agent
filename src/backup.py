@@ -58,6 +58,35 @@ class BackupError(RuntimeError):
     pass
 
 
+def read_dotenv_value(dotenv_path: Path, key: str) -> str | None:
+    """Return ``key``'s value from a bash-style ``.env`` (``[export ]K=V``,
+    optional matching quotes), or None. Never raises.
+
+    The backup timer runs without the wrapper (which sources .env), so a
+    QUANT_AGENT_BACKUP_DIR set only in .env would otherwise send the copies
+    to the default dir while the evening staleness check — which DOES see
+    .env — looks at the override and reports a permanent false STALE.
+    Only this one key is read; no other .env content enters the process.
+    """
+    try:
+        lines = Path(dotenv_path).read_text().splitlines()
+    except (OSError, UnicodeDecodeError):
+        return None
+    value = None
+    for raw in lines:
+        line = raw.strip()
+        if line.startswith("export "):
+            line = line[len("export "):].lstrip()
+        name, sep, rest = line.partition("=")
+        if not sep or name.strip() != key:
+            continue
+        rest = rest.strip()
+        if len(rest) >= 2 and rest[0] == rest[-1] and rest[0] in "'\"":
+            rest = rest[1:-1]
+        value = rest  # last assignment wins, as when bash sources the file
+    return value
+
+
 def resolve_backup_dir(env: dict | None = None) -> Path:
     """QUANT_AGENT_BACKUP_DIR if set; else the RAID1 path when its parent is
     writable; else ~/quant-agent-backups."""

@@ -3,6 +3,11 @@
 #   cp scripts/systemd/quant-agent-backup.* ~/.config/systemd/user/
 #   systemctl --user daemon-reload
 #   systemctl --user enable --now quant-agent-backup.timer
+#   systemctl --user start quant-agent-backup.service   # first copy NOW, or
+#     every evening push says "BACKUP STALE" until the timer's first 23:30 run
+# Backup dir override: set QUANT_AGENT_BACKUP_DIR in the project .env only —
+# backup_db.py reads that one key from .env (no EnvironmentFile here, so no
+# API keys enter this process) and the evening check sees the same value.
 # Manual run / check:
 #   systemctl --user start quant-agent-backup.service
 #   journalctl --user -u quant-agent-backup.service

@@ -11,9 +11,11 @@ src/backup.py is stdlib-only so a broken project venv can't stop backups.
 
 Default backup dir: /mnt/data/yebo/backups/quant-agent (RAID1) when
 writable, else ~/quant-agent-backups. The evening push warns when the newest
-copy there is older than 48h — if you override the dir here, export the
-same QUANT_AGENT_BACKUP_DIR in .env so the evening check looks in the same
-place.
+copy there is older than 48h. To override the dir, set
+QUANT_AGENT_BACKUP_DIR in the project .env: the evening check sees it via the
+wrapper, and this script reads that ONE key from .env itself when it is not
+already in the environment, so both sides always resolve the same dir.
+(--backup-dir is for manual one-off copies and is NOT seen by the check.)
 
 Restore: stop the timers, copy daily/quant_agent-YYYYMMDD.db over
 data/quant_agent.db (remove any stale -wal/-shm first), restart.
@@ -31,7 +33,14 @@ from zoneinfo import ZoneInfo
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT_ROOT))
 
-from src.backup import BackupError, resolve_backup_dir, run_backup  # noqa: E402
+import os  # noqa: E402
+
+from src.backup import (  # noqa: E402
+    BackupError,
+    read_dotenv_value,
+    resolve_backup_dir,
+    run_backup,
+)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -40,7 +49,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--backup-dir", type=Path, default=None)
     args = parser.parse_args(argv)
 
-    backup_dir = args.backup_dir or resolve_backup_dir()
+    env = dict(os.environ)
+    if not (env.get("QUANT_AGENT_BACKUP_DIR") or "").strip():
+        from_dotenv = read_dotenv_value(args.project_root / ".env", "QUANT_AGENT_BACKUP_DIR")
+        if from_dotenv:
+            env["QUANT_AGENT_BACKUP_DIR"] = from_dotenv
+    backup_dir = args.backup_dir or resolve_backup_dir(env)
     # Date the copy by the ET session date, like everything else.
     today = datetime.now(ZoneInfo("America/New_York")).date()
     try:

@@ -54,13 +54,19 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 
+_RESULT_SUMMARY_TEXT_KEYS = ("error", "reason")
+_RESULT_SUMMARY_TEXT_MAX = 200
+
+
 def _result_summary(result) -> str:
     """Compact one-line summary of a session result for the INFO log.
 
     The full dict (evening results carry the whole analysis, up to ~30 KB)
     used to be logged verbatim — ~8% of journal volume, duplicating what
-    agent_logs / insights / trades already persist. Keep status, run_id
-    and the sizes of any list / dict fields plus scalar numeric fields.
+    agent_logs / insights / trades already persist. Keep status, run_id,
+    the sizes of any list / dict fields, scalar numeric fields, and the
+    short "why did it end" strings (``error`` / ``reason``, truncated) —
+    the Result line is where the journal says why a session ended non-OK.
     """
     if not isinstance(result, dict):
         return repr(result)
@@ -68,7 +74,12 @@ def _result_summary(result) -> str:
     for key, value in result.items():
         if key in ("status", "run_id"):
             continue
-        if isinstance(value, (list, tuple, dict, set)):
+        if key in _RESULT_SUMMARY_TEXT_KEYS and isinstance(value, str):
+            text = " ".join(value.split())
+            if len(text) > _RESULT_SUMMARY_TEXT_MAX:
+                text = text[:_RESULT_SUMMARY_TEXT_MAX] + "…"
+            parts.append(f"{key}={text!r}")
+        elif isinstance(value, (list, tuple, dict, set)):
             parts.append(f"{key}={len(value)}")
         elif isinstance(value, bool) or value is None:
             continue

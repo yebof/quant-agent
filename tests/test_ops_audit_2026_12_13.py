@@ -184,11 +184,56 @@ def test_lock_written_before_boot_is_stale_even_if_pid_alive(tmp_path):
     marker = tmp_path / "ran.txt"
     env = _wrapper_env(tmp_path, f"echo run >> {marker}\nexit 0", hour="13", minute="30")
     now = int(env["NOW_UNIX_OVERRIDE"])
-    _held_lock(tmp_path, f"morning 2026-12-14 {now - 60} {os.getpid()}")
-    env["BOOT_TIME_OVERRIDE"] = str(int(time.time()) + 3600)   # "booted" after the lock
+    _held_lock(tmp_path, f"morning 2026-12-14 {now - 60} {os.getpid()} old-boot-uuid")
+    env["BOOT_ID_OVERRIDE"] = "new-boot-uuid"
     r = _run(env, "midday")
     assert marker.exists(), r.stderr
     assert "before current boot" in r.stderr
+
+
+def test_lock_same_boot_id_live_pid_blocks_despite_clock_step(tmp_path):
+    """Same boot_id + live PID = live lock, whatever the clock did: an NTP
+    step after boot must not make a held lock look pre-boot (the old
+    mtime-vs-btime rule could)."""
+    marker = tmp_path / "ran.txt"
+    env = _wrapper_env(tmp_path, f"echo run >> {marker}\nexit 0", hour="13", minute="30")
+    now = int(env["NOW_UNIX_OVERRIDE"])
+    lock_dir = _held_lock(tmp_path, f"morning 2026-12-14 {now - 60} {os.getpid()} boot-a")
+    os.utime(lock_dir / "owner", (now - 10 * 86400, now - 10 * 86400))   # mtime "before boot"
+    env["BOOT_ID_OVERRIDE"] = "boot-a"
+    r = _run(env, "midday")
+    assert r.returncode == 0
+    assert not marker.exists(), r.stderr
+    assert "another quant-agent session is active" in r.stderr
+
+
+def test_lock_without_boot_id_falls_back_to_pid_and_age(tmp_path):
+    """Owner files from the previous wrapper (4 fields) or a host without
+    /proc boot_id skip the boot rule entirely."""
+    marker = tmp_path / "ran.txt"
+    env = _wrapper_env(tmp_path, f"echo run >> {marker}\nexit 0", hour="13", minute="30")
+    now = int(env["NOW_UNIX_OVERRIDE"])
+    _held_lock(tmp_path, f"morning 2026-12-14 {now - 60} {os.getpid()}")
+    env["BOOT_ID_OVERRIDE"] = "boot-b"
+    r = _run(env, "midday")
+    assert not marker.exists(), r.stderr
+    sub = tmp_path / "nob"
+    sub.mkdir()
+    env2 = _wrapper_env(sub, f"echo run >> {marker}\nexit 0", hour="13", minute="30")
+    env2["BOOT_ID_OVERRIDE"] = ""
+    _held_lock(sub, f"morning 2026-12-14 {now - 60} {os.getpid()} boot-a")
+    r2 = _run(env2, "midday")
+    assert not marker.exists(), r2.stderr
+
+
+def test_acquired_lock_records_current_boot_id(tmp_path):
+    seen = tmp_path / "owner.txt"
+    lock_owner = tmp_path / "cache" / "active-session.lock" / "owner"
+    env = _wrapper_env(tmp_path, f"cat {lock_owner} > {seen}\nexit 0", hour="13", minute="30")
+    env["BOOT_ID_OVERRIDE"] = "boot-xyz"
+    assert _run(env, "midday").returncode == 0
+    fields = seen.read_text().split()
+    assert fields[0] == "midday" and fields[-1] == "boot-xyz" and len(fields) == 5
 
 
 def test_lock_with_live_owner_still_blocks(tmp_path):
@@ -285,6 +330,20 @@ def test_result_summary_is_compact():
     assert "analysis=1" in out and "missing_sessions=1" in out and "total_value=100.5" in out
     assert len(out) < 300
     assert main_mod._result_summary(None) == "None"
+
+
+def test_result_summary_keeps_short_error_and_reason():
+    import main as main_mod
+    out = main_mod._result_summary({
+        "status": "broker_error", "run_id": None,
+        "error": "trading calendar unavailable\n(alpaca 500)",
+        "summary_text": "dropped " * 100,
+    })
+    assert "error='trading calendar unavailable (alpaca 500)'" in out
+    assert "dropped" not in out
+    long = main_mod._result_summary({"status": "skipped", "reason": "x" * 5000})
+    assert "reason='" + "x" * 200 + "…'" in long
+    assert len(long) < 300
 
 
 # ===========================================================================
@@ -491,15 +550,20 @@ def test_prune_checkpoints_keeps_recent_and_today(tmp_path):
         "2026-12-10-morning.json": True,
         "2026-12-14-morning.json": True,    # today
         "notes.json": True,                 # unrecognised
+        "2026-11-01-morning.status": False,     # write_status sidecar
+        "2026-11-01-morning.json.tmp": False,   # killed mid-write
+        "2026-12-14-morning.status": True,      # today
+        "2026-11-01-morning.txt": True,         # unrecognised suffix
     }
     for n in names:
         (tmp_path / n).write_text("{}")
-    assert prune_checkpoints(tmp_path, today, keep_days=14) == 1
+    assert prune_checkpoints(tmp_path, today, keep_days=14) == 3
     for n, kept in names.items():
         assert (tmp_path / n).exists() is kept, n
     # today's file survives even with keep_days=0
     assert prune_checkpoints(tmp_path, today, keep_days=0) == 2
     assert (tmp_path / "2026-12-14-morning.json").exists()
+    assert (tmp_path / "2026-12-14-morning.status").exists()
 
 
 def test_gzip_old_evening_replays_and_transparent_load(tmp_path):
@@ -526,6 +590,7 @@ def test_pipeline_prune_artifact_stores_uses_relative_data_dirs(tmp_path, monkey
     pipeline uses must resolve there, and failures must be swallowed."""
     from src.pipeline import TradingPipeline
     from src.trading_calendar import et_today
+    monkeypatch.setenv("QUANT_AGENT_GZIP_EVENING_REPLAYS", "1")
     today = et_today()
     ck = tmp_path / "data" / "checkpoints"
     rp = tmp_path / "data" / "evening_replays"
@@ -541,6 +606,31 @@ def test_pipeline_prune_artifact_stores_uses_relative_data_dirs(tmp_path, monkey
     assert (rp / f"{old_day}.json.gz").exists()
     with patch("src.housekeeping.prune_checkpoints", side_effect=RuntimeError("x")):
         TradingPipeline._prune_artifact_stores(MagicMock())   # never raises
+
+
+def test_pipeline_leaves_plain_replays_alone_unless_gzip_enabled(tmp_path, monkeypatch):
+    """Out-of-repo paper scripts read data/evening_replays/<date>.json
+    directly — compression must be opt-in, and the default keeps the plain
+    file (checkpoint pruning still runs)."""
+    from src.pipeline import TradingPipeline
+    from src.trading_calendar import et_today
+    today = et_today()
+    ck = tmp_path / "data" / "checkpoints"
+    rp = tmp_path / "data" / "evening_replays"
+    ck.mkdir(parents=True)
+    rp.mkdir(parents=True)
+    old_day = (today - timedelta(days=200)).isoformat()
+    (ck / f"{old_day}-morning.json").write_text("{}")
+    (rp / f"{old_day}.json").write_text("{}")
+    for value in (None, "", "0", "false"):
+        if value is None:
+            monkeypatch.delenv("QUANT_AGENT_GZIP_EVENING_REPLAYS", raising=False)
+        else:
+            monkeypatch.setenv("QUANT_AGENT_GZIP_EVENING_REPLAYS", value)
+        TradingPipeline._prune_artifact_stores(MagicMock())
+        assert (rp / f"{old_day}.json").exists(), value
+        assert not (rp / f"{old_day}.json.gz").exists(), value
+    assert not (ck / f"{old_day}-morning.json").exists()
 
 
 # ===========================================================================
@@ -642,6 +732,49 @@ def test_backup_staleness_warning(tmp_path):
 def test_resolve_backup_dir_env_override(tmp_path):
     from src.backup import resolve_backup_dir
     assert resolve_backup_dir({"QUANT_AGENT_BACKUP_DIR": str(tmp_path)}) == tmp_path
+
+
+def test_read_dotenv_value_handles_export_quotes_and_absence(tmp_path):
+    from src.backup import read_dotenv_value
+    env = tmp_path / ".env"
+    env.write_text(
+        "# comment\n"
+        "export OPENAI_API_KEY=sk-secret\n"
+        "QUANT_AGENT_BACKUP_DIR=/first\n"
+        "export QUANT_AGENT_BACKUP_DIR=\"/srv/backups qa\"\n"
+        "QUANT_AGENT_BACKUP_DIRX=/nope\n"
+    )
+    assert read_dotenv_value(env, "QUANT_AGENT_BACKUP_DIR") == "/srv/backups qa"
+    assert read_dotenv_value(env, "MISSING") is None
+    assert read_dotenv_value(tmp_path / "absent.env", "QUANT_AGENT_BACKUP_DIR") is None
+
+
+def test_backup_script_uses_dotenv_backup_dir(tmp_path):
+    """The timer has no EnvironmentFile; an override set only in .env (which
+    the evening staleness check sees via the wrapper) must still steer the
+    copies, or the evening push reports a permanent false STALE."""
+    root = tmp_path / "repo"
+    (root / "data").mkdir(parents=True)
+    _make_wal_db(root / "data" / "quant_agent.db").close()
+    target = tmp_path / "from-dotenv"
+    (root / ".env").write_text(f"export QUANT_AGENT_BACKUP_DIR='{target}'\n")
+    env = {k: v for k, v in os.environ.items() if k != "QUANT_AGENT_BACKUP_DIR"}
+    r = subprocess.run(
+        ["python3", str(REPO / "scripts" / "backup_db.py"), "--project-root", str(root)],
+        capture_output=True, text=True, check=False, env=env,
+    )
+    assert r.returncode == 0, r.stderr
+    assert json.loads(r.stdout)["backup_dir"] == str(target)
+    assert any(target.rglob("*.db"))
+    # an explicit environment value still wins over .env
+    other = tmp_path / "from-env"
+    r2 = subprocess.run(
+        ["python3", str(REPO / "scripts" / "backup_db.py"), "--project-root", str(root)],
+        capture_output=True, text=True, check=False,
+        env=env | {"QUANT_AGENT_BACKUP_DIR": str(other)},
+    )
+    assert r2.returncode == 0, r2.stderr
+    assert json.loads(r2.stdout)["backup_dir"] == str(other)
 
 
 def test_backup_script_cli_runs(tmp_path):

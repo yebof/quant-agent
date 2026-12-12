@@ -2,15 +2,19 @@
 
 Two directories grew unbounded (2026-12-13 audit #41):
 
-  * ``data/checkpoints/YYYY-MM-DD-<session>.json`` — the morning decision
+  * ``data/checkpoints/YYYY-MM-DD-<session>.{json,status,json.tmp}`` — the
+    morning decision
     checkpoint (~1.8 MB each). ``decision_checkpoint.load()`` only ever reads
     TODAY's file and rejects anything older than 90 minutes, so files from
     previous days are dead weight. Deleted after ``CHECKPOINT_KEEP_DAYS``;
     today's file is never touched whatever the clock says.
   * ``data/evening_replays/YYYY-MM-DD.json`` — the frozen evening-analyst
-    inputs (1-2 MB/day). They are research / paper evidence, so they are
-    gzip-compressed after ``REPLAY_GZIP_AFTER_DAYS`` but NEVER deleted.
-    ``load_evening_replay`` reads either form transparently.
+    inputs (1-2 MB/day). They are research / paper evidence, so they can be
+    gzip-compressed after ``REPLAY_GZIP_AFTER_DAYS`` but are NEVER deleted.
+    ``load_evening_replay`` reads either form transparently. Compression is
+    OPT-IN (env ``QUANT_AGENT_GZIP_EVENING_REPLAYS=1``, off by default):
+    out-of-repo paper scripts read the plain ``<date>.json`` files directly
+    and would break on the first evening that compressed them.
 
 Dates come from the file NAME (ET session keys), not mtime, so a copied or
 touched file can't be mis-aged. Every function is best-effort per file and
@@ -33,7 +37,10 @@ CHECKPOINT_KEEP_DAYS = 14
 REPLAY_GZIP_AFTER_DAYS = 30
 EVENING_REPLAY_DIR = Path("data/evening_replays")
 
-_CHECKPOINT_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})-[A-Za-z_]+\.json$")
+# .status = decision_checkpoint.write_status; .json.tmp = a write killed
+# mid-flight. Both are dated by name and as dead as an old .json.
+_CHECKPOINT_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})-[A-Za-z_]+\.(?:json|status|json\.tmp)$")
+REPLAY_GZIP_ENV = "QUANT_AGENT_GZIP_EVENING_REPLAYS"
 _REPLAY_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})\.json$")
 
 
@@ -44,12 +51,17 @@ def _parse_date(text: str) -> date | None:
         return None
 
 
+def replay_gzip_enabled() -> bool:
+    """True only when ``QUANT_AGENT_GZIP_EVENING_REPLAYS`` is explicitly on."""
+    return os.environ.get(REPLAY_GZIP_ENV, "").strip().lower() in {"1", "true", "yes", "on"}
+
+
 def prune_checkpoints(
     checkpoint_dir: Path,
     today: date,
     keep_days: int = CHECKPOINT_KEEP_DAYS,
 ) -> int:
-    """Delete ``<date>-<session>.json`` checkpoints older than ``keep_days``.
+    """Delete ``<date>-<session>.{json,status,json.tmp}`` older than ``keep_days``.
 
     Never deletes a file dated today (or later). Unrecognised names are
     left alone.
