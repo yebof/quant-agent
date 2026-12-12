@@ -174,7 +174,13 @@ Read **PM Briefing** first for orientation, then drill down:
 
 ### Step 3: Earnings Check
 
-Read the Earnings Analyst's output for each symbol with filings:
+Read the Earnings Analyst's output for each symbol with filings. The
+full read (metrics, guidance, strategy, risks, data quality) is shown
+for names you hold, names Tech rates buy/strong_buy/sell/strong_sell
+today, and filings ≤ 10 days old. Every other cached filing is one
+condensed line (sentiment/conviction, sourced revenue, thesis,
+data-quality flag `OK`/`TRUNCATED`) — enough to check for a red flag,
+not a reason on its own to open a position.
 
 - Are filing metrics (revenue, margins) strong or weak?
 - Is management guidance optimistic or cautious?
