@@ -265,6 +265,13 @@ class Database:
         _ensure_column("trades", "fill_qty", "fill_qty REAL")
         _ensure_column("trades", "fill_price", "fill_price REAL")
         _ensure_column("trades", "fill_reconciled_at", "fill_reconciled_at TEXT")
+        # Broker-reported fill time (naive UTC, same format as `timestamp`).
+        # fill_reconciled_at is when OUR reconciler ran; a GTC TRAIL_STOP
+        # placed 12-04 that the broker filled 12-10 10:01 ET was otherwise
+        # keyed to its placement day — evening never saw the exit and
+        # raised a false "ledger dropped the position" alarm (audit 2026-12
+        # #13/#14). NULL for legacy rows → readers COALESCE to timestamp.
+        _ensure_column("trades", "fill_at", "fill_at TEXT")
         # Evening v2 structured per-trade grades. Stored as JSON arrays so
         # position_reviewer can aggregate counts (correct/premature/wrong)
         # without parsing prose. NULL for pre-v2 rows → treated as [].
@@ -310,6 +317,35 @@ class Database:
             self.conn.commit()
         except Exception as e:
             _log.error("Schema migration failed for pending_protection_restores: %s", e)
+
+        # Broker-triggered stop exits that have NO trades row (audit 2026-12
+        # #13): entry-protection GTC stop-limits and stops re-created by
+        # restore/reprotect are placed outside the trades ledger, so when
+        # the broker fills one the exit was invisible — FIFO calibration
+        # kept the lot open forever and evening saw positions vanish.
+        # Deliberately a SEPARATE table: CLAUDE.md requires every trades
+        # write to pass _order_accepted(), and a broker-triggered fill has
+        # no submit of ours to accept. Rows are broker-confirmed FILLED
+        # orders only, keyed on the broker order id (idempotent).
+        try:
+            self.conn.execute("""
+                CREATE TABLE IF NOT EXISTS broker_stop_exits (
+                    broker_order_id TEXT PRIMARY KEY,
+                    symbol TEXT NOT NULL,
+                    qty REAL NOT NULL,
+                    fill_price REAL NOT NULL,
+                    filled_at TEXT NOT NULL,          -- naive UTC, trades.timestamp format
+                    order_type TEXT,
+                    recorded_at TEXT NOT NULL DEFAULT (datetime('now'))
+                )
+            """)
+            self.conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_broker_stop_exits_filled_at "
+                "ON broker_stop_exits(filled_at)"
+            )
+            self.conn.commit()
+        except Exception as e:
+            _log.error("Schema migration failed for broker_stop_exits: %s", e)
 
         # Indexes for prune queries. Both prune_trades and prune_agent_logs
         # scan WHERE timestamp < ?. 5-year retention on trades (~10-20k rows
@@ -510,17 +546,21 @@ class Database:
     def update_trade_fill(
         self, broker_order_id: str, fill_status: str,
         fill_qty: float | None = None, fill_price: float | None = None,
+        fill_at: str | None = None,
     ) -> int:
         """Update a trade row's fill reconciliation after broker terminal status.
 
-        Matches on broker_order_id. Returns row count updated.
+        Matches on broker_order_id. Returns row count updated. `fill_at` is
+        the BROKER's filled_at (naive UTC string); None keeps whatever was
+        stored before.
         """
         with self._lock:
             cur = self.conn.execute(
                 "UPDATE trades SET fill_status = ?, fill_qty = ?, fill_price = ?, "
-                "fill_reconciled_at = datetime('now') "
+                "fill_reconciled_at = datetime('now'), "
+                "fill_at = COALESCE(?, fill_at) "
                 "WHERE broker_order_id = ?",
-                (fill_status, fill_qty, fill_price, broker_order_id),
+                (fill_status, fill_qty, fill_price, fill_at, broker_order_id),
             )
             self.conn.commit()
             return cur.rowcount or 0
@@ -726,6 +766,142 @@ class Database:
             self.conn.commit()
             return cur.rowcount or 0
 
+    def insert_broker_stop_exit(
+        self, *, broker_order_id: str, symbol: str, qty: float,
+        fill_price: float, filled_at: str, order_type: str | None = None,
+    ) -> bool:
+        """Record a broker-confirmed FILLED stop exit that has no trades row.
+
+        Idempotent on broker_order_id (INSERT OR IGNORE). Refuses an id that
+        already exists in trades — that exit is already in the ledger and a
+        second copy would double-count it. Returns True when a row was added.
+        """
+        def _do():
+            known = self.conn.execute(
+                "SELECT 1 FROM trades WHERE broker_order_id = ? LIMIT 1",
+                (broker_order_id,),
+            ).fetchone()
+            if known:
+                return False
+            cur = self.conn.execute(
+                "INSERT OR IGNORE INTO broker_stop_exits "
+                "(broker_order_id, symbol, qty, fill_price, filled_at, order_type) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (broker_order_id, symbol, float(qty), float(fill_price),
+                 filled_at, order_type),
+            )
+            self.conn.commit()
+            return (cur.rowcount or 0) > 0
+        return self._locked_write(_do, label="insert_broker_stop_exit")
+
+    def backfill_fill_at(self, broker_order_id: str, filled_at: str) -> int:
+        """Set the broker fill time on an already-FILLED trades row that has
+        none (rows reconciled before the fill_at column existed). Never
+        overwrites a stored value. Returns rows updated."""
+        def _do():
+            cur = self.conn.execute(
+                "UPDATE trades SET fill_at = ? WHERE broker_order_id = ? "
+                "AND fill_at IS NULL AND fill_status = 'filled'",
+                (filled_at, broker_order_id),
+            )
+            self.conn.commit()
+            return cur.rowcount or 0
+        return self._locked_write(_do, label="backfill_fill_at")
+
+    def known_trade_order_ids(self, order_ids) -> set[str]:
+        """Subset of `order_ids` that already appear in trades.broker_order_id."""
+        ids = [str(i) for i in (order_ids or []) if i]
+        if not ids:
+            return set()
+        out: set[str] = set()
+        with self._lock:
+            for i in range(0, len(ids), 500):
+                chunk = ids[i:i + 500]
+                marks = ",".join("?" * len(chunk))
+                rows = self.conn.execute(
+                    f"SELECT broker_order_id FROM trades WHERE broker_order_id IN ({marks})",
+                    tuple(chunk),
+                ).fetchall()
+                out.update(r[0] for r in rows)
+        return out
+
+    def order_ids_missing_fill_at(self, order_ids) -> set[str]:
+        """Subset of `order_ids` whose trades row is FILLED but has no
+        fill_at yet — the only rows `backfill_fill_at` can change. Lets the
+        per-session stop-exit sync skip the no-op UPDATE+commit for every
+        already-dated order."""
+        ids = [str(i) for i in (order_ids or []) if i]
+        if not ids:
+            return set()
+        out: set[str] = set()
+        with self._lock:
+            for i in range(0, len(ids), 500):
+                chunk = ids[i:i + 500]
+                marks = ",".join("?" * len(chunk))
+                rows = self.conn.execute(
+                    "SELECT broker_order_id FROM trades WHERE broker_order_id "
+                    f"IN ({marks}) AND fill_at IS NULL AND fill_status = 'filled'",
+                    tuple(chunk),
+                ).fetchall()
+                out.update(r[0] for r in rows)
+        return out
+
+    def count_broker_stop_exits(self) -> int:
+        with self._lock:
+            row = self.conn.execute("SELECT COUNT(*) FROM broker_stop_exits").fetchone()
+        return int(row[0] or 0) if row else 0
+
+    def get_broker_stop_exits(
+        self, since_utc: str | None = None, until_utc: str | None = None,
+    ) -> list[dict]:
+        """broker_stop_exits rows (newest first) with filled_at in
+        [since_utc, until_utc). Rows whose order id has since appeared in
+        trades are excluded so an exit is never counted twice."""
+        conditions = [
+            "broker_order_id NOT IN (SELECT broker_order_id FROM trades "
+            "WHERE broker_order_id IS NOT NULL)"
+        ]
+        params: list = []
+        if since_utc:
+            conditions.append("filled_at >= ?")
+            params.append(since_utc)
+        if until_utc:
+            conditions.append("filled_at < ?")
+            params.append(until_utc)
+        with self._lock:
+            rows = self.conn.execute(
+                "SELECT * FROM broker_stop_exits WHERE "
+                + " AND ".join(conditions)
+                + " ORDER BY filled_at DESC",
+                tuple(params),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def get_filled_trail_stops(self, since_utc: str, until_utc: str) -> list[dict]:
+        """Filled TRAIL_STOP rows whose BROKER fill time (falling back to
+        placement time for legacy rows) is in [since_utc, until_utc)."""
+        with self._lock:
+            rows = self.conn.execute(
+                "SELECT * FROM trades WHERE action = 'TRAIL_STOP' "
+                "AND fill_status = 'filled' "
+                "AND COALESCE(fill_at, timestamp) >= ? "
+                "AND COALESCE(fill_at, timestamp) < ? "
+                "ORDER BY COALESCE(fill_at, timestamp) DESC",
+                (since_utc, until_utc),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def get_last_buy_before(self, symbol: str, before_utc: str) -> dict | None:
+        """Most recent EXECUTED BUY of `symbol` placed before `before_utc`."""
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT * FROM trades WHERE symbol = ? AND action = 'BUY' "
+                f"AND {self._executed_trade_predicate()} AND timestamp < ? "
+                "ORDER BY timestamp DESC, id DESC LIMIT 1",
+                (symbol, before_utc),
+            ).fetchone()
+        return dict(row) if row else None
+
     @staticmethod
     def _executed_trade_predicate() -> str:
         """SQL predicate for trades that executed at least some quantity."""
@@ -756,7 +932,15 @@ class Database:
 
     def get_trades(self, symbol: str | None = None, limit: int = 100,
                     today_only: bool = False,
-                    executed_only: bool = False) -> list[dict]:
+                    executed_only: bool = False,
+                    by_fill_time: bool = False) -> list[dict]:
+        """Trades rows, newest first.
+
+        `by_fill_time=True` makes `today_only` select on the broker fill
+        time when known (COALESCE(fill_at, timestamp)) — evening's "today's
+        exits" view, where a GTC stop placed days ago that filled today
+        belongs to TODAY. Other callers keep placement-time semantics.
+        """
         conditions = []
         params: list = []
         if symbol:
@@ -764,7 +948,8 @@ class Database:
             params.append(symbol)
         if today_only:
             start_utc, end_utc = self._et_day_utc_bounds()
-            conditions.append("timestamp >= ? AND timestamp < ?")
+            col = "COALESCE(fill_at, timestamp)" if by_fill_time else "timestamp"
+            conditions.append(f"{col} >= ? AND {col} < ?")
             params.extend([start_utc, end_utc])
         if executed_only:
             conditions.append(self._executed_trade_predicate())
@@ -1178,11 +1363,28 @@ class Database:
             # (audit round 2: windowing both sides made a SELL that closed a
             # pre-window lot FIFO-match an unrelated newer in-window BUY —
             # wrong entry price, wrong hold time, phantom remainder).
+            # Exit time = broker fill time for TRAIL_STOP rows (a GTC stop
+            # placed days before it filled was dated to placement — wrong
+            # hold_days and window). broker_stop_exits (audit 2026-12 #13)
+            # are the entry-protection / restored stops the broker filled
+            # with no trades row; without them every such lot stayed "open"
+            # forever and the next exit of a re-bought symbol FIFO-matched
+            # the stale lot. Rows whose id is already in trades are skipped
+            # so nothing is counted twice.
             rows = self.conn.execute(
-                "SELECT symbol, action, qty, price, timestamp, fill_qty, "
+                "SELECT symbol, action, qty, price, "
+                "CASE WHEN action = 'TRAIL_STOP' THEN COALESCE(fill_at, timestamp) "
+                "ELSE timestamp END AS timestamp, fill_qty, "
                 "fill_price, fill_status "
                 "FROM trades "
                 f"WHERE {self._executed_trade_predicate()} "
+                "UNION ALL "
+                "SELECT symbol, 'BROKER_STOP_EXIT' AS action, qty, fill_price AS price, "
+                "filled_at AS timestamp, qty AS fill_qty, fill_price, "
+                "'filled' AS fill_status "
+                "FROM broker_stop_exits "
+                "WHERE broker_order_id NOT IN (SELECT broker_order_id FROM trades "
+                "WHERE broker_order_id IS NOT NULL) "
                 "ORDER BY timestamp",
             ).fetchall()
         # FIFO queue of open BUY lots per symbol
@@ -1202,7 +1404,7 @@ class Database:
                 open_lots[sym].append({"qty": qty, "price": price, "ts": ts})
             elif (act.startswith("SELL") or act.startswith("PARTIAL_SELL")
                   or act in ("EMERGENCY_SELL", "FORCE_DELEVER",
-                             "REDUCE", "TAKE_PROFIT")
+                             "REDUCE", "TAKE_PROFIT", "BROKER_STOP_EXIT")
                   or _is_filled_trail_stop(row, act)):
                 # A FILLED TRAIL_STOP is a realized exit — the broker sold the
                 # shares. Omitting it (2026-07-16 audit) left phantom open lots

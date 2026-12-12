@@ -6,7 +6,7 @@ import time
 import uuid
 from datetime import date
 from pathlib import Path
-from src.trading_calendar import et_now, et_today, session_date_key
+from src.trading_calendar import ET, et_now, et_today, session_date_key
 
 # Earnings preprocess throughput knobs (2026-09-24). Budget = wall-clock after
 # session start past which no NEW filing analysis is started (in-flight ones
@@ -2424,11 +2424,16 @@ class TradingPipeline:
                 continue
             fill_qty = info.get("filled_qty") or None
             fill_price = info.get("filled_avg_price") or None
+            # Broker fill time (audit 2026-12 #13/#14): a GTC TRAIL_STOP that
+            # fills days after placement must be dated to its FILL, not to
+            # when it was placed or when this reconciler happened to run.
+            fill_at = info.get("filled_at") or None
             if status in terminal_ok:
                 self.db.update_trade_fill(
                     broker_order_id=order_id, fill_status="filled",
                     fill_qty=fill_qty,
                     fill_price=fill_price,
+                    fill_at=fill_at,
                 )
                 logger.info(
                     "Reconciled %s: filled (qty=%s, avg=$%s)",
@@ -2439,6 +2444,7 @@ class TradingPipeline:
                     broker_order_id=order_id, fill_status=status,
                     fill_qty=fill_qty,
                     fill_price=fill_price,
+                    fill_at=fill_at if fill_qty else None,
                 )
                 if fill_qty and float(fill_qty) > 0:
                     logger.warning(
@@ -2450,6 +2456,262 @@ class TradingPipeline:
                     logger.warning("Reconciled %s: did NOT fill (status=%s)", order_id, status)
             # Non-terminal statuses (new, accepted, partially_filled) stay
             # 'submitted' for the next reconciliation pass to pick up.
+
+    # Sleeve vehicles are rule-managed; their exits are never "stop-outs" of
+    # an LLM position. Defaults cover a sleeve that is disabled in config
+    # today but still has historical orders at the broker.
+    _SLEEVE_DEFAULT_SYMBOLS = ("SPY", "SGOV")
+    _BROKER_STOP_ORDER_TYPES = frozenset(("stop", "stop_limit", "trailing_stop"))
+
+    def _sleeve_symbols(self) -> set[str]:
+        out = set(self._SLEEVE_DEFAULT_SYMBOLS)
+        for helper in (self._sweeper(), self._core_beta()):
+            sym = getattr(helper, "symbol", None) if helper is not None else None
+            if isinstance(sym, str) and sym:
+                out.add(sym)
+        return out
+
+    def _sync_broker_stop_exits(self) -> int:
+        """Record broker-triggered SELL fills that have no trades row.
+
+        Audit 2026-12 #13: entry-protection GTC stop-limits and the stops
+        restore/reprotect re-create get new broker ids that are never written
+        to trades. When the broker fills one, the exit was invisible: FIFO
+        calibration kept the lot open forever (25 phantom lots, the 45-day
+        win rate PM/reviewer read was off by ~19pp) and evening watched
+        positions vanish with no exit. This writes them to the SEPARATE
+        broker_stop_exits table — never to trades, whose every write must
+        pass _order_accepted() (there is no submit of ours here; these are
+        broker-confirmed FILLED stop / stop_limit / trailing_stop orders
+        only). Sleeve symbols are excluded.
+
+        GTC orders live up to ~90 days and Alpaca filters on SUBMISSION
+        time, so the lookback is 95 days (a one-year sweep on the very first
+        run backfills history); inserts are idempotent on the broker id.
+        Orders that ARE in trades get their broker fill time back-filled
+        into trades.fill_at when it is still NULL (legacy filled rows).
+        Best-effort: any failure is logged and returns 0.
+        """
+        from datetime import datetime as _dt, timedelta as _td, timezone as _tz
+        lister = getattr(self.broker, "list_filled_sell_orders", None)
+        if not callable(lister):
+            return 0
+        try:
+            first_run = self.db.count_broker_stop_exits() == 0
+            lookback = 365 if first_run else 95
+            orders = lister(_dt.now(_tz.utc) - _td(days=lookback))
+            if not isinstance(orders, list) or not orders:
+                return 0
+            sleeves = self._sleeve_symbols()
+            known = self.db.known_trade_order_ids(o.get("order_id") for o in orders)
+            # Only ledger rows still missing their broker fill time get an
+            # UPDATE — after the first pass that's ~none, so the sync no
+            # longer issues one locked UPDATE+commit per known order every
+            # session.
+            try:
+                needs_fill_at = self.db.order_ids_missing_fill_at(known)
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("fill_at pre-select failed: %s", exc)
+                needs_fill_at = set()
+            if not isinstance(needs_fill_at, (set, frozenset, list, tuple)):
+                needs_fill_at = set()
+            added = 0
+            for o in orders:
+                oid = o.get("order_id")
+                sym = o.get("symbol") or ""
+                if oid and oid in known:
+                    # Already in the ledger: just date it by the broker fill
+                    # (rows reconciled before trades.fill_at existed).
+                    if oid in needs_fill_at:
+                        try:
+                            self.db.backfill_fill_at(oid, o["filled_at"])
+                        except Exception as exc:  # noqa: BLE001
+                            logger.debug("fill_at backfill failed for %s: %s", oid, exc)
+                    continue
+                if not oid or not sym or sym in sleeves:
+                    continue
+                # Only broker-TRIGGERED orders. A market/limit SELL missing
+                # from trades by id is one of OUR legacy rows written before
+                # broker ids were stored (2026-04, NULL broker_order_id) —
+                # recording it would count that exit twice.
+                if (o.get("order_type") or "") not in self._BROKER_STOP_ORDER_TYPES:
+                    continue
+                if self.db.insert_broker_stop_exit(
+                    broker_order_id=oid, symbol=sym, qty=o["qty"],
+                    fill_price=o["fill_price"], filled_at=o["filled_at"],
+                    order_type=o.get("order_type"),
+                ):
+                    added += 1
+                    logger.info(
+                        "broker stop exit recorded: %s %s sh @ $%.2f filled %s UTC "
+                        "(%s, order %s — no trades row)",
+                        sym, self._format_qty(float(o["qty"])),
+                        float(o["fill_price"]), o["filled_at"],
+                        o.get("order_type") or "?", oid,
+                    )
+            return added
+        except Exception as exc:  # noqa: BLE001 — observability, never fatal
+            logger.warning("broker stop-exit sync failed (non-fatal): %s", exc)
+            return 0
+
+    def _build_stop_exits_for_evening(self, lookback_days: int = 5) -> list[dict]:
+        """Broker-triggered stop exits filled in the last `lookback_days`
+        ET calendar days (today included), for evening's input.
+
+        Two sources: filled TRAIL_STOP trades rows dated by their broker
+        fill time (COALESCE(fill_at, timestamp)), and broker_stop_exits rows
+        (entry-protection / restored stops with no trades row). Each row
+        carries the entry price of the last executed BUY before the fill
+        and the realized %. Sleeve symbols are excluded. These are NOT
+        discretionary SELL decisions — they are shown so a holding missing
+        from positions is read as a normal stop-out, not a ledger gap; they
+        stay out of the SELL-grading loop. Best-effort: [] on failure.
+        """
+        from datetime import timedelta as _td
+        try:
+            today = et_today()
+            since_utc, _ = Database._et_day_utc_bounds(today - _td(days=lookback_days - 1))
+            _, until_utc = Database._et_day_utc_bounds(today)
+            today_start_utc, _ = Database._et_day_utc_bounds(today)
+            sleeves = self._sleeve_symbols()
+            rows: list[dict] = []
+            for t in self.db.get_filled_trail_stops(since_utc, until_utc):
+                when = t.get("fill_at") or t.get("timestamp") or ""
+                rows.append({
+                    "symbol": t.get("symbol"),
+                    "qty": float(t.get("fill_qty") or t.get("qty") or 0),
+                    "fill_price": float(t.get("fill_price") or t.get("price") or 0),
+                    "filled_at": when,
+                    "source": "trailing stop (TRAIL_STOP)",
+                })
+            for b in self.db.get_broker_stop_exits(since_utc=since_utc, until_utc=until_utc):
+                rows.append({
+                    "symbol": b.get("symbol"),
+                    "qty": float(b.get("qty") or 0),
+                    "fill_price": float(b.get("fill_price") or 0),
+                    "filled_at": b.get("filled_at") or "",
+                    "source": f"broker {b.get('order_type') or 'stop'} (entry-protection / restored stop)",
+                })
+            out: list[dict] = []
+            for r in rows:
+                sym = r.get("symbol") or ""
+                if not sym or sym in sleeves or r["qty"] <= 0 or r["fill_price"] <= 0:
+                    continue
+                entry = None
+                buy = self.db.get_last_buy_before(sym, r["filled_at"])
+                if buy:
+                    try:
+                        entry = float(buy.get("fill_price") or buy.get("price") or 0) or None
+                    except (TypeError, ValueError):
+                        entry = None
+                r["entry_price"] = entry
+                r["realized_pct"] = (
+                    round((r["fill_price"] / entry - 1) * 100, 2) if entry else None
+                )
+                r["is_today"] = r["filled_at"] >= today_start_utc
+                r["fill_date_et"] = self._utc_sql_to_et_date(r["filled_at"])
+                out.append(r)
+            out.sort(key=lambda r: r["filled_at"], reverse=True)
+            return out[:15]
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("evening stop-exit feed failed (proceeding without): %s", exc)
+            return []
+
+    # Exits whose sale realizes P&L against yesterday's close. Buys don't
+    # realize; sleeve sells do (they are part of NAV).
+    _NON_EXIT_ACTIONS = frozenset(
+        ("BUY", "SWEEP_BUY", "CORE_BETA_BUY", "COVER_SHORT", "HOLD"),
+    )
+
+    def _prior_close(self, symbol: str) -> float | None:
+        """Last daily close strictly before today (ET), from broker bars."""
+        try:
+            bars = self.broker.get_bars(symbol, lookback_days=10)
+        except Exception:  # noqa: BLE001
+            return None
+        if not isinstance(bars, list):
+            return None
+        today = et_today()
+        prior = [b for b in bars if getattr(b, "date", None) is not None
+                 and b.date < today]
+        if not prior:
+            return None
+        try:
+            px = float(prior[-1].close)
+        except (TypeError, ValueError, AttributeError):
+            return None
+        return px if px > 0 else None
+
+    def _build_pnl_reconciliation(
+        self, all_positions, daily_pnl: float, stop_exits: list[dict] | None = None,
+    ) -> str:
+        """Deterministic attribution line for evening (audit 2026-12 #24).
+
+        Σ broker intraday P&L over EVERY position (sleeves included — SGOV is
+        ~80% of NAV) + P&L realized today on exits measured against the prior
+        close, vs the NAV-level daily P&L. The residual is labelled rather
+        than explained away: post-close marks, dividends and fees are not
+        observable here. "" when nothing could be computed.
+        """
+        try:
+            held = 0.0
+            for p in all_positions or []:
+                try:
+                    held += float(getattr(p, "unrealized_intraday_pnl", 0.0) or 0.0)
+                except (TypeError, ValueError):
+                    continue
+            exits: list[tuple[str, float, float]] = []
+            for t in self.db.get_trades(
+                limit=200, today_only=True, executed_only=True, by_fill_time=True,
+            ):
+                if (t.get("action") or "") in self._NON_EXIT_ACTIONS:
+                    continue
+                t = self._actualize_trade_row(t)
+                exits.append((t.get("symbol") or "", float(t.get("qty") or 0),
+                              float(t.get("price") or 0)))
+            for r in stop_exits or []:
+                if r.get("is_today") and str(r.get("source", "")).startswith("broker"):
+                    exits.append((r.get("symbol") or "", float(r.get("qty") or 0),
+                                  float(r.get("fill_price") or 0)))
+            realized = 0.0
+            unpriced = 0
+            closes: dict[str, float | None] = {}
+            for sym, qty, px in exits:
+                if not sym or qty <= 0 or px <= 0:
+                    continue
+                if sym not in closes:
+                    closes[sym] = self._prior_close(sym) if len(closes) < 12 else None
+                ref = closes[sym]
+                if ref is None:
+                    unpriced += 1
+                    continue
+                realized += qty * (px - ref)
+            explained = held + realized
+            residual = float(daily_pnl) - explained
+            line = (
+                "P&L reconciliation (deterministic): Σ today's P&L of all positions "
+                f"incl. rule-managed sleeves ${held:+,.2f} + realized on today's exits "
+                f"vs prior close ${realized:+,.2f} = ${explained:+,.2f}; NAV daily P&L "
+                f"${float(daily_pnl):+,.2f}; residual ${residual:+,.2f} "
+                "(post-close marks / dividends / fees)"
+            )
+            if unpriced:
+                line += (
+                    f"; {unpriced} exit(s) had no prior close and sit in the residual"
+                )
+            return line + "."
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("evening P&L reconciliation failed: %s", exc)
+            return ""
+
+    @staticmethod
+    def _utc_sql_to_et_date(ts: str) -> str:
+        from datetime import datetime as _dt, timezone as _tz
+        try:
+            dt = _dt.strptime(ts[:19], "%Y-%m-%d %H:%M:%S").replace(tzinfo=_tz.utc)
+        except (TypeError, ValueError):
+            return (ts or "")[:10]
+        return dt.astimezone(ET).date().isoformat()
 
     def _reconcile_orphan_pending_submits(self) -> int:
         """Resolve BUY write-ahead orphans (audit F4).
@@ -3249,6 +3511,125 @@ class TradingPipeline:
         out.sort(key=lambda r: r["sell_date"], reverse=True)
         return out[:10]
 
+    # Deterministic SELL tape grade (audit 2026-12 #34). Thresholds are in
+    # ATR units of the move since exit RELATIVE to SPY: a name that out-ran
+    # the index by ≥1.5 ATR after we sold was sold early; ≥3 ATR, wrongly.
+    #
+    # Measured at MATURITY, at read time (`_build_trade_grade_summary`), never
+    # at evening: evening grades a sell 0-2 days after the exit, when there is
+    # no post-exit SPY bar yet — the SPY leg collapsed to 0 and a pure beta
+    # day graded as "premature" (review of the #34 change). So the grade only
+    # exists once both the stock and SPY have ≥ _TAPE_HORIZON_DAYS daily bars
+    # after the sell date, and both legs are marked at the SAME bar date's
+    # close. Younger sells carry no tape grade; the reviewer falls back to
+    # the evening LLM grade for them.
+    _TAPE_HORIZON_DAYS = 5
+    _TAPE_PREMATURE_ATR = 1.5
+    _TAPE_WRONG_ATR = 3.0
+    _TAPE_FALLBACK_ATR_PCT = 2.0   # when bars are too short for ATR14
+    # Sells in the reviewer's 14-insight window are up to ~1 month old; the
+    # bars must also cover the 15 pre-exit sessions ATR14 needs.
+    _TAPE_BARS_LOOKBACK_DAYS = 90
+    # Bound the read-time broker calls (one get_bars per distinct symbol).
+    _TAPE_MAX_SYMBOLS = 20
+    # 5 trading days can't have elapsed in fewer calendar days than this —
+    # cheap pre-filter so young sells never trigger a bar fetch.
+    _TAPE_MIN_CALENDAR_AGE_DAYS = 7
+
+    @staticmethod
+    def _atr_pct(bars, ref_price: float, period: int = 14) -> float | None:
+        """ATR(period) of daily bars as % of ref_price (None if too short)."""
+        if not bars or len(bars) < period + 1 or ref_price <= 0:
+            return None
+        trs = []
+        for prev, cur in zip(bars[-period - 1:-1], bars[-period:]):
+            try:
+                trs.append(max(cur.high - cur.low, abs(cur.high - prev.close),
+                               abs(cur.low - prev.close)))
+            except (TypeError, AttributeError):
+                return None
+        return sum(trs) / len(trs) / ref_price * 100
+
+    def _compute_sell_tape_grade(
+        self, sell: dict, spy_bars: list, bars: list | None = None,
+    ) -> dict | None:
+        """Matured tape grade for one SELL (`symbol`, `sell_date`,
+        `sell_price`). Stock leg: sell fill → close of the t+5 trading-day
+        bar; SPY leg: SPY close on the sell date → SPY close on that SAME
+        t+5 bar date. Returns None — never a partial measurement — when
+        either leg lacks the bars (sell younger than t+5, SPY bar missing
+        for the date, unusable inputs). `bars` = the symbol's daily bars
+        when the caller already has them, else fetched from the broker."""
+        from datetime import date as _date
+        sym = sell.get("symbol")
+        try:
+            sell_px = float(sell.get("sell_price") or 0)
+            sell_day = _date.fromisoformat(str(sell.get("sell_date"))[:10])
+        except (TypeError, ValueError):
+            return None
+        if not sym or sell_px <= 0:
+            return None
+        if bars is None:
+            try:
+                bars = self.broker.get_bars(
+                    sym, lookback_days=self._TAPE_BARS_LOOKBACK_DAYS)
+            except Exception:  # noqa: BLE001
+                bars = []
+        bars = bars if isinstance(bars, list) else []
+        upto = [b for b in bars if getattr(b, "date", None) and b.date <= sell_day]
+        after = [b for b in bars if getattr(b, "date", None) and b.date > sell_day]
+        if len(after) < self._TAPE_HORIZON_DAYS:
+            return None    # not matured — no grade rather than a partial one
+        t5 = after[self._TAPE_HORIZON_DAYS - 1]
+        spy_by_date = {b.date: b for b in (spy_bars or [])
+                       if getattr(b, "date", None)}
+        spy_t5 = spy_by_date.get(t5.date)
+        spy_upto = [b for d, b in sorted(spy_by_date.items()) if d <= sell_day]
+        if spy_t5 is None or not spy_upto:
+            return None    # no SPY data point → no beta adjustment → no grade
+        try:
+            px_now = float(t5.close)
+            spy_now = float(spy_t5.close)
+            spy_ref = float(spy_upto[-1].close)
+        except (TypeError, ValueError):
+            return None
+        if px_now <= 0 or spy_now <= 0 or spy_ref <= 0:
+            return None
+        move = (px_now / sell_px - 1) * 100
+        spy_move = (spy_now / spy_ref - 1) * 100
+        rel = move - spy_move
+        atr = self._atr_pct(upto, sell_px)
+        unit = atr if atr and atr > 0 else self._TAPE_FALLBACK_ATR_PCT
+        if rel >= self._TAPE_WRONG_ATR * unit:
+            grade = "wrong"
+        elif rel >= self._TAPE_PREMATURE_ATR * unit:
+            grade = "premature"
+        else:
+            grade = "correct"
+        return {
+            "tape_grade": grade,
+            "tape_move_vs_spy_pct": round(rel, 2),
+            "tape_atr_pct": round(atr, 2) if atr else None,
+            "tape_horizon_days": self._TAPE_HORIZON_DAYS,
+        }
+
+    def _attach_tape_grades(self, sell_grades: list, recent_sells: list) -> list:
+        """Strip any tape_* values the LLM put on its SellGrades before they
+        are persisted — those fields are code-owned. Evening grades a sell
+        0-2 days after the exit, too early for the t+5 tape measurement,
+        so nothing is computed here: `_build_trade_grade_summary` measures
+        each sell at read time once it has matured. `recent_sells` is kept
+        for call-site symmetry. Never raises."""
+        blank = {"tape_grade": None, "tape_move_vs_spy_pct": None,
+                 "tape_atr_pct": None, "tape_horizon_days": None}
+        out = []
+        for g in sell_grades or []:
+            try:
+                out.append(g.model_copy(update=blank))
+            except Exception:  # noqa: BLE001
+                out.append(g)
+        return out if sell_grades else sell_grades
+
     @staticmethod
     def _backfill_market_relative(buy_grades: list, recent_buys: list) -> list:
         """Fill `BuyGrade.market_relative_move_pct` (when the LLM left it
@@ -3593,6 +3974,8 @@ class TradingPipeline:
             return _with_reality(empty)
 
         sell_counts = {"correct": 0, "premature": 0, "wrong": 0}
+        llm_sell_counts = {"correct": 0, "premature": 0, "wrong": 0}
+        n_tape_graded = 0
         buy_counts = {"correct": 0, "premature": 0, "wrong": 0}
         sell_premature_by_symbol: dict[str, int] = {}
         sell_wrong_by_symbol: dict[str, int] = {}
@@ -3626,6 +4009,65 @@ class TradingPipeline:
             return v
 
         rows_in_window = rows[:lookback_days]  # newest first from get_recent_insights
+
+        # audit 2026-12 #34 (review fix): the tape grade is measured HERE, at
+        # read time, once a sell has ≥ t+5 post-exit bars for both the stock
+        # and SPY — evening sees each sell only 0-2 days after the exit, too
+        # early to measure it. Bars are fetched lazily, once per symbol, only
+        # for sells old enough to have matured, and capped.
+        from datetime import date as _date, timedelta as _td
+        tape_age_cutoff = et_today() - _td(days=self._TAPE_MIN_CALENDAR_AGE_DAYS)
+        bars_cache: dict[str, list] = {}
+        spy_cache: list = []
+        spy_loaded = [False]
+
+        def _get_bars(sym: str) -> list | None:
+            if sym in bars_cache:
+                return bars_cache[sym]
+            if len(bars_cache) >= self._TAPE_MAX_SYMBOLS:
+                return None
+            try:
+                b = self.broker.get_bars(
+                    sym, lookback_days=self._TAPE_BARS_LOOKBACK_DAYS)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("tape grade: bars for %s failed: %s", sym, exc)
+                b = []
+            bars_cache[sym] = b if isinstance(b, list) else []
+            return bars_cache[sym]
+
+        def _tape_grade_for(g: dict) -> str | None:
+            # A persisted grade counts only if it was measured at maturity.
+            stored = g.get("tape_grade")
+            if stored in sell_counts and (g.get("tape_horizon_days") or 0) >= \
+                    self._TAPE_HORIZON_DAYS:
+                return stored
+            sym = (g.get("symbol") or "").upper()
+            try:
+                sell_day = _date.fromisoformat(str(g.get("sell_date"))[:10])
+            except (TypeError, ValueError):
+                return None
+            if not sym or sell_day > tape_age_cutoff:
+                return None
+            bars = _get_bars(sym)
+            if not bars:
+                return None
+            if not spy_loaded[0]:
+                spy_loaded[0] = True
+                try:
+                    sb = self.broker.get_bars(
+                        "SPY", lookback_days=self._TAPE_BARS_LOOKBACK_DAYS)
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("tape grade: SPY bars failed: %s", exc)
+                    sb = []
+                spy_cache.extend(sb if isinstance(sb, list) else [])
+            if not spy_cache:
+                return None
+            try:
+                tape = self._compute_sell_tape_grade(g, spy_cache, bars=bars)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("tape grade failed for %s: %s", sym, exc)
+                return None
+            return (tape or {}).get("tape_grade")
         # One SELL, one vote. `_build_recent_sells_for_grading` uses a 2-day
         # window with no already-graded filter, so evening re-grades the same
         # trade on 2-3 consecutive nights and each re-grade used to count as an
@@ -3652,7 +4094,19 @@ class TradingPipeline:
                     if key in seen_sells:
                         continue
                     seen_sells.add(key)
-                grade = g.get("grade")
+                llm_grade = g.get("grade")
+                if llm_grade in llm_sell_counts:
+                    llm_sell_counts[llm_grade] += 1
+                # audit 2026-12 #34: the deterministic tape grade (move since
+                # exit vs SPY at t+5 trading days, in ATR units) drives the
+                # miss rate and the repeat-offender lists; the LLM grade is
+                # the fallback for sells not yet matured / unmeasurable.
+                tape = _tape_grade_for(g)
+                if tape in sell_counts:
+                    n_tape_graded += 1
+                    grade = tape
+                else:
+                    grade = llm_grade
                 if grade in sell_counts:
                     sell_counts[grade] += 1
                 if sym and grade == "premature":
@@ -3670,6 +4124,8 @@ class TradingPipeline:
             "n_sells": sum(sell_counts.values()),
             "n_buys": sum(buy_counts.values()),
             "sell_counts": sell_counts,
+            "llm_sell_counts": llm_sell_counts,
+            "n_tape_graded": n_tape_graded,
             "buy_counts": buy_counts,
             "repeat_premature_symbols": sorted(
                 s for s, c in sell_premature_by_symbol.items() if c >= 2
@@ -4019,6 +4475,10 @@ class TradingPipeline:
         outlook_calibration: dict,
         missed_ops_snapshots: list,
         thesis_health_context: dict,
+        core_beta_note: str = "",
+        sweep_note: str = "",
+        pnl_reconciliation: str = "",
+        stop_exits: list | None = None,
         root_dir: str = "data/evening_replays",
     ) -> Path:
         """Freeze the full evening-analyst input set as JSON so a candidate
@@ -4071,6 +4531,10 @@ class TradingPipeline:
                 "outlook_calibration": _dump(outlook_calibration),
                 "missed_ops_snapshots": [_dump(s) for s in (missed_ops_snapshots or [])],
                 "thesis_health_context": _dump(thesis_health_context),
+                "core_beta_note": core_beta_note,
+                "sweep_note": sweep_note,
+                "pnl_reconciliation": pnl_reconciliation,
+                "stop_exits": _dump(stop_exits or []),
             },
         }
 
@@ -6137,6 +6601,7 @@ class TradingPipeline:
             # audit F4: resolve BUY write-ahead orphans from a prior
             # crashed session before this run touches positions/cash.
             self._reconcile_orphan_pending_submits()
+            self._sync_broker_stop_exits()  # audit 2026-12 #13
             # 0b. Broker-truth coverage audit (independent of the WAL): catch
             # any long that's gone naked WITHOUT leaving a recovery row.
             coverage_gaps = self._reconcile_stop_coverage()
@@ -6607,6 +7072,7 @@ class TradingPipeline:
         # next-morning's drain — codex r8 #2.
         self._drain_pending_protection_restores()
         self._reconcile_orphan_pending_submits()  # audit F4
+        self._sync_broker_stop_exits()  # audit 2026-12 #13
         # Broker-truth coverage audit (independent of the WAL).
         coverage_gaps = self._reconcile_stop_coverage()
 
@@ -7359,7 +7825,12 @@ class TradingPipeline:
         # narratives (facts / thesis-health / missed-ops held-set) — parked
         # T-bills have no thesis to review. ctx keeps broker truth.
         sweeper = self._sweeper()
+        sweep_note = ""
         if sweeper is not None:
+            try:
+                sweep_note = sweeper.note(positions)
+            except Exception as e:  # noqa: BLE001 — a note never fails evening
+                logger.warning("evening: sweep note failed: %s", e)
             positions, _parked = sweeper.split_positions(positions)
         core_beta_note = ""
         core = self._core_beta()
@@ -7371,6 +7842,7 @@ class TradingPipeline:
         # canceled/expired orders do not get narrated as real trades, and
         # partial terminal fills are reflected in the trade list.
         self._reconcile_fills()
+        self._sync_broker_stop_exits()  # audit 2026-12 #13
 
         # Phase 4 #5: daily_pnl write is deferred to the atomic
         # save_evening_snapshot() below, along with insights. Doing both in
@@ -7399,12 +7871,23 @@ class TradingPipeline:
         _sweep_sym = sweeper.symbol if sweeper is not None else None
         today_trades = [
             self._actualize_trade_row(t)
-            for t in self.db.get_trades(limit=30, today_only=True, executed_only=True)
+            # by_fill_time: a GTC stop placed days ago that the broker filled
+            # TODAY is one of today's exits (audit 2026-12 #14 — XLP's 12-04
+            # TRAIL_STOP filled 12-10 never reached this list).
+            for t in self.db.get_trades(
+                limit=30, today_only=True, executed_only=True, by_fill_time=True,
+            )
             if (t.get("action") or "") not in (
                 "SWEEP_BUY", "SWEEP_SELL", "CORE_BETA_BUY", "CORE_BETA_SELL",
             )
             and (t.get("symbol") or "") not in {s for s in (_core_sym, _sweep_sym) if s}
         ][:20]
+        # Broker-triggered stop exits (audit 2026-12 #13/#14) and a
+        # deterministic P&L reconciliation (#24) — both computed, no LLM.
+        stop_exits = self._build_stop_exits_for_evening(lookback_days=5)
+        pnl_reconciliation = self._build_pnl_reconciliation(
+            ctx.positions, daily_pnl, stop_exits,
+        )
         # Feed yesterday's insights back so evening can grade its own prior outlook
         # against today's reality — enables calibration over time.
         prior_outlook = self.db.get_latest_insights(before_date=today_str)
@@ -7476,6 +7959,10 @@ class TradingPipeline:
                 outlook_calibration=outlook_calibration,
                 missed_ops_snapshots=missed_ops_snapshots,
                 thesis_health_context=thesis_health_context,
+                core_beta_note=core_beta_note,
+                sweep_note=sweep_note,
+                pnl_reconciliation=pnl_reconciliation,
+                stop_exits=stop_exits,
             )
         except Exception as e:
             logger.warning("evening replay input persistence failed: %s", e)
@@ -7501,6 +7988,9 @@ class TradingPipeline:
                 missed_ops_snapshots=missed_ops_snapshots,
                 thesis_health_context=thesis_health_context,
                 core_beta_note=core_beta_note,
+                sweep_note=sweep_note,
+                pnl_reconciliation=pnl_reconciliation,
+                stop_exits=stop_exits,
             )
         except Exception as e:
             from src.agents.base import AgentResult
@@ -7614,6 +8104,12 @@ class TradingPipeline:
                 )
             except Exception as exc:  # noqa: BLE001
                 logger.warning("market_relative back-fill failed: %s", exc)
+            try:
+                analysis.sell_grades = self._attach_tape_grades(
+                    analysis.sell_grades, recent_sells,
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("sell tape grades failed: %s", exc)
             self.db.save_evening_snapshot(
                 date=today_str,
                 total_value=total_value, daily_pnl=daily_pnl,
@@ -7746,6 +8242,27 @@ class TradingPipeline:
             return []
         # run_id prefix -> display name; morning's prefix is 'run'.
         expected = {"run": "morning", "midday": "midday", "close": "close"}
+        # audit 2026-12 #28a: on an early-close day (11/27 13:00) midday and
+        # close correctly return early_close WITHOUT writing agent_logs, and
+        # this check then raised a false ⚠️. Drop a session whose window
+        # opens at/after the calendar's session close (the same
+        # `et_now() >= session_close` rule run_position_review applies).
+        # A failed / unusable calendar lookup keeps the old behaviour.
+        session_close = None
+        if hasattr(self.broker, "get_session_close"):
+            try:
+                session_close = self.broker.get_session_close()
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("missing-session check: session close lookup failed: %s", exc)
+                session_close = None
+        from datetime import datetime as _dt
+        if isinstance(session_close, _dt):
+            from src.trading_calendar import SESSION_WINDOWS
+            close_et = session_close.astimezone(ET) if session_close.tzinfo else session_close
+            close_min = close_et.hour * 60 + close_et.minute
+            for prefix in ("midday", "close"):
+                if close_min <= SESSION_WINDOWS[prefix][0]:
+                    expected.pop(prefix, None)
         missing = [name for prefix, name in expected.items() if prefix not in present]
 
         # RC5 (2026-07-16): "any run- row exists" cannot tell a completed

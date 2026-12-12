@@ -319,6 +319,51 @@ def _fmt_outlook_calibration(calib: dict) -> str:
     return header + "\nRecent pairs (newest first):\n" + "\n".join(row_lines)
 
 
+def _fmt_intraday(p) -> str:
+    """Today's P&L for one position: $ from the broker's
+    unrealized_intraday_pnl, % against yesterday's value of the same shares
+    (market_value − today's P&L)."""
+    try:
+        intraday = float(getattr(p, "unrealized_intraday_pnl", 0.0) or 0.0)
+        mv = float(getattr(p, "market_value", 0.0) or 0.0)
+    except (TypeError, ValueError):
+        return "n/a"
+    base = mv - intraday
+    pct = f" ({intraday / base * 100:+.2f}%)" if base > 0 else ""
+    return f"${intraday:+,.2f}{pct}"
+
+
+def _fmt_stop_exits(stop_exits: list[dict]) -> str:
+    """Broker-triggered stop fills (audit 2026-12 #13/#14).
+
+    Without this block a stop that filled days after it was placed (or an
+    entry-protection stop that never had a trades row) made a holding vanish
+    from Current Positions with no exit anywhere in the input, and the
+    evening raised "ledger dropped the position" alarms on ~20 evenings.
+    """
+    if not stop_exits:
+        return "(none in the last few sessions)"
+    lines = []
+    for r in stop_exits:
+        entry = r.get("entry_price")
+        realized = r.get("realized_pct")
+        entry_bit = (
+            f"entry ${float(entry):.2f} → realized {float(realized):+.2f}%"
+            if entry and realized is not None else "entry price unknown"
+        )
+        when = "TODAY" if r.get("is_today") else (r.get("fill_date_et") or "?")
+        lines.append(
+            f"- {when} {r.get('symbol', '?')}: {r.get('qty', 0):g} sh stopped out @ "
+            f"${float(r.get('fill_price') or 0):.2f} ({entry_bit}) — {r.get('source', 'broker stop')}"
+        )
+    lines.append(
+        "A holding missing from Current Positions that is listed here was closed "
+        "by its protective stop at the broker — a normal stop-out, not a ledger or "
+        "reconciliation gap. These are rule exits, not SELL decisions to grade."
+    )
+    return "\n".join(lines)
+
+
 class EveningAnalystAgent(BaseAgent):
     @property
     def name(self) -> str:
@@ -355,13 +400,24 @@ class EveningAnalystAgent(BaseAgent):
         # weakening / broken — the missing medium-long-term reflection step.
         thesis_health_context: dict = kwargs.get("thesis_health_context") or {}
 
+        # Per-position TODAY P&L (audit 2026-12 #24): the broker already
+        # reports unrealized_intraday_pnl; without it the evening could not
+        # attribute the NAV-level daily P&L and complained on 28 evenings
+        # that per-position daily P&L was "not supplied".
         positions_text = "\n".join(
-            f"- {p.symbol}: {p.qty} shares @ ${p.avg_entry:.2f} | Close: ${p.current_price:.2f} | P&L: ${p.unrealized_pnl:.2f} | Sector: {p.sector}"
+            f"- {p.symbol}: {p.qty} shares @ ${p.avg_entry:.2f} | Close: ${p.current_price:.2f} "
+            f"| P&L: ${p.unrealized_pnl:.2f} | Today: {_fmt_intraday(p)} | Sector: {p.sector}"
             for p in positions
         ) if positions else "No open positions."
         _cb = (kwargs.get("core_beta_note") or "").strip()
         if _cb:
             positions_text += f"\n- [rule-managed] {_cb}"
+        _sw = (kwargs.get("sweep_note") or "").strip()
+        if _sw:
+            positions_text += f"\n- [rule-managed] {_sw}"
+        pnl_recon = (kwargs.get("pnl_reconciliation") or "").strip()
+        pnl_recon_line = f"\n- {pnl_recon}" if pnl_recon else ""
+        stop_exits_section = _fmt_stop_exits(kwargs.get("stop_exits") or [])
 
         trades_text = "\n".join(
             f"- {t['action']} {t['symbol']}: {t['qty']} shares @ ${t['price']:.2f} — {t.get('reasoning', '')}"
@@ -461,10 +517,13 @@ class EveningAnalystAgent(BaseAgent):
 
 ### Daily Performance
 - Portfolio Value: ${total_value:,.2f}
-- Daily P&L: ${daily_pnl:,.2f} ({daily_return_pct:+.2f}%)
+- Daily P&L: ${daily_pnl:,.2f} ({daily_return_pct:+.2f}%){pnl_recon_line}
 
 ### Today's Trades
 {trades_text}
+
+### Stop exits filled today / recent (broker-triggered)
+{stop_exits_section}
 
 ### Current Positions
 {positions_text}
@@ -522,10 +581,16 @@ upcoming events that bear on held theses. Respond as JSON matching
                 missed_ops_snapshots: list | None = None,
                 thesis_health_context: dict | None = None,
                 core_beta_note: str = "",
+                sweep_note: str = "",
+                pnl_reconciliation: str = "",
+                stop_exits: list[dict] | None = None,
                 ) -> tuple[EveningReport | None, "AgentResult"]:
         result = self.run(
             positions=positions,
             core_beta_note=core_beta_note,
+            sweep_note=sweep_note,
+            pnl_reconciliation=pnl_reconciliation,
+            stop_exits=stop_exits or [],
             macro_summary=macro_summary,
             total_value=total_value,
             daily_pnl=daily_pnl,

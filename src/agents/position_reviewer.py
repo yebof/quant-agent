@@ -408,10 +408,23 @@ class PositionReviewerAgent(BaseAgent):
                     f"\n- Symbols marked wrong ≥ 2× (thesis repeatedly defended in hindsight): "
                     f"{', '.join(repeat_wrong)}"
                 )
+            # audit 2026-12 #34: SELL counts prefer the deterministic tape
+            # grade (move since exit vs SPY, in ATR units); show how many
+            # were tape-measured and what the evening LLM said, side by side.
+            n_tape = trade_grade_summary.get("n_tape_graded") or 0
+            llm_sc = trade_grade_summary.get("llm_sell_counts") or {}
+            tape_note = ""
+            if n_tape:
+                tape_note = (
+                    f" — {n_tape} measured from the tape (move since exit vs SPY "
+                    f"over 5 trading days, ATR-scaled; exits younger than that use "
+                    f"evening's grade); evening's own grades: correct {llm_sc.get('correct', 0)} "
+                    f"/ premature {llm_sc.get('premature', 0)} / wrong {llm_sc.get('wrong', 0)}"
+                )
             grade_section = (
                 f"### Recent Trade Calibration from Evening (last 14 days)\n"
                 f"SELLs graded: {n_sells} (correct {correct} / premature {premature} "
-                f"/ wrong {wrong})\n"
+                f"/ wrong {wrong}){tape_note}\n"
                 f"BUYs graded: {n_buys} "
                 f"(correct {bc.get('correct', 0)} / premature {bc.get('premature', 0)} "
                 f"/ wrong {bc.get('wrong', 0)})"
