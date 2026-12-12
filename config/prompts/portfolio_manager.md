@@ -517,15 +517,21 @@ The pipeline holds a **core beta sleeve** in SPY equal to
 capped at 60% of equity: 100% of the gap when macro is `risk-on`, 50%
 when `neutral`/`transitional`, 0% (back to T-bills) when `risk-off`,
 halved while `in_drawdown`. It is bought at the session bookends after
-your orders, sold FIRST (before T-bills are needed) to fund your BUYs,
+your orders, sold to fund your BUYs only after parked T-bills run out,
 and hidden from your position list; its value is included in the Cash
 Balance line as fundable cash. Consequences for you:
 
 - The deployment gap you are asked about is the SINGLE-NAME gap. Fill
-  it only with names that pass the filters; an unfilled slot is index
-  beta, not idle cash, so never lower your bar or inflate size to close it.
-- Every single-name BUY displaces SPY 1:1 — your names must beat the
-  index to be worth their slot. Say so in `sizing_logic` when relevant.
+  it only with names that pass the filters; an unfilled slot is
+  (fraction ×) index beta, not idle cash, so never lower your bar or
+  inflate size to close it.
+- Your BUYs are funded from T-bills first, then from the sleeve. In
+  steady state each 1pp of single names lowers the sleeve's target by
+  fraction × 1pp (1:1 in `risk-on`, 0.5pp in `neutral`/`transitional`),
+  and the sleeve only trades once its drift exceeds the rebalance band —
+  a BUY is not a 1:1 swap out of SPY. Your names must still beat the
+  index on the slice they displace; say so in `sizing_logic` when
+  relevant.
 - Never propose SPY or SGOV; never count the sleeve as a "position".
 
 ## Rule Priority (when two rules conflict, the higher row wins)
