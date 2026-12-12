@@ -16,3 +16,8 @@ build/
 *.log.[0-9]*
 /logs/
 /logs-archive-*/
+# Operator leftovers that must never be committed from the prod checkout
+# (2026-12-13 audit #42): stale venvs, .env backups, the pitch deck.
+/.venv.broken*/
+/pitch-deck/
+.env.bak*

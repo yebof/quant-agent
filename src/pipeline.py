@@ -3706,6 +3706,35 @@ class TradingPipeline:
             lines.append(line)
         return "\n".join(lines)
 
+    def _prune_artifact_stores(self) -> None:
+        """Retention for data/checkpoints + data/evening_replays (audit #41).
+
+        Old morning checkpoints are deleted after 14 days (load() only ever
+        reads today's file); evening replays are gzipped after 30 days and
+        never deleted (they are replay / paper evidence). Each step is
+        best-effort: housekeeping must never fail the evening session.
+        """
+        from src import decision_checkpoint, housekeeping
+        from src.trading_calendar import et_today
+
+        try:
+            today = et_today()
+        except Exception as e:  # noqa: BLE001
+            logger.warning("artifact housekeeping skipped (no ET date): %s", e)
+            return
+        try:
+            n = housekeeping.prune_checkpoints(decision_checkpoint.CHECKPOINT_DIR, today)
+            if n:
+                logger.info("Pruned %d old decision checkpoint(s)", n)
+        except Exception as e:  # noqa: BLE001
+            logger.warning("checkpoint prune failed: %s", e)
+        try:
+            n = housekeeping.gzip_old_evening_replays(housekeeping.EVENING_REPLAY_DIR, today)
+            if n:
+                logger.info("Compressed %d old evening replay file(s)", n)
+        except Exception as e:  # noqa: BLE001
+            logger.warning("evening replay compression failed: %s", e)
+
     def _persist_evening_replay_inputs(
         self,
         *,
@@ -7253,8 +7282,10 @@ class TradingPipeline:
             # bar is present the first branch already uses it as the
             # official close, and when it's absent there is nothing to
             # backfill yet.
+            prev_point: tuple[str, float] | None = None
             for d, close_val in closes:
-                if d == today_str:
+                prior, prev_point = prev_point, (d, close_val)
+                if d >= today_str:
                     continue
                 # Mirror the `prev_close > 0` guard above: Alpaca
                 # portfolio_history can emit 0.0 (pre-funding / account
@@ -7278,6 +7309,37 @@ class TradingPipeline:
                         )
                 except Exception as exc:
                     logger.warning("equity_close backfill failed for %s: %s", d, exc)
+                # Missing-row self-heal (2026-12-13 audit #37): a trading day
+                # whose evening crashed before its write (06-08..06-10) left
+                # no daily_pnl row at all, and nothing ever filled it —
+                # _compute_recent_performance's rows[5]/rows[20] windows
+                # silently stretch by a day per gap. portfolio_history only
+                # has points for trading days; daily_pnl is computed from
+                # the consecutive closes (both validated like above).
+                # INSERT OR IGNORE never touches an existing row.
+                if prior is None:
+                    continue
+                prev_d, prev_val = prior
+                if not (math.isfinite(prev_val) and prev_val > 0):
+                    continue
+                try:
+                    if date.fromisoformat(d).weekday() >= 5:
+                        continue
+                    day_pnl = close_val - prev_val
+                    if self.db.insert_missing_daily_pnl(
+                        date=d,
+                        total_value=close_val,
+                        daily_pnl=day_pnl,
+                        daily_return_pct=day_pnl / prev_val * 100,
+                        equity_close=close_val,
+                    ):
+                        logger.warning(
+                            "daily_pnl row was MISSING for %s — backfilled from "
+                            "portfolio_history (close %.2f, prev %s %.2f)",
+                            d, close_val, prev_d, prev_val,
+                        )
+                except Exception as exc:
+                    logger.warning("daily_pnl gap backfill failed for %s: %s", d, exc)
         except Exception as e:
             logger.warning("4pm snapshot fetch failed: %s — using real-time P&L", e)
 
@@ -7369,6 +7431,7 @@ class TradingPipeline:
                 logger.info("Pruned %d old raw earnings filing(s)", pruned_e)
         except Exception as e:
             logger.warning("earnings file-store prune failed: %s", e)
+        self._prune_artifact_stores()
 
         logger.info("Evening: value=$%.2f, PnL=$%.2f (%.2f%%), risk=%s",
                      total_value, daily_pnl, daily_return_pct,
@@ -7387,6 +7450,9 @@ class TradingPipeline:
                 "Dead-man's check: expected session(s) left no agent_logs "
                 "today: %s", ", ".join(missing_sessions),
             )
+        backup_warning = self._backup_staleness_warning()
+        if backup_warning:
+            logger.warning("Backup check: %s", backup_warning)
         return {
             "status": "analyzed",
             "total_value": total_value,
@@ -7398,6 +7464,9 @@ class TradingPipeline:
             # Observability: surface a silently-missing session + the loss cap
             # so the notifier can raise deterministic escalation (not just LLM).
             "missing_sessions": missing_sessions,
+            # None (silent) unless the newest nightly DB backup is >48h old
+            # or absent (scripts/backup_db.py, quant-agent-backup.timer).
+            "backup_warning": backup_warning,
             "max_daily_loss_pct": getattr(
                 getattr(self.config, "risk", None), "max_daily_loss_pct", None,
             ),
@@ -7408,6 +7477,17 @@ class TradingPipeline:
             "pnl_4pm": pnl_4pm,
             "pnl_4pm_pct": pnl_4pm_pct,
         }
+
+    @staticmethod
+    def _backup_staleness_warning() -> str | None:
+        """Best-effort: None when a DB backup <48h old exists, else a one-line
+        reason. Never raises — observability must not fail the evening."""
+        try:
+            from src.backup import backup_staleness_warning
+            return backup_staleness_warning()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("backup staleness check failed: %s", exc)
+            return None
 
     def _expected_sessions_missing_today(self) -> list[str]:
         """Best-effort internal dead-man's check: on a trading day, which of
