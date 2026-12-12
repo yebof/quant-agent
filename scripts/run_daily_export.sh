@@ -16,7 +16,8 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(dirname "$SCRIPT_DIR")"
-PYTHON="${PROJECT_ROOT}/.venv/bin/python"
+PROJECT_ROOT="${PROJECT_ROOT_OVERRIDE:-$PROJECT_ROOT}"
+PYTHON="${PYTHON_OVERRIDE:-${PROJECT_ROOT}/.venv/bin/python}"
 # Linux: /usr/bin/timeout. macOS fallback: brew coreutils via TIMEOUT_OVERRIDE
 # (same convention as run_if_et_window.sh).
 TIMEOUT="${TIMEOUT_OVERRIDE:-/usr/bin/timeout}"
@@ -28,6 +29,30 @@ if [[ -f "${PROJECT_ROOT}/.env" ]]; then
     set -a
     source "${PROJECT_ROOT}/.env"
     set +a
+fi
+
+# Pre-flight (2026-12-13): a missing / dangling interpreter (the 2026-12-06
+# OS upgrade purged python3.12 and left .venv/bin/python dangling) would make
+# `timeout` exit 127 with no push at all — python never runs, so its notifier
+# never runs. Report it from bash. Best-effort: curl failures never matter.
+if [[ ! -x "$PYTHON" ]]; then
+    echo "[$(date '+%Y-%m-%d %H:%M:%S %Z')] daily: interpreter missing or not executable: ${PYTHON}" >&2
+    case "$(printf '%s' "${TELEGRAM_DISABLED:-}" | tr '[:upper:]' '[:lower:]' | xargs)" in
+        1|true|yes|on) ;;
+        *)
+            if [[ -n "${TELEGRAM_BOT_TOKEN:-}" && -n "${TELEGRAM_CHAT_ID:-}" ]]; then
+                curl -sS --max-time 10 \
+                    "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
+                    --data-urlencode "chat_id=${TELEGRAM_CHAT_ID}" \
+                    --data-urlencode "text=🔴 quant-agent daily: interpreter missing (${PYTHON}) — no session can run until the venv is rebuilt." \
+                    >/dev/null 2>&1 || true
+            fi
+            ;;
+    esac
+    if [[ -n "${HEALTHCHECKS_URL:-}" ]]; then
+        curl -fsS --max-time 10 --retry 2 "${HEALTHCHECKS_URL}/fail" >/dev/null 2>&1 || true
+    fi
+    exit 127
 fi
 
 # 300s is generous: the export is one portfolio_history call, one yfinance

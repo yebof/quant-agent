@@ -29,6 +29,8 @@ from __future__ import annotations
 
 import logging
 import os
+import re
+import time
 from pathlib import Path
 from typing import Any
 
@@ -65,7 +67,19 @@ class TelegramNotifier:
     """
 
     API_URL = "https://api.telegram.org/bot{token}/sendMessage"
-    HTTP_TIMEOUT_S = 5.0
+    DOCUMENT_URL = "https://api.telegram.org/bot{token}/sendDocument"
+    # (connect, read). The old flat 5s read timeout produced 6 "Read timed
+    # out" warnings Aug-Dec 2026, two of them executed-morning summaries.
+    # Telegram is occasionally slow to ACK a sendMessage; 20s of read slack
+    # costs nothing against the 1200s wrapper ceiling.
+    HTTP_TIMEOUT_S = (5.0, 20.0)
+    DOCUMENT_TIMEOUT_S = (5.0, 30.0)
+    # One retry, only where a retry cannot duplicate a delivered message:
+    # connect-phase failures (the request never reached Telegram) and an
+    # explicit 429 / 5xx reply. NOT on ReadTimeout — the POST was sent and
+    # may well have been delivered.
+    RETRY_DEFAULT_SLEEP_S = 1.0
+    RETRY_AFTER_CAP_S = 15.0
     # Telegram hard limit is 4096; leave room for a truncation marker.
     MAX_MESSAGE_CHARS = 4000
 
@@ -103,7 +117,7 @@ class TelegramNotifier:
         if len(text) > self.MAX_MESSAGE_CHARS:
             text = text[: self.MAX_MESSAGE_CHARS - 30] + "\n[...truncated]"
         try:
-            response = requests.post(
+            response = self._post_with_retry(
                 self.API_URL.format(token=self.token),
                 json={
                     "chat_id": self.chat_id,
@@ -119,7 +133,11 @@ class TelegramNotifier:
             # best-effort side channel. A 429 rate-limit, a 5xx, a
             # connection reset, a DNS failure, a bad token — none of
             # those should bubble up and crash the trading session.
-            logger.warning("Telegram notify failed: %s", exc)
+            # requests' HTTPError text embeds the full URL, i.e. the bot
+            # token — redact before it reaches the journal / log file.
+            logger.warning(
+                "Telegram notify failed: %s: %s", type(exc).__name__, _redact_token(str(exc)),
+            )
             return False
 
     def send_document(self, csv_bytes: bytes, filename: str, caption: str = "") -> bool:
@@ -127,17 +145,79 @@ class TelegramNotifier:
         if not self.enabled:
             return False
         try:
-            response = requests.post(
-                f"https://api.telegram.org/bot{self.token}/sendDocument",
+            response = self._post_with_retry(
+                self.DOCUMENT_URL.format(token=self.token),
                 data={"chat_id": self.chat_id, "caption": caption},
                 files={"document": (filename, csv_bytes, "text/csv")},
-                timeout=30.0,
+                timeout=self.DOCUMENT_TIMEOUT_S,
             )
             response.raise_for_status()
             return True
         except Exception as exc:
-            logger.warning("Telegram send_document failed: %s", exc)
+            logger.warning(
+                "Telegram send_document failed: %s: %s",
+                type(exc).__name__, _redact_token(str(exc)),
+            )
             return False
+
+    def _post_with_retry(self, url: str, **kwargs: Any):
+        """POST once; retry ONCE on a connect failure or a 429 / 5xx reply.
+
+        Raises whatever the final attempt raises (callers swallow). A
+        ReadTimeout is never retried: the request reached Telegram and a
+        retry could deliver the message twice.
+        """
+        try:
+            response = requests.post(url, **kwargs)
+        except requests.exceptions.ConnectionError as exc:
+            # ConnectTimeout subclasses ConnectionError; ReadTimeout does not.
+            logger.info(
+                "Telegram connect failed (%s); retrying once", type(exc).__name__,
+            )
+            time.sleep(self.RETRY_DEFAULT_SLEEP_S)
+            return requests.post(url, **kwargs)
+        status = getattr(response, "status_code", None)
+        if isinstance(status, int) and (status == 429 or 500 <= status < 600):
+            wait = _retry_after_seconds(response)
+            if wait is None:
+                wait = self.RETRY_DEFAULT_SLEEP_S
+            if wait > self.RETRY_AFTER_CAP_S:
+                logger.info(
+                    "Telegram HTTP %s asks to wait %.0fs (> %.0fs cap); not retrying",
+                    status, wait, self.RETRY_AFTER_CAP_S,
+                )
+                return response
+            logger.info("Telegram HTTP %s; retrying once in %.1fs", status, wait)
+            time.sleep(max(0.0, wait))
+            return requests.post(url, **kwargs)
+        return response
+
+
+_TOKEN_IN_URL_RE = re.compile(r"bot\d+:[\w-]+")
+
+
+def _redact_token(text: str) -> str:
+    """Strip a Telegram bot token (``bot<digits>:<secret>``) from text."""
+    return _TOKEN_IN_URL_RE.sub("bot<redacted>", text)
+
+
+def _retry_after_seconds(response: Any) -> float | None:
+    """Telegram's 429 body carries ``parameters.retry_after``; fall back to
+    the Retry-After header. None when neither parses."""
+    try:
+        body = response.json()
+        value = (body.get("parameters") or {}).get("retry_after")
+        if value is not None:
+            return float(value)
+    except Exception:  # noqa: BLE001 — best effort
+        pass
+    try:
+        header = response.headers.get("Retry-After")
+        if header is not None:
+            return float(header)
+    except Exception:  # noqa: BLE001
+        pass
+    return None
 
 
 # === Session result formatting ===
@@ -411,6 +491,12 @@ def _append_evening_body(lines: list[str], result: dict) -> None:
 
     # (0b) Broker-truth stop-coverage gap (last check before overnight).
     _append_coverage_gap_banner(lines, result)
+
+    # (0c) Nightly DB backup freshness — silent unless the newest copy is
+    # missing or >48h old (src/backup.py).
+    backup_warning = result.get("backup_warning")
+    if isinstance(backup_warning, str) and backup_warning:
+        lines.append(f"💾 BACKUP STALE: {backup_warning}")
 
     # (1) LLM-graded escalation — evening's contract maps thesis_trajectory=
     # broken / macro_warning_ignored loss patterns to risk_rating >= elevated.

@@ -1,6 +1,7 @@
 import argparse
 import datetime
 import logging
+import os
 import sys
 import time
 from logging.handlers import RotatingFileHandler
@@ -35,6 +36,8 @@ _RETRYABLE_RESULT_STATUSES = frozenset(
 # healthcheck ping, no failed systemd unit). A distinct exit code carries
 # that distinction; scripts/run_if_et_window.sh handles it explicitly.
 _PARTIAL_EXIT_CODE = 3
+# Modes that make zero LLM calls — no reason to refresh the LLM price table.
+_NO_LLM_MODES = frozenset({"intra_check", "daily"})
 
 logging.basicConfig(
     level=logging.INFO,
@@ -49,6 +52,47 @@ logging.basicConfig(
     ],
 )
 logger = logging.getLogger(__name__)
+
+
+def _result_summary(result) -> str:
+    """Compact one-line summary of a session result for the INFO log.
+
+    The full dict (evening results carry the whole analysis, up to ~30 KB)
+    used to be logged verbatim — ~8% of journal volume, duplicating what
+    agent_logs / insights / trades already persist. Keep status, run_id
+    and the sizes of any list / dict fields plus scalar numeric fields.
+    """
+    if not isinstance(result, dict):
+        return repr(result)
+    parts = [f"status={result.get('status')!r}", f"run_id={result.get('run_id')!r}"]
+    for key, value in result.items():
+        if key in ("status", "run_id"):
+            continue
+        if isinstance(value, (list, tuple, dict, set)):
+            parts.append(f"{key}={len(value)}")
+        elif isinstance(value, bool) or value is None:
+            continue
+        elif isinstance(value, (int, float)):
+            parts.append(f"{key}={value}")
+    return " ".join(parts)
+
+
+def _mark_notifier_up() -> None:
+    """Touch the wrapper's per-run sentinel: "python can report from here".
+
+    scripts/run_if_et_window.sh exports QUANT_AGENT_NOTIFIER_SENTINEL and,
+    on a non-zero exit with the file ABSENT, pushes a Telegram on python's
+    behalf (import/syntax error, broken interpreter — failures that happen
+    before this function could run). Best-effort: a failure to write the
+    sentinel only risks one duplicate push, never a failed session.
+    """
+    path = os.environ.get("QUANT_AGENT_NOTIFIER_SENTINEL", "").strip()
+    if not path:
+        return
+    try:
+        Path(path).touch()
+    except OSError as exc:
+        logger.warning("could not write notifier sentinel %s: %s", path, exc)
 
 
 def main():
@@ -105,6 +149,7 @@ def main():
     # no-env case is only catchable by an external dead-man's switch
     # (see CLAUDE.md observability section).
     notifier = TelegramNotifier()
+    _mark_notifier_up()
     start = time.monotonic()
     result = None
     error: BaseException | None = None
@@ -143,10 +188,16 @@ def main():
         # to the in-memory PRICING dict (cache or hardcoded baseline).
         # Cost tracking is observability-only — a stale price table never
         # blocks trading.
-        try:
-            refresh_pricing()
-        except Exception as exc:
-            logger.warning("pricing refresh failed at startup: %s", exc)
+        #
+        # Skipped for the zero-LLM modes (intra_check, daily): they never
+        # price a token, and intra_check starts in the same second as
+        # morning at 09:30 ET — two concurrent 4.4 MB fetches + cache
+        # writes for nothing (2026-12-13 audit #30).
+        if args.mode not in _NO_LLM_MODES:
+            try:
+                refresh_pricing()
+            except Exception as exc:
+                logger.warning("pricing refresh failed at startup: %s", exc)
 
         if args.mode == "live":
             # The blocking scheduler runs forever in the normal case and
@@ -219,7 +270,7 @@ def main():
                 notifier.send(message)
             except Exception as exc:  # noqa: BLE001
                 logger.warning("notifier crashed in finally: %s", exc)
-    logger.info("Result: %s", result)
+    logger.info("Result: %s", _result_summary(result))
 
     # audit F2: exit non-zero on a retryable failure so the OS-timer
     # wrapper does NOT write its last-run marker and the next tick
