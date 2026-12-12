@@ -176,7 +176,9 @@ class MorningResearchStage:
             news_narrative = None
 
         def _run_macro():
-            macro_summary = self.macro.get_macro_summary()
+            # Morning only: add the same-day yfinance ^VIX/^TNX snapshot —
+            # FRED's daily closes are 1-2 sessions old at 09:30 ET.
+            macro_summary = self.macro.get_macro_summary(include_intraday=True)
             logger.info(
                 "Macro data: VIX=%s, HY OAS=%sbps, CPI core YoY=%s, UNRATE=%s",
                 macro_summary.get("vix", {}).get("current"),
