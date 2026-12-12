@@ -535,9 +535,12 @@ Overall sentiment: {news_intel.market_sentiment} (confidence: {news_intel.confid
         missed_lessons_section = (
             f"## Recurring Missed Themes (last 14d — themes evening repeatedly "
             f"flagged as misses)\n{recent_missed_lessons}\n\n"
-            "If a theme has appeared 2+ times here, it's a coverage or "
-            "timing blind-spot, not random noise. Take a fresh look at it "
-            "today before it runs further away."
+            "Verify each name against today's Tech/News. Recurrence alone is "
+            "not a buy signal — measured forward, these flags showed no edge "
+            "in risk-on regimes and tended to mean-revert in transitional "
+            "ones (about -8pp vs SPY over the next 20 days, Sep-Dec 2026). "
+            "Check the realized move since the first flag before acting on "
+            "any of them."
             if recent_missed_lessons else
             "## Recurring Missed Themes\n(no recurring missed themes in the "
             "last 14 days)"

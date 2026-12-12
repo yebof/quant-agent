@@ -441,7 +441,11 @@ class DecisionStage:
         # Phase-1 evening-upgrade feedback: surface recurring missed themes
         # (L3d) and repeat loss patterns (L3f) that evening classified over
         # the last 14 days. Empty strings when no recurring pattern found.
-        recent_missed_lessons = pipeline._build_recent_missed_lessons()
+        # Realized move since first flag is computed from the bars the tech
+        # stage already fetched (universe incl. SPY) — no extra fetches.
+        recent_missed_lessons = pipeline._build_recent_missed_lessons(
+            symbols_bars=getattr(ctx, "symbols_bars", None) or {},
+        )
         recent_loss_pits = pipeline._build_recent_loss_pits()
         pm_facts = pipeline._build_pm_facts(
             positions=positions, analyses=analyses,

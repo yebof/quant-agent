@@ -857,7 +857,10 @@ def test_pm_prompt_renders_missed_lessons_and_loss_pits_sections():
     )
     assert "Recurring Missed Themes" in msg
     assert "nuclear/power" in msg
-    assert "coverage or timing blind-spot" in msg
+    # Audit 2026-12 #20: neutral steering — flagged names mean-reverted
+    # (-6.6pp vs SPY over 20d since 9/23); no "before it runs away" urgency.
+    assert "Recurrence alone is not a buy signal" in msg
+    assert "before it runs further away" not in msg
     assert "Recent Loss Pits" in msg
     assert "greed_top_chasing × 3" in msg
     assert "discipline gap, not bad luck" in msg
