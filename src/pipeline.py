@@ -345,7 +345,10 @@ class TradingPipeline:
             effort=config.llm.get_effort("macro_analyst"),
             **_fallback_kwargs("macro_analyst"),
         )
-        self.news_provider = NewsDataProvider()
+        self.news_provider = NewsDataProvider(
+            alpaca_api_key=config.api_keys.alpaca_key,
+            alpaca_secret_key=config.api_keys.alpaca_secret,
+        )
         self.news_store = NewsStore()
         self.macro_store = MacroStore()
         self.tech_store = TechStore()
@@ -4658,6 +4661,13 @@ class TradingPipeline:
                     "thesis_health earnings deep-dive failed for %s: %s",
                     sym, exc,
                 )
+            # No 10-Q/10-K ever on file (foreign private issuers on
+            # 20-F/40-F/6-K: TSM, ASML, NVO, NOK, EQNR, CCJ) → a
+            # numbers-only yfinance digest, labelled as such, instead of
+            # nothing. Symbols with a filing history that merely failed to
+            # load keep the old behaviour (no substitute).
+            if deep_dive is None:
+                deep_dive = self._fundamentals_digest_if_no_filings(sym)
 
             out[sym] = {
                 "symbol": sym,
@@ -4677,6 +4687,23 @@ class TradingPipeline:
                 "valuation": valuation,
             }
         return out
+
+    def _fundamentals_digest_if_no_filings(self, sym: str) -> dict | None:
+        """yfinance fundamentals digest for a stock with no 10-Q/10-K history
+        in the earnings manifest. ETFs and any failure → None."""
+        try:
+            from src.data.earnings import ETFS
+            sym_u = (sym or "").upper()
+            if not sym_u or sym_u in ETFS:
+                return None
+            manifest = getattr(self.earnings_provider, "manifest", {}) or {}
+            if any(str(k).startswith(f"{sym_u}_") for k in manifest):
+                return None
+            digest = self.market.get_fundamentals_digest(sym_u)
+            return digest if isinstance(digest, dict) else None
+        except Exception as exc:  # noqa: BLE001 — optional context
+            logger.debug("fundamentals digest failed for %s: %s", sym, exc)
+            return None
 
     def _thesis_tech_trajectory_map(
         self, lookback_days: int,
@@ -4976,7 +5003,9 @@ class TradingPipeline:
         universe = list(getattr(self.config.trading, "universe", []) or [])
         universe_set = {s.upper() for s in universe if s}
         try:
-            top_movers = self.broker.get_top_movers(n=top_movers_count) or []
+            top_movers = self.broker.get_top_movers(
+                n=top_movers_count, keep_symbols=universe,
+            ) or []
         except Exception as exc:
             logger.warning("missed_ops: get_top_movers failed: %s", exc)
             top_movers = []
@@ -5048,12 +5077,18 @@ class TradingPipeline:
 
             # Liquidity pre-filter: thin TOP-MOVER-only symbols drop out here.
             # Universe symbols bypass — they're already curated for quality.
-            if (source == "top_mover"
-                    and avg_dvol_m is not None
-                    and avg_dvol_m < min_top_mover_dollar_volume_m):
+            # An UNcomputable 20d $vol (< 5 bars with positive close×volume:
+            # new listings, warrants, rights) counts as thin — all 11 junk
+            # rows that reached the evening prompt Sep-Dec 2026 came through
+            # this None bypass.
+            if source == "top_mover" and (
+                avg_dvol_m is None or avg_dvol_m < min_top_mover_dollar_volume_m
+            ):
                 logger.debug(
-                    "missed_ops: dropping thin top-mover %s (avg $vol %.1fM < %.1fM)",
-                    sym, avg_dvol_m, min_top_mover_dollar_volume_m,
+                    "missed_ops: dropping thin top-mover %s (avg $vol %s < %.1fM)",
+                    sym,
+                    "n/a" if avg_dvol_m is None else f"{avg_dvol_m:.1f}M",
+                    min_top_mover_dollar_volume_m,
                 )
                 continue
 
@@ -5682,6 +5717,37 @@ class TradingPipeline:
         price_map = {p.symbol: p.current_price for p in positions}
         return account, positions, price_map
 
+    def _news_priority_symbols(self) -> list[str]:
+        """Held names first, then the PM's last two target lists — the
+        symbols whose news can move today's decisions. Best-effort: any
+        lookup failure just shortens the list. Reads the local positions
+        table (not the broker) — a prioritization hint isn't worth an extra
+        Alpaca round-trip inside the research stage."""
+        out: list[str] = []
+        try:
+            for row in self.db.get_positions(open_only=True) or []:
+                sym = str((row or {}).get("symbol") or "").upper()
+                if sym and sym not in out:
+                    out.append(sym)
+        except Exception as e:  # noqa: BLE001
+            logger.debug("news priority: positions unavailable: %s", e)
+        try:
+            rows = self.db.get_recent_agent_outputs(agent_name="portfolio_manager", limit=2)
+        except Exception as e:  # noqa: BLE001
+            logger.debug("news priority: PM targets unavailable: %s", e)
+            rows = []
+        for row in rows or []:
+            try:
+                data = load_logged_json(row.get("full_response"))
+                for tgt in (data.get("targets") or []):
+                    if isinstance(tgt, dict) and tgt.get("symbol"):
+                        sym = str(tgt["symbol"]).upper()
+                        if sym not in out:
+                            out.append(sym)
+            except Exception:  # noqa: BLE001 — one bad row loses only its own targets
+                continue
+        return out
+
     def _run_news_update(self, run_id: str, session: str = "morning") -> "NewsIntelligenceReport | None":
         """Fetch news, run intelligence analysis, save report. Session-aware.
 
@@ -5697,6 +5763,18 @@ class TradingPipeline:
             news_text = self.news_provider.format_for_prompt(news_items)
             stock_mentions = self.news_provider.tag_symbol_mentions(
                 news_items, self.config.trading.universe)
+            # Symbol-tagged Alpaca News (held names + recent PM targets
+            # first). Feeds only the news analyst's stock-specific section;
+            # best-effort — any failure leaves the RSS mentions untouched.
+            try:
+                from src.data.news import merge_stock_mentions
+                alpaca_mentions = self.news_provider.fetch_alpaca_symbol_news(
+                    self._news_priority_symbols(), self.config.trading.universe,
+                )
+                if isinstance(alpaca_mentions, dict) and alpaca_mentions:
+                    stock_mentions = merge_stock_mentions(alpaca_mentions, stock_mentions)
+            except Exception as e:  # noqa: BLE001 — optional source
+                logger.warning("[%s] Alpaca news merge skipped: %s", session, e)
             previous_narrative = self.news_store.load_macro_narrative()
             # For midday/evening, load the most recent prior session report as
             # a diff baseline. Prefer midday over morning when both exist

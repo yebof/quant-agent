@@ -95,7 +95,9 @@ def test_extract_text_compresses_standard_10q(tmp_path):
     {"Cover page filler filler filler. " * 400}
     <h2>CONDENSED CONSOLIDATED STATEMENTS OF OPERATIONS</h2>
     <p>Net sales: Products $113,743 Services $26,340. Total $140,083.
-    Operating income $42,832. Diluted EPS $2.40. {filler}</p>
+    Cost of sales 66,025 63,910. Gross margin 74,058 66,825.
+    Research and development 8,268 7,696. Operating income $42,832.
+    Net income $36,330 $33,916. Diluted EPS $2.40. {filler}</p>
     <h2>Item 2. Management's Discussion and Analysis of Financial Condition</h2>
     <p>Products revenue grew 8% YoY driven by iPhone. Services grew 14%.
     Gross margin expanded 120bps to 46.9%. Guidance implies mid-single-digit
@@ -341,3 +343,249 @@ def test_save_analysis_cleans_tmp_on_rename_failure(agent, report, tmp_path, mon
     assert final_path.with_suffix(final_path.suffix + ".tmp").exists() is False, (
         "tmp file must be cleaned up on failure; leftover tmp would confuse next run"
     )
+
+
+# --- 2026-12 audit: TOC-landed sections (real iXBRL 10-Q fixtures) --------
+#
+# Fixtures are the cleaned text of real 10-Qs from data/earnings/, one
+# <div> per text line (gzip) — `_extract_text` sees exactly the same text it
+# saw on the original filing. In all three the pre-fix extractor fed the LLM
+# table-of-contents fragments (0 financial numerics) for financials + MD&A.
+
+import gzip as _gzip
+import re as _re
+from pathlib import Path as _Path
+
+_FIXTURES = _Path(__file__).parent / "fixtures" / "earnings"
+_NUM_RE = _re.compile(r"\$[\d,]+(?:\.\d+)?|\d{1,3}(?:,\d{3})+|\(\d{1,3}(?:,\d{3})*\)")
+
+
+def _sections(out: str) -> dict[str, str]:
+    parts = _re.split(r"(=== [A-Z ]+ ===)", out)
+    return {parts[i].strip("= ").strip(): parts[i + 1] for i in range(1, len(parts), 2)}
+
+
+_FIXTURE_OUT: dict[str, str] = {}
+
+
+def _extract_fixture(tmp_path, name: str) -> str:
+    """Parse each (large) fixture once per test session."""
+    if name not in _FIXTURE_OUT:
+        from src.data.earnings import EarningsDataProvider
+        html_path = tmp_path / name.replace(".gz", "")
+        html_path.write_bytes(_gzip.decompress((_FIXTURES / name).read_bytes()))
+        p = EarningsDataProvider(data_dir=str(tmp_path / "earnings"))
+        _FIXTURE_OUT[name] = p._extract_text(str(html_path))
+    return _FIXTURE_OUT[name]
+
+
+@pytest.mark.parametrize("name,revenue_marker", [
+    ("MA_10-Q_2026-10-29.html.gz", "Net Revenue"),
+    ("MRVL_10-Q_2026-12-01.html.gz", "Net revenue"),
+    ("TJX_10-Q_2026-12-01.html.gz", "Net sales"),
+])
+def test_extract_text_real_10q_financials_are_statements_not_toc(tmp_path, name, revenue_marker):
+    out = _extract_fixture(tmp_path, name)
+    secs = _sections(out)
+    fin = secs["FINANCIAL STATEMENTS"]
+    # Real income statement: dozens of figures and the revenue line.
+    assert len(_NUM_RE.findall(fin)) >= 50
+    assert revenue_marker in fin
+    # MD&A is the real narrative, not a TOC line + page number.
+    mdna = secs["MDNA"]
+    assert len(mdna) > 5000
+    assert not _re.match(r"\s*and analysis of financial condition and results of operations\s*\n\d+\n",
+                         mdna, _re.I)
+
+
+def test_extract_text_mrvl_picks_statement_over_adjacent_toc_entry(tmp_path):
+    """MRVL's TOC entry sits ~2.7K chars before the real statement, so a
+    plain 'numerics in the next 3K chars' ranking favoured the TOC. The
+    body validation must still land on the statement."""
+    out = _extract_fixture(tmp_path, "MRVL_10-Q_2026-12-01.html.gz")
+    fin = _sections(out)["FINANCIAL STATEMENTS"]
+    assert fin.lstrip().startswith("(In millions, except per share amounts)")
+
+
+def test_extract_text_ma_mdna_survives_running_page_headers(tmp_path):
+    """MA repeats 'PART I / ITEM 2. MANAGEMENT'S DISCUSSION ...' on every
+    page; those running headers must not cut MD&A at the first page break."""
+    out = _extract_fixture(tmp_path, "MA_10-Q_2026-10-29.html.gz")
+    mdna = _sections(out)["MDNA"]
+    assert "[... section truncated ...]" in mdna     # ran past the 12K cap
+
+
+def test_extract_key_sections_rejects_toc_only_financials(tmp_path):
+    from src.data.earnings import EarningsDataProvider
+    toc = (
+        "Index to consolidated financial statements\n"
+        "Consolidated Statements of Operations\n3\n"
+        "Consolidated Balance Sheets\n4\n"
+        "Consolidated Statements of Cash Flows\n5\n"
+    )
+    p = EarningsDataProvider(data_dir=str(tmp_path / "earnings"))
+    assert "financial_statements" not in p._extract_key_sections(toc + "x " * 200)
+
+
+def test_extract_text_toc_financials_use_dense_region_and_keep_mdna(tmp_path):
+    """Per-section fallback: the only 'Statements of Operations' heading is
+    a TOC entry, but MD&A is a real section. Output keeps the structured
+    MD&A AND substitutes the dense numeric region for the financials —
+    neither the TOC fragment nor the MD&A-less 30k whole-document slice."""
+    from src.data.earnings import EarningsDataProvider
+    filler = "Cover page and forward-looking statement boilerplate. " * 300
+    table = "".join(
+        f"Line item {i} $1{i:02d},{i:03d} $9{i:02d},{i:03d} (1,{i:03d})\n" for i in range(60)
+    )
+    html = (
+        "<html><body>\n"
+        "<div>Table of Contents</div>\n"
+        "<div>Consolidated Statements of Operations</div><div>3</div>\n"
+        "<div>Item 2.</div><div>Management's Discussion and Analysis</div><div>20</div>\n"
+        "<div>Item 3.</div><div>Quantitative and Qualitative Disclosures</div><div>30</div>\n"
+        f"<div>{filler}</div>\n"
+        f"<div>{table}</div>\n"
+        "<div>Item 2. Management's Discussion and Analysis of Financial Condition</div>\n"
+        + "<div>Revenue grew 21% on cloud ARR of $2.1 billion; guidance raised. "
+        + ("Segment commentary continues here. " * 120) + "</div>\n"
+        "<div>Item 3. Quantitative and Qualitative Disclosures</div>\n"
+        "<div>Market risk is unchanged.</div>\n"
+        "</body></html>"
+    )
+    html_path = tmp_path / "toc_fin.html"
+    html_path.write_text(html)
+    p = EarningsDataProvider(data_dir=str(tmp_path / "earnings"))
+    out = p._extract_text(str(html_path), max_chars=30000)
+    secs = _sections(out)
+    assert "FINANCIAL STATEMENTS" in secs and "MDNA" in secs
+    assert "$100,000" in secs["FINANCIAL STATEMENTS"]
+    assert "cloud ARR" in secs["MDNA"]
+
+
+def test_extract_text_long_risk_factors_no_longer_masks_missing_financials(tmp_path):
+    """Pre-fix, the ≥3K structured gate looked only at total length, so a
+    long risk-factors body alone counted as 'structured' and the
+    financial-dense fallback never ran. Without any usable financials (and
+    no MD&A), the whole-document dense slice must be used."""
+    from src.data.earnings import EarningsDataProvider
+    front = "us-gaap:Revenues contextRef dei:DocumentType boilerplate " * 400
+    rich = "Net sales $45,123 Operating income $12,456 Net income $9,876 " * 150
+    risk = "Item 1A. Risk Factors\n" + ("Competition and supply risks are material. " * 150)
+    html_path = tmp_path / "risk_only.html"
+    html_path.write_text(f"<html><body><div>{front}</div><div>{rich}</div><div>{risk}</div></body></html>")
+    p = EarningsDataProvider(data_dir=str(tmp_path / "earnings"))
+    out = p._extract_text(str(html_path), max_chars=10000)
+    assert "=== RISK FACTORS ===" not in out
+    assert "Net sales $45,123" in out
+
+
+# --- review fix: window-cut page numbers + prose mentions (AAPL 10-Q shape) --
+
+def _aapl_like_10q_text() -> str:
+    """Trimmed shape of AAPL's 10-Q (2026-07-31): the statement heading's
+    300-char caption window ends mid-year ('June 28,\\n202|5'), and a notes
+    paragraph later mentions the statement mid-sentence right before a
+    small 'Three Months Ended' table."""
+    dates = "Three Months Ended\nNine Months Ended\nJune 27,\n2026\nJune 28,\n2025\nJune 27,\n2026\nJune 28,\n2025\n"
+    statement = (
+        "CONDENSED CONSOLIDATED STATEMENTS OF OPERATIONS (Unaudited)\n"
+        "(In millions, except number of shares, which are reflected in thousands, and per-share amounts)\n"
+        + dates
+        + "Net sales:\nProducts\n$\n78,678\n$\n66,613\n$\n272,629\n$\n233,287\n"
+        "Services\n30,739\n27,423\n91,728\n80,408\n"
+        "Total net sales\n109,417\n94,036\n364,357\n313,695\n"
+        "Total cost of sales\n54,647\n50,318\n185,575\n166,835\n"
+        "Gross margin\n54,770\n43,718\n178,782\n146,860\n"
+    )
+    notes = (
+        "Note 10 – Share-Based Compensation\n"
+        "The following table shows share-based compensation expense and the related income tax "
+        "benefit included in the Condensed Consolidated Statements of Operations for the three- "
+        "and nine-month periods ended June 27, 2026 and June 28, 2025 (in millions):\n"
+        + dates
+        + "Share-based compensation expense\n$\n3,401\n$\n3,168\n$\n10,523\n$\n9,680\n"
+        "Income tax benefit\n$\n(1,122)\n$\n(795)\n$\n(3,210)\n$\n(2,544)\n"
+        "Share-based compensation expense, net of tax\n$\n2,279\n$\n2,373\n$\n7,313\n$\n7,136\n"
+    )
+    return ("Apple Inc.\nFORM 10-Q\n" + "Cover page boilerplate.\n" * 40
+            + "PART I — FINANCIAL INFORMATION\nItem 1.\nFinancial Statements\n"
+            + statement + "Notes to Condensed Consolidated Financial Statements\n"
+            + "Narrative note text.\n" * 30 + notes)
+
+
+def test_statement_heading_survives_window_cut_mid_year(tmp_path):
+    """The 200-char page-number window used to end on 'June 28,\\n202'; the
+    `$` anchor matched the slice end, '202' read as a TOC page number, the
+    real heading dropped out of tier 1 and the share-based-comp note won."""
+    from src.data.earnings import (
+        EarningsDataProvider, _PAGE_NUMBER_LINE_RE, _whole_lines,
+    )
+    text = _aapl_like_10q_text()
+    heading = text.index("CONDENSED CONSOLIDATED STATEMENTS OF OPERATIONS")
+    end = heading + len("CONDENSED CONSOLIDATED STATEMENTS OF OPERATIONS")
+    # Precondition: the raw 200-char slice really is cut inside a year.
+    assert _PAGE_NUMBER_LINE_RE.search(text[end:end + 200])
+    assert not _PAGE_NUMBER_LINE_RE.search(_whole_lines(text, end, 200))
+
+    p = EarningsDataProvider(data_dir=str(tmp_path / "earnings"))
+    fin = p._extract_key_sections(text)["financial_statements"]
+    assert fin.startswith("(Unaudited)\n(In millions")
+    assert "Total net sales" in fin
+
+
+def test_prose_mention_never_outranks_a_heading_line(tmp_path):
+    """Even when the heading has no caption at all (tier 2), a mid-sentence
+    mention followed by a dense notes table must not win."""
+    from src.data.earnings import EarningsDataProvider
+    text = _aapl_like_10q_text().replace(
+        "CONDENSED CONSOLIDATED STATEMENTS OF OPERATIONS (Unaudited)\n"
+        "(In millions, except number of shares, which are reflected in thousands, and per-share amounts)\n"
+        "Three Months Ended\nNine Months Ended\n",
+        "CONDENSED CONSOLIDATED STATEMENTS OF OPERATIONS\n", 1,
+    )
+    p = EarningsDataProvider(data_dir=str(tmp_path / "earnings"))
+    fin = p._extract_key_sections(text)["financial_statements"]
+    assert "Total net sales" in fin
+    assert "Share-based compensation expense" not in fin[:200]
+
+
+def test_prose_mention_still_used_when_no_heading_validates(tmp_path):
+    """Tier 3 keeps the old density fallback: with only a TOC entry and a
+    prose mention, the dense prose-adjacent table beats the TOC."""
+    from src.data.earnings import EarningsDataProvider
+    toc = "Condensed Consolidated Statements of Operations\n3\nBalance Sheets\n4\n"
+    note = ("Lease cost recognized in our consolidated statements of operations is "
+            "summarized as follows (in millions):\n"
+            + "".join(f"Item cost {i}\n1,{i:03d}\n2,{i:03d}\n" for i in range(10)))
+    p = EarningsDataProvider(data_dir=str(tmp_path / "earnings"))
+    text = toc + "filler line\n" * 50 + "Item 5. Other Information\n" + note
+    fin = p._extract_key_sections(text)["financial_statements"]
+    assert fin.startswith("is summarized as follows")
+
+
+@pytest.mark.parametrize("text,length,expected", [
+    ("abc\nJune 28,\n2025\n", 14, "abc\nJune 28,"),   # cut inside '2025'
+    ("abc\nJune 28,\n2025\n", 13, "abc\nJune 28,"),   # window ends on '\n'
+    ("abc\n12\n", 100, "abc\n12\n"),                  # window past the end
+    ("no newline here", 5, ""),                       # one partial line
+])
+def test_whole_lines_drops_trailing_partial_line(text, length, expected):
+    from src.data.earnings import _whole_lines
+    assert _whole_lines(text, 0, length) == expected
+
+
+@pytest.mark.parametrize("line,own", [
+    ("CONDENSED CONSOLIDATED STATEMENTS OF OPERATIONS (Unaudited)", True),
+    ("UNAUDITED CONDENSED CONSOLIDATED STATEMENTS OF INCOME", True),
+    ("Johnson & Johnson and subsidiaries consolidated statements of earnings", True),
+    ("Consolidated Statements of Earnings for the years ended January 31, 2026, 2025 and 2024", True),
+    ("Lease cost recognized in our consolidated statements of operations is summarized as follows (in millions):", False),
+    ("The following tables present the amounts affecting the Unaudited Condensed Consolidated Statements of Income:", False),
+    ("benefit included in the Condensed Consolidated Statements of Operations for the three- and nine-month periods ended June 27, 2026 and June 28, 2025 (in millions):", False),
+])
+def test_on_own_line_separates_headings_from_prose(line, own):
+    import re as _r
+    from src.data.earnings import _on_own_line
+    text = "before\n" + line + "\nafter"
+    m = _r.search(r"(?i)(?:condensed\s+)?consolidated\s+statements?\s+of\s+(?:operations?|income|earnings)", text)
+    assert _on_own_line(text, m) is own

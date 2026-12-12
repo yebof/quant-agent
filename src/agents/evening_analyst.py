@@ -135,7 +135,19 @@ def _fmt_thesis_health(context: dict) -> str:
         # on file will have one). Skipped silently when None.
         deep = c.get("earnings_deep_dive")
         deep_section = ""
-        if isinstance(deep, dict):
+        if isinstance(deep, dict) and deep.get("source") == "yfinance_fundamentals":
+            # Stocks with no 10-Q/10-K (foreign filers on 20-F/6-K): a
+            # numbers-only digest — no LLM analysis behind it.
+            cur = deep.get("currency")
+            deep_lines = [
+                f"  --- {deep.get('label') or 'fundamentals (yfinance, no filing analysis)'}"
+                f" (quarter ended {deep.get('period_end','?')}"
+                f"{', figures in ' + cur if cur else ''}) ---",
+            ]
+            if deep.get("headline"):
+                deep_lines.append(f"    Metrics: {deep['headline']}")
+            deep_section = "\n" + "\n".join(deep_lines)
+        elif isinstance(deep, dict):
             hl = deep.get("headline") or ""
             fq = (deep.get("fundamental_quality") or "").strip()
             gt = (deep.get("growth_trajectory") or "").strip()

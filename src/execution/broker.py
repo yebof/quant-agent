@@ -1,4 +1,5 @@
 import logging
+import re
 import threading
 import time
 import uuid
@@ -104,6 +105,35 @@ def _utc_sql_timestamp(value) -> str | None:
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=_tz.utc)
     return dt.astimezone(_tz.utc).replace(tzinfo=None).strftime("%Y-%m-%d %H:%M:%S")
+
+
+# Screener junk filter (2026-12 audit). Alpaca's market-movers screener is
+# dominated by Nasdaq 5-letter warrants / rights / units (ALVOW, OGGWZ,
+# EURKR, BKHAU — 9 of 15 gainers on 2026-12-12), double-W warrants
+# (BGLWW), preferreds (AHT.PRH / AHT-PRI) and when-issued / rights-when-
+# issued lines (NMCO.RTWI). Alpaca's asset metadata says tradable=True /
+# US_EQUITY for every one of them, so only the symbol shape tells them
+# apart. Matched on the RAW Alpaca symbol (before `_from_alpaca_symbol`);
+# dotted class shares (BRK.B, BF.A) are untouched.
+_NON_EQUITY_DOT_SUFFIXES = (".WS", ".WSA", ".WSB", ".U", ".UN", ".RT", ".WI", ".RTWI")
+_NASDAQ_DERIVATIVE_RE = re.compile(r"[A-Z]{4}[WRUZ]|[A-Z]{3,4}WW")
+_PREFERRED_RE = re.compile(r".+(?:\.PR[A-Z]?|-P[A-Z]{0,2})")
+
+
+def _is_non_common_equity_symbol(symbol: str, keep: set[str] | frozenset = frozenset()) -> bool:
+    """True when a screener symbol is a warrant / right / unit / preferred /
+    when-issued line rather than common stock. `keep` (the trading universe,
+    either dash or dot form) always wins — never filter a symbol we trade."""
+    sym = (symbol or "").strip().upper()
+    if not sym:
+        return True
+    if sym in keep or _from_alpaca_symbol(sym) in keep:
+        return False
+    if sym.endswith(_NON_EQUITY_DOT_SUFFIXES):
+        return True
+    if _PREFERRED_RE.fullmatch(sym):
+        return True
+    return bool(_NASDAQ_DERIVATIVE_RE.fullmatch(sym))
 
 
 def _quantize_price(price: float | None) -> float | None:
@@ -564,7 +594,7 @@ class AlpacaBroker:
             )
             return None
 
-    def get_top_movers(self, n: int = 15) -> list[dict]:
+    def get_top_movers(self, n: int = 15, keep_symbols=None) -> list[dict]:
         """Return today's top-`n` gainers from Alpaca's screener.
 
         Output shape: ``[{"symbol": str, "percent_change": float, "price": float}, ...]``,
@@ -573,6 +603,11 @@ class AlpacaBroker:
         the missed-opportunity digest falls back to universe-only when the
         top-movers signal is unavailable, so a degraded screener must never
         crash an evening run. Caller treats [] as "no top-mover augmentation".
+
+        Warrants / rights / units / preferreds are dropped
+        (`_is_non_common_equity_symbol`); `keep_symbols` (the universe) is
+        never filtered. The screener is asked for 4×n (≤50) rows and the
+        result truncated to n after filtering, so junk doesn't eat the slots.
         """
         if n <= 0:
             return []
@@ -598,7 +633,7 @@ class AlpacaBroker:
 
         try:
             movers = self._screener_client.get_market_movers(
-                MarketMoversRequest(top=n)
+                MarketMoversRequest(top=max(n, min(n * 4, 50)))
             )
         except Exception as exc:
             logger.warning("get_top_movers: screener API call failed: %s", exc)
@@ -606,22 +641,14 @@ class AlpacaBroker:
 
         gainers = getattr(movers, "gainers", None) or []
         out: list[dict] = []
-        # Suffix filter — Alpaca's screener returns warrants (.WS, .WSA,
-        # .WSB), units (.U, .UN), and rights (.RT) alongside common stock.
-        # None of these are tradable as equities in our system, and
-        # yfinance 404s on them later — flooding logs with errors. Drop
-        # them at the boundary instead. Class shares (e.g. BRK.B) keep
-        # the dot but are legitimate; the universe uses the dash form
-        # (BRK-B), so any .A/.B from the screener would also be skipped
-        # if we filtered too aggressively. So we only filter the
-        # non-equity-instrument suffixes explicitly.
-        _NON_EQUITY_SUFFIXES = (".WS", ".WSA", ".WSB", ".U", ".UN", ".RT")
+        keep = {str(k).strip().upper() for k in (keep_symbols or []) if k}
         for m in gainers:
             sym = getattr(m, "symbol", None)
             if not sym:
                 continue
             sym_upper = str(sym).upper()
-            if sym_upper.endswith(_NON_EQUITY_SUFFIXES):
+            # Filter on the raw Alpaca form, before dot→dash translation.
+            if _is_non_common_equity_symbol(sym_upper, keep):
                 continue
             sym_upper = _from_alpaca_symbol(sym_upper)
             try:

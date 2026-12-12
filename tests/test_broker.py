@@ -1789,3 +1789,80 @@ def test_get_top_movers_maps_class_shares_to_dash_form(mock_tc_cls, mock_screene
 
     broker = AlpacaBroker(api_key="k", secret_key="s", paper=True)
     assert broker.get_top_movers(n=5)[0]["symbol"] == "BF-B"
+
+
+@pytest.mark.parametrize("sym", [
+    "ALVOW", "VWAVW", "HDRNW",      # Nasdaq 5th-letter W warrants
+    "OGGWZ", "AMPGZ",               # Z
+    "EURKR", "QETAR",               # R rights
+    "BKHAU", "ALISU",               # U units
+    "BGLWW", "PARAWW",              # double-W warrants
+    "AHT-PRI", "AHT.PRH", "AHT.PR", # preferreds
+    "NMCO.RTWI", "XYZ.WI",          # rights-/when-issued
+    "GCTS.WS", "ABC.U",             # pre-existing dotted suffixes
+])
+def test_is_non_common_equity_symbol_rejects_screener_junk(sym):
+    from src.execution.broker import _is_non_common_equity_symbol
+    assert _is_non_common_equity_symbol(sym) is True
+
+
+@pytest.mark.parametrize("sym", [
+    "BRK.B", "BF.A", "NVDA", "GOOGL", "CMCSA", "SNDK", "DXPE", "V", "O",
+])
+def test_is_non_common_equity_symbol_keeps_common_and_class_shares(sym):
+    from src.execution.broker import _is_non_common_equity_symbol
+    assert _is_non_common_equity_symbol(sym) is False
+
+
+def test_is_non_common_equity_symbol_never_filters_universe():
+    """A universe ticker that happens to look like a warrant is kept."""
+    from src.execution.broker import _is_non_common_equity_symbol
+    assert _is_non_common_equity_symbol("ABCDW", {"ABCDW"}) is False
+    # dash-form universe entry matches the dotted Alpaca form too
+    assert _is_non_common_equity_symbol("XYZ.PR", {"XYZ-PR"}) is False
+
+
+def test_universe_has_no_symbol_the_junk_filter_would_drop():
+    import yaml
+    from pathlib import Path
+    from src.execution.broker import _is_non_common_equity_symbol, _to_alpaca_symbol
+    cfg = yaml.safe_load(
+        (Path(__file__).resolve().parents[1] / "config" / "settings.yaml").read_text()
+    )
+    flagged = [
+        s for s in cfg["trading"]["universe"]
+        if _is_non_common_equity_symbol(_to_alpaca_symbol(s))
+    ]
+    assert flagged == []
+
+
+@patch("alpaca.data.historical.screener.ScreenerClient")
+@patch("src.execution.broker.TradingClient")
+def test_get_top_movers_drops_warrants_and_refills_to_n(mock_tc_cls, mock_screener_cls):
+    """2026-12-12 screener: 9 of 15 gainers were warrants/rights. Junk is
+    dropped before dot→dash translation, BRK.B survives as BRK-B, the
+    screener is asked for more than n rows, and output is truncated to n."""
+    mock_tc_cls.return_value = MagicMock()
+
+    def _m(sym, pct):
+        m = MagicMock()
+        m.symbol, m.percent_change, m.price = sym, pct, 10.0
+        return m
+
+    gainers = [
+        _m("ALVOW", 90), _m("OGGWZ", 80), _m("EURKR", 70), _m("BKHAU", 60),
+        _m("AHT-PRI", 55), _m("NMCO.RTWI", 50), _m("GCTS.WS", 45),
+        _m("BRK.B", 40), _m("SFIX", 30), _m("ABCD", 20), _m("EFGH", 10),
+    ]
+    resp = MagicMock()
+    resp.gainers = gainers
+    mock_screener = MagicMock()
+    mock_screener.get_market_movers.return_value = resp
+    mock_screener_cls.return_value = mock_screener
+
+    broker = AlpacaBroker(api_key="k", secret_key="s", paper=True)
+    out = broker.get_top_movers(n=3)
+
+    assert [r["symbol"] for r in out] == ["BRK-B", "SFIX", "ABCD"]
+    req = mock_screener.get_market_movers.call_args.args[0]
+    assert req.top == 12

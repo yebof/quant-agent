@@ -249,6 +249,13 @@ class MarketDataProvider:
             "ps_ratio": _num(info.get("priceToSalesTrailing12Months")),
         }
 
+    def get_fundamentals_digest(self, symbol: str) -> dict | None:
+        """Numbers-only quarterly digest (yfinance) for stocks without a
+        10-Q/10-K analysis — see src/data/fundamentals_digest.py. None on
+        any failure."""
+        from src.data.fundamentals_digest import fetch_fundamentals_digest
+        return fetch_fundamentals_digest(symbol)
+
     def get_sector_performance(self, period: str = "5d") -> dict[str, float]:
         etf_symbols = list(SECTOR_ETFS.values())
 
