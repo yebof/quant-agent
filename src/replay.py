@@ -130,3 +130,46 @@ def diff_pm_targets(old_text: str, new_text: str) -> dict:
         "new_n": len(new),
         "materially_different": bool((new_s ^ old_s) or changed),
     }
+
+
+_MACRO_FIELDS = ("regime", "confidence", "equity_outlook", "regime_shift")
+
+
+def _parse_macro(response_text: str, macro_summary: dict | None) -> dict | None:
+    """{regime, confidence, equity_outlook, regime_shift} from a macro
+    response. With `macro_summary`, the code-side freshness gates
+    (MacroAnalystAgent._apply_sanity_checks) are applied first, so the
+    result is what the pipeline would actually have used."""
+    from src.agents.base import AgentResult
+
+    parsed = AgentResult(raw_text=response_text or "", tokens_used=0, model="").parse_json()
+    if not isinstance(parsed, dict) or "regime" not in parsed:
+        return None
+    if macro_summary is not None:
+        try:
+            from src.agents.macro_analyst import MacroAnalystAgent
+            from src.models import MacroAnalysis
+
+            cleaned = MacroAnalystAgent._drop_invalid_key_observations(dict(parsed))
+            gated = MacroAnalystAgent._apply_sanity_checks(
+                MacroAnalysis(**cleaned), macro_summary)
+            parsed = gated.model_dump()
+        except Exception as e:  # noqa: BLE001 — fall back to the raw call
+            logger.warning("replay: macro gates not applied (%s)", e)
+    return {k: parsed.get(k) for k in _MACRO_FIELDS}
+
+
+def diff_macro(old_text: str, new_text: str, macro_summary: dict | None = None) -> dict:
+    """Old vs new macro call on the same input. `macro_summary` (from
+    src.replay_macro.rerender_macro_input) applies the CURRENT code gates
+    to both sides; the old side was gated by the old rules in production,
+    so gating both under today's rules isolates the prompt+format change."""
+    old = _parse_macro(old_text, macro_summary)
+    new = _parse_macro(new_text, macro_summary)
+    changed = {
+        k: {"old": (old or {}).get(k), "new": (new or {}).get(k)}
+        for k in _MACRO_FIELDS
+        if (old or {}).get(k) != (new or {}).get(k)
+    }
+    return {"old": old, "new": new, "changed": changed,
+            "materially_different": bool(changed)}

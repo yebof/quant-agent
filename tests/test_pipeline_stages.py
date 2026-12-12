@@ -764,6 +764,9 @@ def test_morning_research_stage_tech_uses_prior_macro_snapshot(mock_compute_indi
     stage.run(ctx)
 
     assert macro_store.load_last_state.call_count == 1
+    # Morning macro asks for the same-day yfinance ^VIX/^TNX snapshot
+    # (FRED closes are 1-2 sessions old at 09:30 ET — 2026-12 audit).
+    macro_provider.get_macro_summary.assert_called_once_with(include_intraday=True)
     tech_kwargs = tech_agent.analyze_batch.call_args.kwargs
     assert tech_kwargs["prior_macro_regime"] == "risk-off"
     assert tech_kwargs["prior_macro_outlook"] == "bearish"
