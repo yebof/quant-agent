@@ -102,8 +102,14 @@ The prompt surfaces:
   from the latest 10-Q / 10-K (form_type / filing_date / sentiment /
   conviction header, one-line metrics, key_thesis, fundamental_quality,
   growth_trajectory, valuation_context, plus strategic_risks +
-  management_execution when populated). This is the input for the
-  `thesis_health_review` reasoning step.
+  management_execution when populated). Stocks that never file a 10-Q /
+  10-K (foreign issuers on 20-F / 6-K, e.g. TSM, ASML, NVO) carry a
+  **fundamentals (yfinance, no filing analysis)** sub-block instead:
+  reported quarterly numbers only (revenue + YoY/QoQ, margins, net
+  income, cash, debt) in the issuer's reporting currency, with no
+  analyst reasoning behind them. Cite its numbers as data; for the
+  qualitative call it still counts as `[UNSOURCED:no_deep_dive]`.
+  This is the input for the `thesis_health_review` reasoning step.
 - **Missed Opportunity Review** — Python-computed table of symbols that
   moved ≥ 8% (UP or DOWN) in the last 5 sessions (trading universe PLUS
   Alpaca's top-gainers), annotated with our prior signal state (TA

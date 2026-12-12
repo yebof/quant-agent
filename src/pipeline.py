@@ -3905,6 +3905,13 @@ class TradingPipeline:
                     "thesis_health earnings deep-dive failed for %s: %s",
                     sym, exc,
                 )
+            # No 10-Q/10-K ever on file (foreign private issuers on
+            # 20-F/40-F/6-K: TSM, ASML, NVO, NOK, EQNR, CCJ) → a
+            # numbers-only yfinance digest, labelled as such, instead of
+            # nothing. Symbols with a filing history that merely failed to
+            # load keep the old behaviour (no substitute).
+            if deep_dive is None:
+                deep_dive = self._fundamentals_digest_if_no_filings(sym)
 
             out[sym] = {
                 "symbol": sym,
@@ -3924,6 +3931,23 @@ class TradingPipeline:
                 "valuation": valuation,
             }
         return out
+
+    def _fundamentals_digest_if_no_filings(self, sym: str) -> dict | None:
+        """yfinance fundamentals digest for a stock with no 10-Q/10-K history
+        in the earnings manifest. ETFs and any failure → None."""
+        try:
+            from src.data.earnings import ETFS
+            sym_u = (sym or "").upper()
+            if not sym_u or sym_u in ETFS:
+                return None
+            manifest = getattr(self.earnings_provider, "manifest", {}) or {}
+            if any(str(k).startswith(f"{sym_u}_") for k in manifest):
+                return None
+            digest = self.market.get_fundamentals_digest(sym_u)
+            return digest if isinstance(digest, dict) else None
+        except Exception as exc:  # noqa: BLE001 — optional context
+            logger.debug("fundamentals digest failed for %s: %s", sym, exc)
+            return None
 
     def _thesis_tech_trajectory_map(
         self, lookback_days: int,
