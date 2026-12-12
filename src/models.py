@@ -1,7 +1,12 @@
+import logging
+import re
 from datetime import datetime, date
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, computed_field, field_validator, model_validator
+
+
+logger = logging.getLogger(__name__)
 
 
 def _normalize_symbol(value: str) -> str:
@@ -455,7 +460,33 @@ class MacroAnalysis(BaseModel):
     bull_triggers: list[str] = []
     bear_triggers: list[str] = []
     alignment_with_news: str = ""
-    summary: str
+    # Defaulted (audit 2026-12 #6): Opus twice (11/12, 12/08) emitted a
+    # complete analysis that only omitted the trailing `summary` key, and a
+    # required field threw the whole ~6k-token macro read away — PM then ran
+    # the morning blind to macro. _fill_missing_summary rebuilds a summary
+    # from the structured fields instead.
+    summary: str = ""
+
+    @model_validator(mode="after")
+    def _fill_missing_summary(self) -> "MacroAnalysis":
+        if (self.summary or "").strip():
+            return self
+        basis = (self.position_guidance.reasoning or "").strip() or (
+            self.shift_reason or ""
+        ).strip()
+        built = (
+            f"Regime {self.regime} ({self.confidence} confidence), equity "
+            f"outlook {self.equity_outlook}; target invested "
+            f"{self.position_guidance.target_invested_pct:g}%."
+        )
+        if basis:
+            built = f"{built} {basis}"
+        logger.warning(
+            "MacroAnalysis missing summary — built fallback from "
+            "regime/equity_outlook/position_guidance"
+        )
+        self.summary = built
+        return self
 
     @model_validator(mode="before")
     @classmethod
@@ -580,6 +611,30 @@ class StockNewsItem(BaseModel):
         )
 
 
+def _normalize_market_sentiment(value):
+    """Map hedged LLM sentiment labels onto the 3-value vocabulary.
+
+    gpt-5.5 (and therefore the gpt-* failover) emitted 'cautiously bullish',
+    'cautiously_bullish', 'neutral-to-bearish', 'mixed_bearish_close' … and
+    each one discarded the whole news report (audit 2026-12 #6). Only an
+    explicit 'cautiously <direction>' keeps the direction; every other
+    hedge ('neutral-to-*', 'mixed*', unknown words) is neutral — a
+    'neutral-to-bearish' read is NOT a bearish call. Non-strings pass
+    through so Pydantic still reports genuinely malformed input.
+    """
+    if not isinstance(value, str):
+        return value
+    v = value.strip().lower()
+    if v in ("bullish", "bearish", "neutral"):
+        return v
+    tokens = [t for t in re.split(r"[\s_\-/]+", v) if t]
+    if len(tokens) == 2 and tokens[0] == "cautiously" and tokens[1] in (
+        "bullish", "bearish",
+    ):
+        return tokens[1]
+    return "neutral"
+
+
 class NewsIntelligenceReport(BaseModel):
     macro_narrative: MacroNarrative
     state_changes: list[StateChange] = []
@@ -591,9 +646,19 @@ class NewsIntelligenceReport(BaseModel):
     @model_validator(mode="before")
     @classmethod
     def _normalize_enum_case(cls, values):
-        return _normalize_enum_case_fields(
+        values = _normalize_enum_case_fields(
             values, lower_fields=("market_sentiment", "confidence"),
         )
+        if isinstance(values, dict) and "market_sentiment" in values:
+            raw = values["market_sentiment"]
+            norm = _normalize_market_sentiment(raw)
+            if norm != raw:
+                logger.warning(
+                    "NewsIntelligenceReport market_sentiment %r normalized to %r",
+                    raw, norm,
+                )
+            values["market_sentiment"] = norm
+        return values
 
 
 class Position(BaseModel):
@@ -883,6 +948,17 @@ class SellGrade(BaseModel):
     # pre-upgrade rows still parse, but the evening prompt now requires
     # LLM to fill it for every new grade it emits.
     thesis_trajectory_at_sell: ThesisTrajectory | None = None
+    # Deterministic tape grade (audit 2026-12 #34), computed in CODE by the
+    # pipeline after parsing — never by the LLM. The rubric lets the thesis
+    # axis override price outright, so the LLM graded 23/23 sells since
+    # July "correct" (incl. names that ran +8.6%); the reviewer's miss-rate
+    # and repeat-offender lists count `tape_grade` when present. Measured
+    # as move since exit minus SPY's move, in ATR units, at t+5 trading
+    # days or the latest available.
+    tape_grade: Literal["correct", "premature", "wrong"] | None = None
+    tape_move_vs_spy_pct: float | None = None
+    tape_atr_pct: float | None = None
+    tape_horizon_days: int | None = None
 
     @field_validator("symbol")
     @classmethod
@@ -968,6 +1044,26 @@ class BuyGrade(BaseModel):
             values,
             lower_fields=("grade", "thesis_trajectory", "loss_root_cause"),
         )
+
+    @field_validator("market_relative_move_pct", mode="before")
+    @classmethod
+    def _parse_pct_string(cls, v):
+        # gpt-5.5 echoed this as '+0.08%' and the string dropped the whole
+        # grade (10 of 11 BuyGrade drops, audit 2026-12 #6). The pipeline
+        # back-fills the real number after parsing, so an unparseable value
+        # degrades to None rather than costing the grade.
+        if v is None or isinstance(v, bool):
+            return None
+        if isinstance(v, (int, float)):
+            return float(v)
+        if isinstance(v, str):
+            cleaned = v.strip().replace("%", "").replace("+", "").replace(",", "")
+            cleaned = cleaned.replace("pp", "").strip()
+            try:
+                return float(cleaned)
+            except ValueError:
+                return None
+        return None
 
     @model_validator(mode="after")
     def _loss_fields_required(self) -> "BuyGrade":
@@ -1082,6 +1178,11 @@ class MissedOpportunitySnapshot(BaseModel):
         return _normalize_symbol(v)
 
 
+_THEME_DURABILITY_VALUES = frozenset(
+    ("multi_year_secular", "1_3_year_cycle", "months_fad", "unknown")
+)
+
+
 class MissedOpportunity(BaseModel):
     """Evening-analyst OUTPUT for one snapshot: classified miss + lesson +
     (for non-universe symbols) watchlist-addition recommendation.
@@ -1145,6 +1246,38 @@ class MissedOpportunity(BaseModel):
     @classmethod
     def _sym(cls, v: str) -> str:
         return _normalize_symbol(v)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _coerce_near_miss_enums(cls, values):
+        """Coerce off-vocab enum values instead of dropping the entry.
+
+        Audit 2026-12 #6: 56 entries (~7%) were dropped for
+        theme_durability None/'none'/'tactical' and
+        universe_addition_recommendation='already_in_universe' — ~11 of
+        them real misses. Both fields have a safe neutral value.
+        """
+        if not isinstance(values, dict):
+            return values
+        values = dict(values)
+        if "theme_durability" in values:
+            td = values["theme_durability"]
+            td_norm = td.strip().lower() if isinstance(td, str) else None
+            if td_norm not in _THEME_DURABILITY_VALUES:
+                td_norm = "unknown"
+            values["theme_durability"] = td_norm
+        if "universe_addition_recommendation" in values:
+            rec = values["universe_addition_recommendation"]
+            rec_norm = rec.strip().lower() if isinstance(rec, str) else None
+            if rec_norm not in ("add", "watch", "no"):
+                # 'already_in_universe' / None / '' / anything else → "no";
+                # its reason (if any) describes the off-vocab answer, so it
+                # is cleared to keep the "no ⇒ empty reason" contract.
+                values["universe_addition_recommendation"] = "no"
+                values["universe_addition_reason"] = ""
+            else:
+                values["universe_addition_recommendation"] = rec_norm
+        return values
 
     @model_validator(mode="after")
     def _theme_required_for_real_misses(self) -> "MissedOpportunity":

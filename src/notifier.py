@@ -948,10 +948,15 @@ def build_daily_csv(closes: list[tuple[str, float]]) -> bytes:
     """Build a P&L history CSV from portfolio_history closes.
 
     Columns: Date, NAV, Daily P&L, Daily Return %, Drawdown %, SPY Close,
-    SPY Return %
+    SPY Price Return %
 
     SPY data is fetched via yfinance for the same date range. On any
     yfinance failure the SPY columns are left blank.
+
+    The benchmark is SPY's PRICE return (auto_adjust=False, raw closes),
+    matching the price-only NAV it sits next to: Alpaca paper credited 1 of
+    ~15 dividends owed, so a dividend-adjusted (total-return) SPY biased
+    every comparison against the system by SPY's yield (audit 2026-12 #23).
     """
     import io, csv, math
     from datetime import datetime, timedelta
@@ -968,7 +973,7 @@ def build_daily_csv(closes: list[tuple[str, float]]) -> bytes:
         start = (datetime.strptime(earliest, "%Y-%m-%d") - timedelta(days=5)).strftime("%Y-%m-%d")
         end_dt = datetime.strptime(closes[-1][0], "%Y-%m-%d") + timedelta(days=2)
         end = end_dt.strftime("%Y-%m-%d")
-        df = yf.download("SPY", start=start, end=end, progress=False, auto_adjust=True)
+        df = yf.download("SPY", start=start, end=end, progress=False, auto_adjust=False)
         if not df.empty:
             if hasattr(df.columns, "get_level_values"):
                 df.columns = df.columns.get_level_values(0)
@@ -985,7 +990,7 @@ def build_daily_csv(closes: list[tuple[str, float]]) -> bytes:
 
     buf = io.StringIO()
     writer = csv.writer(buf)
-    writer.writerow(["Date", "NAV", "Daily P&L", "Daily Return %", "Drawdown %", "SPY Close", "SPY Return %"])
+    writer.writerow(["Date", "NAV", "Daily P&L", "Daily Return %", "Drawdown %", "SPY Close", "SPY Price Return %"])
 
     prev_nav: float | None = None
     prev_spy: float | None = None

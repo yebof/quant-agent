@@ -473,13 +473,16 @@ def test_idx31_theme_without_durability_defaults_to_unknown():
     assert m.theme_durability == "unknown"
 
 
-def test_idx31_explicit_null_durability_is_field_level_error():
-    with pytest.raises(ValidationError):
-        MissedOpportunity(
-            symbol="VST", move_pct=12.0, miss_category="theme_blindspot",
-            theme_if_any="nuclear/power", theme_durability=None,
-            lesson="power theme uncovered",
-        )
+def test_idx31_explicit_null_durability_coerces_to_unknown():
+    # audit 2026-12 #6 superseded the field-level rejection: an explicit
+    # null dropped 22 real entries, so it now coerces to the documented
+    # "unknown" value instead of costing the whole missed opportunity.
+    m = MissedOpportunity(
+        symbol="VST", move_pct=12.0, miss_category="theme_blindspot",
+        theme_if_any="nuclear/power", theme_durability=None,
+        lesson="power theme uncovered",
+    )
+    assert m.theme_durability == "unknown"
 
 
 def test_idx31_dead_validator_removed():

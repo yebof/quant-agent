@@ -239,9 +239,11 @@ def _period_performance(
 ) -> dict:
     """Total return, alpha vs SPY, max drawdown, # losing days / # winning days.
 
-    Reads daily_pnl rows in [period_start, period_end]. SPY return computed
-    from market.get_ohlcv("SPY") covering the same span. Alpha = our return
-    − SPY return over the period. All fields None when data is missing.
+    Reads daily_pnl rows in [period_start, period_end]. SPY return is the
+    PRICE return from market.get_unadjusted_closes("SPY") over the same span
+    (falls back to the adjusted market.get_ohlcv closes, labelled in
+    `spy_benchmark`). Alpha = our return − SPY return over the period. All
+    fields None when data is missing.
     """
     try:
         rows = db.get_daily_pnl(limit=250, before_date=(period_end + timedelta(days=1)).isoformat())
@@ -258,6 +260,7 @@ def _period_performance(
             "total_return_pct": None,
             "alpha_vs_spy_pct": None,
             "spy_return_pct": None,
+            "spy_benchmark": None,
             "max_drawdown_pct": None,
             "winning_days": 0,
             "losing_days": 0,
@@ -272,9 +275,31 @@ def _period_performance(
         if start_value > 0 else None
     )
 
-    # SPY baseline (optional).
+    # SPY baseline (optional). PRICE return (audit 2026-12 #23): NAV here is
+    # price-only — Alpaca paper credited 1 of ~15 dividends owed — so the
+    # benchmark uses raw closes from a reporting-only fetch. get_ohlcv's
+    # adjusted (total-return) closes stay the fallback, labelled as such.
     spy_return_pct: float | None = None
+    spy_benchmark: str | None = None
     if market is not None:
+        raw: list = []
+        fetch_raw = getattr(market, "get_unadjusted_closes", None)
+        if callable(fetch_raw):
+            try:
+                raw = fetch_raw("SPY", period_start, period_end)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("period_performance: unadjusted SPY fetch failed: %s", exc)
+                raw = []
+        if isinstance(raw, list) and len(raw) >= 2:
+            try:
+                sc_start = float(raw[0][1])
+                sc_end = float(raw[-1][1])
+                if sc_start > 0:
+                    spy_return_pct = round((sc_end / sc_start - 1) * 100, 2)
+                    spy_benchmark = "price_return"
+            except (TypeError, ValueError, IndexError):
+                spy_return_pct = None
+    if market is not None and spy_return_pct is None:
         try:
             bars = market.get_ohlcv("SPY", lookback_days=max((period_end - period_start).days + 5, 10))
         except Exception as exc:
@@ -292,6 +317,7 @@ def _period_performance(
                     sc_end = float(in_window[-1].close)
                     if sc_start > 0:
                         spy_return_pct = round((sc_end / sc_start - 1) * 100, 2)
+                        spy_benchmark = "total_return_fallback"
                 except (AttributeError, TypeError, ValueError):
                     pass
 
@@ -327,6 +353,9 @@ def _period_performance(
         "total_return_pct": total_return_pct,
         "alpha_vs_spy_pct": alpha,
         "spy_return_pct": spy_return_pct,
+        # "price_return" (raw closes, matches the price-only paper NAV) or
+        # "total_return_fallback" (dividend-adjusted; biased by SPY's yield).
+        "spy_benchmark": spy_benchmark,
         "max_drawdown_pct": max_drawdown_pct,
         "winning_days": winning_days,
         "losing_days": losing_days,

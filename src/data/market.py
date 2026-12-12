@@ -65,6 +65,45 @@ class MarketDataProvider:
             logger.warning("fallback_bars failed for %s: %s", symbol, e)
             return []
 
+    def get_unadjusted_closes(self, symbol: str, start, end) -> list[tuple]:
+        """Raw (NOT dividend-adjusted) daily closes in [start, end] as
+        [(date, close)], oldest first; [] on any failure.
+
+        REPORTING ONLY (audit 2026-12 #23): the paper NAV is a price-only
+        series (Alpaca paper credited 1 of ~15 dividends owed), so a
+        benchmark must be SPY's price return too. get_ohlcv keeps yfinance's
+        adjusted default on purpose — every TA indicator and the ex-dividend
+        stop logic read it — so this is a separate fetch.
+        """
+        import math
+        end_excl = end + timedelta(days=1)   # yfinance `end` is exclusive
+
+        def _download():
+            return yf.download(symbol, start=str(start), end=str(end_excl),
+                               progress=False, auto_adjust=False)
+        try:
+            with ThreadPoolExecutor(max_workers=1) as ex:
+                df = ex.submit(_download).result(timeout=_DOWNLOAD_TIMEOUT_S)
+        except Exception as e:  # noqa: BLE001 — timeout / crash → no benchmark
+            logger.warning("unadjusted close fetch failed for %s: %s", symbol, e)
+            return []
+        if df is None or getattr(df, "empty", True):
+            return []
+        if isinstance(df.columns, pd.MultiIndex):
+            df.columns = df.columns.get_level_values(0)
+        if "Close" not in df.columns:
+            return []
+        out: list[tuple] = []
+        for idx, val in df["Close"].dropna().items():
+            try:
+                v = float(val)
+                d = idx.date() if hasattr(idx, "date") else idx
+            except (TypeError, ValueError):
+                continue
+            if math.isfinite(v) and v > 0 and start <= d <= end:
+                out.append((d, v))
+        return out
+
     def get_ohlcv(self, symbol: str, lookback_days: int = 120) -> list[OHLCV]:
         end = et_today()  # yfinance end (exclusive) — use ET to match US-market sessions
         start = end - timedelta(days=lookback_days)

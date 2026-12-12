@@ -113,6 +113,45 @@ class CashSweeper:
             return 0.0
         return mv if math.isfinite(mv) and mv > 0 else 0.0
 
+    # SGOV's daily drift is ~0.01%; a drop this size on one day is the
+    # monthly ex-dividend gap (~0.3%), not a trading loss.
+    _EX_DIV_DROP_PCT = -0.15
+
+    def note(self, positions) -> str:
+        """One-line rule-managed description for the evening prompt (audit
+        2026-12 #24). The vehicle is ~80% of NAV and hidden from every
+        holdings list, so without this line the evening could not reconcile
+        NAV-level daily P&L (e.g. the 12-01 ex-dividend drop). Never a
+        position row, never an invitation to trade it."""
+        if not self.enabled():
+            return ""
+        _, parked = self.split_positions(positions)
+        mv = self.parked_value(positions)
+        if parked is None or mv <= 0:
+            return (
+                f"Cash sweep ({self.symbol}, rule-managed, counted as cash, NOT yours "
+                "to trade): currently empty."
+            )
+        try:
+            intraday = float(getattr(parked, "unrealized_intraday_pnl", 0.0) or 0.0)
+        except (TypeError, ValueError):
+            intraday = 0.0
+        if not math.isfinite(intraday):
+            intraday = 0.0
+        base = mv - intraday
+        pct = intraday / base * 100 if base > 0 else 0.0
+        line = (
+            f"Cash sweep ({self.symbol}, rule-managed, counted as cash, NOT yours "
+            f"to trade): ${mv:,.0f}; today's P&L ${intraday:+,.2f} ({pct:+.2f}%)"
+        )
+        if pct <= self._EX_DIV_DROP_PCT:
+            line += (
+                " — a drop this size on a T-bill ETF is its monthly ex-dividend "
+                "price gap; the distribution is paid in cash separately, so it is "
+                "not a trading loss"
+            )
+        return line + "."
+
     def reserve_usd(self, total_value: float) -> float:
         cfg = self._cfg
         if cfg is None or not math.isfinite(total_value) or total_value <= 0:

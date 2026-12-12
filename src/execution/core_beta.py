@@ -68,6 +68,15 @@ def _finite_pos(x) -> bool:
     return isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x) and x > 0
 
 
+def _intraday(pos) -> float:
+    """Broker-reported today's P&L of a position (0.0 when absent/invalid)."""
+    try:
+        v = float(getattr(pos, "unrealized_intraday_pnl", 0.0) or 0.0)
+    except (TypeError, ValueError):
+        return 0.0
+    return v if math.isfinite(v) else 0.0
+
+
 class CoreBetaSleeve:
     """Pipeline-owned helper; all broker/DB access goes through `pipeline`."""
 
@@ -127,7 +136,8 @@ class CoreBetaSleeve:
         return (
             f"Core beta sleeve ({self.symbol}, rule-managed): "
             f"{self._pipeline._format_qty(core.qty)} sh ≈ ${mv:,.0f} ({pct:.1f}% of equity), "
-            f"unrealized ${getattr(core, 'unrealized_pnl', 0.0):+,.0f}. Counted as fundable "
+            f"unrealized ${getattr(core, 'unrealized_pnl', 0.0):+,.0f}, "
+            f"today's P&L ${_intraday(core):+,.2f}. Counted as fundable "
             f"cash above; it is auto-sold to fund your single-name BUYs and is NOT "
             f"yours to trade — do not emit {self.symbol} targets or actions."
         )

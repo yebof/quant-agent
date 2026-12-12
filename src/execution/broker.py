@@ -85,6 +85,27 @@ def _from_alpaca_symbol(symbol: str) -> str:
     return symbol.replace(".", "-") if symbol else symbol
 
 
+def _utc_sql_timestamp(value) -> str | None:
+    """Broker timestamp (datetime or ISO string) → naive-UTC
+    'YYYY-MM-DD HH:MM:SS', the format SQLite's datetime('now') writes into
+    trades.timestamp — so fill times sort/compare against it as strings.
+    None on anything unparseable."""
+    from datetime import datetime as _dt, timezone as _tz
+    if value is None or value == "":
+        return None
+    dt = value
+    if isinstance(value, str):
+        try:
+            dt = _dt.fromisoformat(value.strip().replace("Z", "+00:00"))
+        except ValueError:
+            return None
+    if not isinstance(dt, _dt):
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=_tz.utc)
+    return dt.astimezone(_tz.utc).replace(tzinfo=None).strftime("%Y-%m-%d %H:%M:%S")
+
+
 def _quantize_price(price: float | None) -> float | None:
     """Round to Alpaca's minimum tick size: $0.01 for stocks ≥ $1, $0.0001 below.
 
@@ -1100,7 +1121,67 @@ class AlpacaBroker:
             "status": status,
             "filled_qty": filled_qty,
             "filled_avg_price": filled_avg_price,
+            # Broker fill time (naive UTC) — NOT our reconcile time.
+            "filled_at": _utc_sql_timestamp(getattr(order, "filled_at", None)),
         }
+
+    def list_filled_sell_orders(self, after, limit: int = 500) -> list[dict] | None:
+        """Broker-confirmed FILLED sell orders submitted since `after`.
+
+        Feeds the broker_stop_exits ledger (audit 2026-12 #13): stops the
+        broker triggers have no trades row when they were placed outside the
+        ledger (entry protection / restore / reprotect). Nested OTO legs are
+        flattened. Returns [{order_id, symbol, qty, fill_price, filled_at,
+        order_type}], or None when the query FAILED (so the caller can tell
+        "nothing filled" from "couldn't ask"). Read-only.
+        """
+        try:
+            from alpaca.trading.requests import GetOrdersRequest
+
+            orders = self.client.get_orders(
+                filter=GetOrdersRequest(
+                    status=QueryOrderStatus.CLOSED, side=OrderSide.SELL,
+                    after=after, limit=limit, nested=True,
+                )
+            )
+        except Exception as exc:
+            logger.warning("list_filled_sell_orders failed: %s", exc)
+            return None
+
+        def _val(o, attr):
+            v = getattr(o, attr, None)
+            return str(getattr(v, "value", v) or "").lower()
+
+        flat: list = []
+        for o in orders or []:
+            flat.append(o)
+            flat.extend(getattr(o, "legs", None) or [])
+        out: list[dict] = []
+        seen: set[str] = set()
+        for o in flat:
+            if _val(o, "side") != "sell" or _val(o, "status") != "filled":
+                continue
+            oid = str(getattr(o, "id", "") or "")
+            if not oid or oid in seen:
+                continue
+            seen.add(oid)
+            try:
+                qty = float(getattr(o, "filled_qty", 0) or 0)
+                px = float(getattr(o, "filled_avg_price", 0) or 0)
+            except (TypeError, ValueError):
+                continue
+            filled_at = _utc_sql_timestamp(getattr(o, "filled_at", None))
+            if qty <= 0 or px <= 0 or not filled_at:
+                continue
+            out.append({
+                "order_id": oid,
+                "symbol": _from_alpaca_symbol(str(getattr(o, "symbol", "") or "")),
+                "qty": qty,
+                "fill_price": px,
+                "filled_at": filled_at,
+                "order_type": _val(o, "order_type") or _val(o, "type") or None,
+            })
+        return out
 
     def wait_for_order_terminal(
         self,
