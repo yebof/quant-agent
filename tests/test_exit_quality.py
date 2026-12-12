@@ -232,14 +232,17 @@ def test_entry_stop_floor_widens_tight_stop_and_resizes():
 
     submit = pipeline.broker.submit_order.call_args.kwargs
     assert submit["symbol"] == "NVDA"
-    assert submit["stop_loss_price"] == 96.0        # 100 - 1×ATR(=4)
-    # alloc sizing binds here (10% / $100 = 100 sh; risk budget $500/$4 = 125
+    # Limit is padded 0.25% off the last trade (audit 2026-12 #7): 100.25,
+    # and the 1×ATR floor is measured from that executable price.
+    assert submit["limit_price"] == 100.25
+    assert submit["stop_loss_price"] == 96.25       # 100.25 - 1×ATR(=4)
+    # alloc sizing binds here (10% / $100.25 = 99 sh; risk budget $500/$4 = 125
     # doesn't). The floor's effect on qty shows via qty_by_risk when alloc is
     # large; what matters structurally: sizing used the WIDENED distance.
-    assert submit["qty"] == 100
+    assert submit["qty"] == 99
     # write-ahead row carries the widened stop too
     insert = pipeline.db.insert_trade.call_args_list[0].kwargs
-    assert insert["stop_loss"] == 96.0
+    assert insert["stop_loss"] == 96.25
 
 
 def test_entry_stop_floor_leaves_wide_stop_alone():

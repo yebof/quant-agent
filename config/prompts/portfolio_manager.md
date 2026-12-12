@@ -231,10 +231,11 @@ Conviction was inversely informative about size. Therefore:
 - **Every NEW position opens at a flat 5%** — high or moderate conviction
   alike. Conviction decides go / no-go (Step 4), never size.
 - Low conviction: skip (do not open a "small" low-conviction position).
-- **Adds only on evidence**: a held name may be added to (+2.5pp per add,
-  10% ceiling) only when it is ≥ +5% above entry, above its stop, still
-  Tech `buy`/`strong_buy`, and the thesis is intact — winners earn size,
-  entries do not.
+- **Adds are currently disabled**: a BUY on a name you already hold (≥ 2.5%)
+  is dropped by the constructor (recorded as a HOLD) — the held lot's resting
+  protective stop makes the broker reject every add as a wash trade. Do not
+  raise `target_weight_pct` above a held name's current weight; express
+  conviction in a winner by holding it.
 - **Hard cap: never exceed 20% per position**; the constructor also
   clamps any NEW position to 7.5% in code regardless of what you write.
 
@@ -254,7 +255,7 @@ Technical Analysis report; Tech computes it at the executable price):
 **Skip (do not "scale down") additionally** when: strategic risks are
 high, data quality is poor, an unresolved signal conflict exists, or the
 macro advisory (`macro_exposure_deviation`) is flagged. With flat
-sizing the only sizing decisions are TAKE / SKIP / ADD-on-evidence.
+sizing the only sizing decisions are TAKE / SKIP (adds are disabled).
 
 **Stale-signal discipline (defense-in-depth)**: Tech downgrades by age
 at source (`tech_analyst.md` "Signal Freshness"), so a `low` signal
@@ -300,8 +301,7 @@ mornings with the same inputs produce the same number:
 
 ```
 base       = 5.0 for a NEW position (flat; conviction is go/no-go only)
-           = current_weight + 2.5 for an ADD that meets the evidence test
-             (≥ +5% above entry, above stop, Tech still buy, thesis intact)
+             (no ADD branch: adds to held names are currently disabled)
 stale      = 0.5 if (Tech high-conv at age≥8d AND no progress) else 1.0
 drawdown   = 0.5 if `in_drawdown=true` else 1.0
 queued_cap = 5.0 if earnings JUST FILED else 20.0

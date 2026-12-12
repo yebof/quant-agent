@@ -280,9 +280,17 @@ class CoreBetaSleeve:
 
     # ---------- funding (sell sleeve before single-name BUYs) ----------
 
-    def fund_buys(self, ctx, planned_notional: float) -> float:
+    def fund_buys(self, ctx, planned_notional: float, *,
+                  pending_proceeds: float = 0.0) -> float:
         """Sell enough of the sleeve that raw cash covers `planned_notional`
-        (call AFTER the T-bill sweeper's fund_buys). Returns dollars freed."""
+        (call AFTER the T-bill sweeper's fund_buys). Returns dollars freed
+        (actual fill, not order notional).
+
+        ``pending_proceeds`` is the expected cash from a T-bill funding sell
+        that had not converged when the sweeper returned (audit 2026-12 #32:
+        a 38s SGOV fill on 2026-10-15 made this sell 8 SPY for cash SGOV was
+        already paying). It only shrinks the sleeve's funding need — it is
+        never treated as spendable cash."""
         if not self.enabled():
             return 0.0
         if not _finite_pos(planned_notional):
@@ -293,6 +301,17 @@ class CoreBetaSleeve:
         buffer_usd = max(_FUND_BUFFER_MIN_USD, planned_notional * _FUND_BUFFER_FRAC)
         cash = ctx.cash if isinstance(ctx.cash, (int, float)) and math.isfinite(ctx.cash) else 0.0
         needed = planned_notional + buffer_usd - cash
+        try:
+            pending = float(pending_proceeds or 0.0)
+        except (TypeError, ValueError):
+            pending = 0.0
+        if math.isfinite(pending) and pending > 0 and needed > 0:
+            logger.info(
+                "core beta: ~$%.0f of an open T-bill funding sell still pending — "
+                "reducing the sleeve funding need $%.0f → $%.0f",
+                pending, needed, needed - pending,
+            )
+            needed -= pending
         min_order = float(getattr(self._cfg, "min_order_usd", 500.0))
         if needed <= 0:
             return 0.0
@@ -332,9 +351,18 @@ class CoreBetaSleeve:
             ),
             run_id=ctx.run_id, order=order,
         )
-        self._pipeline._finalize_pending_protections([prot], context="CORE BETA")
+        # Converge before cash is re-read (audit 2026-12 #32) — count only the
+        # actual fill; then the (already-waited) finalize bookkeeping.
+        from src.execution.cash_sweep import settle_funding_sell
+        freed, _pending = settle_funding_sell(
+            self._pipeline, order_id=order.get("id"), symbol=core.symbol,
+            qty=qty, est_price=price, limit_price=sell_limit,
+            context="core beta",
+        )
+        self._pipeline._finalize_pending_protections(
+            [prot], context="CORE BETA", wait=False,
+        )
         self._funding_run_id = getattr(ctx, "run_id", None)   # one direction per session
-        freed = qty * price
         self._refresh_ctx(ctx, fallback_cash=cash + freed)
         logger.info(
             "core beta: released ~$%.0f from %s (%s sh) — post-refresh cash=$%.2f",

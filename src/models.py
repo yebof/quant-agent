@@ -198,6 +198,13 @@ class TradeDecision(BaseModel):
     stop_loss: float
     take_profit: float
     reasoning: str
+    # Python-set by PortfolioConstructor for BUYs (never by the LLM): R/R at
+    # the executable entry it priced (live market) vs the Tech Analyst's R/R
+    # at its own entry (the prior close). A 1-2% overnight gap can take a
+    # tight setup from TA 1.56 to 0.85 at the price actually paid (JNJ
+    # 2026-11-16) — the RM sees both numbers (audit 2026-12 #11).
+    rr_executable: float | None = None
+    rr_ta: float | None = None
 
     @field_validator("symbol")
     @classmethod

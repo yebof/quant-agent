@@ -244,6 +244,12 @@ class TradingConfig(BaseModel):
     # the absolute minimum for any indicator).
     lookback_days: int = Field(ge=1)
     schedule: ScheduleConfig
+    # Single-name BUY limit = max(entry, last trade) × (1 + pad), as a
+    # FRACTION (0.0025 = 0.25%). Unpadded limits at the last trade sat a few
+    # bps under the ask at the open and 42% of approved entries were
+    # cancelled unfilled by the 15s protection wait (audit 2026-12 #7). The
+    # 5% deviation guard still applies to the padded price.
+    entry_limit_pad: float = Field(default=0.0025, ge=0, le=0.01)
 
 
 class StorageConfig(BaseModel):

@@ -61,6 +61,24 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+# Single-name BUY entry pad default (fraction) — see TradingConfig.entry_limit_pad.
+_DEFAULT_ENTRY_LIMIT_PAD = 0.0025
+# Code-level R/R sanity floor at the executable price — below the RM prompt's
+# 1.5 because the RM may go under 1.5 for a named catalyst, which code can't
+# judge; nothing below 1.2 is a trade anyone approved on purpose.
+_MIN_EXECUTABLE_RR = 1.2
+
+
+def _entry_limit_pad(pipeline) -> float:
+    """Configured entry pad (fraction); default when absent / mocked."""
+    import math as _math
+    trading = getattr(getattr(pipeline, "config", None), "trading", None)
+    pad = getattr(trading, "entry_limit_pad", None)
+    if (isinstance(pad, bool) or not isinstance(pad, (int, float))
+            or not _math.isfinite(pad) or pad < 0 or pad > 0.01):
+        return _DEFAULT_ENTRY_LIMIT_PAD
+    return float(pad)
+
 
 def _apply_scale_all_buys(decisions, verdict) -> tuple[list, float]:
     """Apply RiskVerdict.scale_all_buys to BUY decisions.
@@ -1013,8 +1031,16 @@ class ExecutionStage:
                     for d in buy_decisions
                     if d.allocation_pct > 0
                 )
+                # A T-bill funding sell still working after its wait will
+                # deliver its cash — don't sell the sleeve for the same
+                # dollars (audit 2026-12 #32). Not spendable cash, only a
+                # reduction of the sleeve's funding need.
+                sweep_pending = (getattr(sweeper, "last_funding_pending", 0.0)
+                                 if sweeper is not None else 0.0)
                 try:
-                    freed_core = core.fund_buys(ctx, planned_notional)
+                    freed_core = core.fund_buys(
+                        ctx, planned_notional, pending_proceeds=sweep_pending,
+                    )
                 except Exception as e:  # noqa: BLE001
                     logger.warning("core beta: fund_buys failed (BUYs will use "
                                    "raw cash only): %s", e)
@@ -1050,12 +1076,10 @@ class ExecutionStage:
 
                 limit_price = None
                 sizing_price = None
-                if decision.entry_price > 0:
-                    limit_price = decision.entry_price
 
                 if market_price and market_price > 0:
-                    if limit_price is not None:
-                        deviation = abs(limit_price - market_price) / market_price
+                    if decision.entry_price > 0:
+                        deviation = abs(decision.entry_price - market_price) / market_price
                         if deviation > 0.05:
                             # Previously fell back to market order here — that
                             # silently absorbed up to 10% slippage against the
@@ -1071,15 +1095,32 @@ class ExecutionStage:
                                 deviation * 100, market_price,
                             )
                             continue
-                        elif limit_price < market_price:
+                        if decision.entry_price < market_price:
                             logger.info(
                                 "Adjusting limit price for %s: $%.2f → $%.2f (raised to market)",
-                                decision.symbol, limit_price, market_price,
+                                decision.symbol, decision.entry_price, market_price,
                             )
-                            limit_price = market_price
-                            sizing_price = market_price
-                        else:
-                            sizing_price = max(market_price, limit_price)
+                        # audit 2026-12 #7: pad the limit off the LAST TRADE
+                        # (never the IEX ask — its spreads are often several %
+                        # wide). An unpadded limit at the last trade sat a few
+                        # bps under the ask at the open, so 42% of approved
+                        # entries were cancelled unfilled by the 15s
+                        # protection wait. Size from — and gate R/R on — the
+                        # padded price: it is the most this BUY can pay.
+                        from src.execution.broker import _quantize_price
+                        pad = _entry_limit_pad(pipeline)
+                        base_price = max(decision.entry_price, market_price)
+                        limit_price = _quantize_price(base_price * (1 + pad))
+                        padded_dev = (limit_price - market_price) / market_price
+                        if padded_dev > 0.05:
+                            logger.warning(
+                                "BUY %s skipped: padded limit $%.2f is %.1f%% "
+                                "above market $%.2f (threshold 5%%).",
+                                decision.symbol, limit_price,
+                                padded_dev * 100, market_price,
+                            )
+                            continue
+                        sizing_price = limit_price
                     else:
                         sizing_price = market_price
                 else:
@@ -1122,32 +1163,39 @@ class ExecutionStage:
                         logger.warning("ATR stop floor skipped for %s: %s",
                                        decision.symbol, e)
 
-                # R/R re-check whenever EXECUTION changed the geometry the RM
-                # audited — either the stop was ATR-widened OR the limit was
-                # raised to market (audit round 2: the raise-to-market path
-                # GROWS the stop distance, dodging the ATR gate, yet shrinks
-                # reward against the unchanged target — the one case the old
-                # nested check could never see). If the honest geometry
-                # collapses below a sane floor, the setup RM approved never
-                # existed — skip rather than execute a trade nobody reviewed.
-                geometry_changed = (
-                    stop_price != decision.stop_loss
-                    or (decision.entry_price > 0 and sizing_price > decision.entry_price)
-                )
-                if (geometry_changed and decision.take_profit > 0
-                        and stop_price > 0 and sizing_price > stop_price):
+                # R/R at the EXECUTABLE price, always (audit 2026-12 #11).
+                # The constructor prices at the live market but keeps TA's
+                # stop/target (computed at the prior close), so a 1-2%
+                # overnight gap compresses reward on tight setups (JNJ
+                # 2026-11-16: TA 1.56 → 0.85 at the price paid). The old
+                # check ran only when execution moved the geometry, so whether
+                # a sub-1.0 entry went through depended on a cents-level tick
+                # between the constructor and here. Gate on the padded limit
+                # (what this BUY may pay) and the ATR-widened stop. Never
+                # "repair" R/R by moving the stop or target.
+                if (decision.take_profit > 0 and stop_price > 0
+                        and sizing_price > stop_price):
                     reward = decision.take_profit - sizing_price
                     risk = sizing_price - stop_price
-                    if risk > 0 and reward / risk < 1.2:
+                    rr_exec = reward / risk
+                    rr_ta = getattr(decision, "rr_ta", None)
+                    rr_ta_str = (f"{rr_ta:.2f}" if isinstance(rr_ta, (int, float))
+                                 and not isinstance(rr_ta, bool) else "n/a")
+                    if rr_exec < _MIN_EXECUTABLE_RR:
                         logger.warning(
-                            "BUY %s skipped: executed geometry makes R/R %.2f "
-                            "(<1.2) — RM approved entry $%.2f / stop $%.2f, "
-                            "execution moved it to $%.2f / $%.2f.",
-                            decision.symbol, reward / risk,
-                            decision.entry_price, decision.stop_loss,
-                            sizing_price, stop_price,
+                            "BUY %s skipped: R/R at executable price is %.2f "
+                            "(<%.1f; TA R/R %s) — entry $%.2f / stop $%.2f / "
+                            "target $%.2f (RM-approved entry $%.2f / stop $%.2f).",
+                            decision.symbol, rr_exec, _MIN_EXECUTABLE_RR,
+                            rr_ta_str, sizing_price, stop_price,
+                            decision.take_profit, decision.entry_price,
+                            decision.stop_loss,
                         )
                         continue
+                    logger.info(
+                        "BUY %s: R/R %.2f at executable $%.2f (TA R/R %s)",
+                        decision.symbol, rr_exec, sizing_price, rr_ta_str,
+                    )
 
                 qty_by_alloc = int((total_value * decision.allocation_pct / 100) / sizing_price)
                 qty_by_risk = None

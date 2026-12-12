@@ -1048,7 +1048,10 @@ class TradingPipeline:
         ``None`` when the symbol must be skipped — stop-clear failed, the
         submit raised, or the broker rejected. In every skip case the
         protective stops are already restored (or were never cancelled), so
-        the caller just ``continue``s with no naked-position window.
+        the caller just ``continue``s with no naked-position window — except
+        when the stop cancels did not settle within the wait (or the in-line
+        restore failed): then the write-ahead row is left for the next
+        session's drain, which restores coverage once the broker converges.
 
         The caller owns qty/price selection, ``insert_trade``, the orders list,
         and any accounting (projected_proceeds, sell_order_ids); this owns the
@@ -1085,6 +1088,36 @@ class TradingPipeline:
                 "reject the SELL on held_for_orders)", label, symbol,
             )
             return None
+        # audit 2026-12 (#1): Alpaca settles a stop cancel asynchronously
+        # (1-11s at the open) and keeps the shares held_for_orders until it
+        # does — 5 of 20 morning protected SELLs were rejected 40310000 ~0.5s
+        # after the cancel, and the in-line restore failed the same way. Wait
+        # for the cancels to settle BEFORE the live-qty re-read (a
+        # pending_cancel stop can still trigger, so the re-read below is only
+        # trustworthy once they are terminal). On timeout: do not submit, do
+        # not restore in-line (it would hit the same hold) — the write-ahead
+        # row stays and the next session's drain restores coverage once the
+        # broker has converged.
+        if stop_specs:
+            settled, stop_specs = self._settle_stop_cancels(
+                symbol, stop_specs, wal_row_id,
+            )
+            if not settled:
+                if wal_row_id is None:
+                    # The write-ahead insert failed earlier — retry it so the
+                    # drain has a recovery intent (sentinel row → restore
+                    # from the live position once the broker converges).
+                    wal_row_id = self._write_ahead_protection_restore(
+                        symbol, position_qty_before_sell, stop_specs,
+                    )
+                logger.error(
+                    "%s: NOT submitting %s — cancelled protective stop(s) are "
+                    "still pending_cancel after the settle wait (the SELL would "
+                    "be rejected on held_for_orders). WAL row %s left in place: "
+                    "the next session's drain restores coverage.",
+                    label, symbol, wal_row_id,
+                )
+                return None
         # 2026-09-22 review (CCJ 2026-09-01): the caller's qty comes from a
         # position snapshot taken at session start. Between that snapshot
         # and this point a GTC stop can fill — 39 of CCJ's 56 shares had
@@ -1150,15 +1183,17 @@ class TradingPipeline:
             # restored; the others rode naked until drain).
             logger.error("%s: submit failed for %s: %s", label, symbol, exc)
             if stop_specs:
-                self.broker._restore_stop_orders(
-                    symbol, stop_specs, check_idempotency=False,
+                self._restore_stops_after_failed_sell(
+                    symbol, stop_specs, wal_row_id, label,
+                    position_qty_before_sell=position_qty_before_sell,
                 )
             return None
         if not self._order_accepted(order, symbol, "sell"):
             # Broker rejected — restore the stops we just cancelled.
             if stop_specs:
-                self.broker._restore_stop_orders(
-                    symbol, stop_specs, check_idempotency=False,
+                self._restore_stops_after_failed_sell(
+                    symbol, stop_specs, wal_row_id, label,
+                    position_qty_before_sell=position_qty_before_sell,
                 )
             return None
         # audit F5: tag the order dict so the notifier's intervention banner +
@@ -1174,6 +1209,143 @@ class TradingPipeline:
             "specs": stop_specs, "wal_row_id": wal_row_id,
         }
         return order, prot
+
+    # Cancel-settle ceiling for protected SELLs: the slowest observed Alpaca
+    # cancel at the open took 11.2s (GME 2026-10-06), so 5s would not do.
+    _STOP_CANCEL_SETTLE_TIMEOUT_S = 15.0
+
+    def _settle_stop_cancels(
+        self,
+        symbol: str,
+        stop_specs: list[dict],
+        wal_row_id: int | None,
+        *,
+        adjust: bool = True,
+    ) -> tuple[bool, list[dict]]:
+        """Block until the just-cancelled protective stops are terminal.
+
+        Returns ``(settled, specs)``. ``specs`` is ``stop_specs`` with any
+        shares a stop SOLD while pending_cancel removed (a fully filled stop
+        is dropped, a partly filled one shrinks) — restoring those would
+        over-protect a position that no longer holds them. The WAL row is
+        re-written to match (best-effort; the drain also collapses to the
+        live position). ``settled=False`` on timeout or an unexpected error:
+        the caller must not submit.
+        """
+        waiter = getattr(self.broker, "wait_for_cancels_settled", None)
+        if not callable(waiter):
+            return True, stop_specs
+        ids = [str(s.get("id")) for s in stop_specs if s.get("id")]
+        if not ids:
+            return True, stop_specs
+        try:
+            result = waiter(
+                symbol, ids, timeout_seconds=self._STOP_CANCEL_SETTLE_TIMEOUT_S,
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.error(
+                "cancel-settle wait raised for %s: %s — treating as unsettled",
+                symbol, exc,
+            )
+            return False, stop_specs
+        if not (isinstance(result, tuple) and len(result) == 2):
+            # Fully-mocked broker seam (tests) — nothing to wait on.
+            return True, stop_specs
+        settled, outcomes = result
+        if not settled:
+            return False, stop_specs
+        if not adjust:
+            return True, stop_specs
+        outcomes = outcomes if isinstance(outcomes, dict) else {}
+        adjusted: list[dict] = []
+        changed = False
+        for spec in stop_specs:
+            out = outcomes.get(str(spec.get("id"))) or {}
+            try:
+                filled = float(out.get("filled_qty") or 0)
+            except (TypeError, ValueError):
+                filled = 0.0
+            if filled <= 0:
+                adjusted.append(spec)
+                continue
+            changed = True
+            remaining = float(spec.get("qty", 0) or 0) - filled
+            logger.warning(
+                "%s protective stop %s FILLED %s share(s) while pending_cancel "
+                "(status=%s) — dropping them from the restore specs",
+                symbol, spec.get("id"), self._format_qty(filled),
+                out.get("status"),
+            )
+            if remaining > 1e-9:
+                adjusted.append({**spec, "qty": remaining})
+        if changed and wal_row_id is not None:
+            import json as _json
+            try:
+                self.db.update_pending_protection_restore_specs(
+                    wal_row_id, _json.dumps(adjusted),
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "WAL: failed to narrow row %d specs for %s after a stop "
+                    "fill: %s (drain collapses to the live position)",
+                    wal_row_id, symbol, exc,
+                )
+        return True, adjusted
+
+    def _restore_stops_after_failed_sell(
+        self,
+        symbol: str,
+        stop_specs: list[dict],
+        wal_row_id: int | None,
+        label: str,
+        *,
+        position_qty_before_sell: float | None = None,
+    ) -> None:
+        """In-line restore when the protected SELL never reached the broker
+        (submit raised / rejected). Waits for the cancels to settle first —
+        restoring while a cancel is still pending is rejected on the same
+        held_for_orders hold. The write-ahead row is never discharged here:
+        on success the drain no-ops it idempotently, on any failure it is the
+        recovery path (re-written here if the original insert had failed)."""
+        def _ensure_wal() -> None:
+            if wal_row_id is None and position_qty_before_sell is not None:
+                self._write_ahead_protection_restore(
+                    symbol, position_qty_before_sell, stop_specs,
+                )
+        # adjust=False: stop_specs were already narrowed by the pre-submit
+        # settle; re-applying the fill outcomes would subtract them twice.
+        settled, _ = self._settle_stop_cancels(
+            symbol, stop_specs, None, adjust=False,
+        )
+        if not settled:
+            logger.error(
+                "%s: %s stop cancel(s) still unsettled after the failed SELL — "
+                "not restoring in-line; WAL row %s drives the restore next "
+                "session", label, symbol, wal_row_id,
+            )
+            _ensure_wal()
+            return
+        try:
+            result = self.broker._restore_stop_orders(
+                symbol, stop_specs, check_idempotency=False,
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.error(
+                "%s: in-line stop restore raised for %s: %s — WAL row %s "
+                "drives the restore next session", label, symbol, exc, wal_row_id,
+            )
+            _ensure_wal()
+            return
+        failed = None
+        if isinstance(result, tuple) and len(result) == 2:
+            failed = result[1]
+        if failed:
+            logger.error(
+                "%s: in-line stop restore for %s left %d spec(s) unplaced — "
+                "WAL row %s drives the restore next session",
+                label, symbol, len(failed), wal_row_id,
+            )
+            _ensure_wal()
 
     def _finalize_pending_protections(
         self,

@@ -52,6 +52,12 @@ def _mock_stage_seam(pipeline, *, specs=(), ok=True, wal_row_id=None):
     pipeline._finalize_pending_protections = _types.MethodType(
         _TP._finalize_pending_protections, pipeline,
     )
+    pipeline._settle_stop_cancels = _types.MethodType(
+        _TP._settle_stop_cancels, pipeline,
+    )
+    pipeline._restore_stops_after_failed_sell = _types.MethodType(
+        _TP._restore_stops_after_failed_sell, pipeline,
+    )
 
 
 def test_stage_classes_take_pipeline_reference():
@@ -469,7 +475,7 @@ def test_execution_stage_allows_buys_when_daily_loss_not_breached_after_refresh(
         decisions=[
             TradeDecision(
                 action="BUY", symbol="SPY", allocation_pct=10,
-                entry_price=99.0, stop_loss=92.0, take_profit=110.0,
+                entry_price=99.0, stop_loss=92.0, take_profit=115.0,
                 reasoning="normal dip buy",
             ),
         ],

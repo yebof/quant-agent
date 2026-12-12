@@ -53,8 +53,18 @@ class ConstructorConfig:
     # A holding below this weight is "effectively new" for the cap above (a
     # 0.2% residual sliver must not unlock a 15% entry). Half the flat 5%.
     new_position_floor_pct: float = 2.5
-    # Adds to a held name: at most this many pp per session and never above
-    # max_add_ceiling_pct via adds (prompt: +2.5pp per add, 10% ceiling).
+    # Adds to a held name are DISABLED (audit 2026-12 #5): since 2026-07-16
+    # every held lot carries a resting GTC sell stop-limit, and Alpaca rejects
+    # any BUY limit at/above a resting sell limit on the same symbol as a
+    # potential wash trade (40310000) — 27 of 27 adds since then were
+    # rejected, none ever filled. A BUY on a symbol held at
+    # >= new_position_floor_pct is dropped here (the PM's intent is kept as a
+    # HOLD audit row). Re-enable only together with a stop-aware add path
+    # (cancel stops → add → restore/re-protect, full SELL-side discipline).
+    adds_enabled: bool = False
+    # INACTIVE while adds_enabled is False — kept for the stop-aware add
+    # path: at most this many pp per session and never above
+    # max_add_ceiling_pct via adds.
     max_add_step_pct: float = 2.5
     max_add_ceiling_pct: float = 10.0
 
@@ -246,6 +256,15 @@ class PortfolioConstructor:
         total_value: float,
         market_price: float | None,
     ) -> TradeDecision | None:
+        if (current_pct >= self.cfg.new_position_floor_pct
+                and not self.cfg.adds_enabled):
+            # audit 2026-12 #5: see ConstructorConfig.adds_enabled.
+            logger.warning(
+                "Constructor: %s add dropped (held %.2f%%, target %.1f%%) — add "
+                "path disabled: resting protective stop makes Alpaca reject as "
+                "wash trade", target.symbol, current_pct, target_pct,
+            )
+            return None
         # Resolve entry price — prefer live market, fall back to TA's call,
         # last-resort reject.
         entry_price = 0.0
@@ -366,6 +385,21 @@ class PortfolioConstructor:
         if target.catalyst:
             reasoning += f" (catalyst: {target.catalyst})"
 
+        # audit 2026-12 #11: R/R at the price this BUY will actually be
+        # executed at (live market), not TA's R/R at the prior close — the
+        # stop and target are TA's, so an overnight gap silently compresses
+        # reward. Shown to the RM next to TA's number; ExecutionStage gates on
+        # it (code floor) at the final limit price. Never "repaired" by moving
+        # the stop/target.
+        rr_executable = None
+        if take_profit > entry_price > stop_loss:
+            rr_executable = round(
+                (take_profit - entry_price) / (entry_price - stop_loss), 2,
+            )
+        rr_ta = getattr(analysis, "risk_reward", None) if analysis else None
+        if not isinstance(rr_ta, (int, float)) or isinstance(rr_ta, bool):
+            rr_ta = None
+
         return TradeDecision(
             action="BUY",
             symbol=target.symbol,
@@ -374,6 +408,8 @@ class PortfolioConstructor:
             stop_loss=stop_loss,   # already rounded + validated above
             take_profit=take_profit,
             reasoning=reasoning[:500],
+            rr_executable=rr_executable,
+            rr_ta=rr_ta,
         )
 
     def _resolve_stop(
