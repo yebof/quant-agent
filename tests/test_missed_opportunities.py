@@ -48,6 +48,7 @@ def _pipeline_with(
     news_dir_path: Path | None = None,
     earnings_manifest: dict | None = None,
     macro_state: dict | None = None,
+    volumes_by_symbol: dict[str, float] | None = None,
 ):
     """Construct a skeleton TradingPipeline with just the dependencies
     _build_missed_opportunities_digest touches. All other TradingPipeline
@@ -69,7 +70,10 @@ def _pipeline_with(
         closes = (market_closes_by_symbol or {}).get(symbol)
         if not closes:
             return []
-        return _mk_ohlcv([(symbol, c) for c in closes])
+        return _mk_ohlcv(
+            [(symbol, c) for c in closes],
+            volume=(volumes_by_symbol or {}).get(symbol, 0),
+        )
     p.market.get_ohlcv.side_effect = _ohlcv
 
     # DB — only the two calls made by missed_ops helpers.
@@ -129,6 +133,9 @@ def test_digest_merges_universe_and_top_movers_with_source_tags(_sec):
             "B": [50, 55, 57, 59, 60, 62],         # +24%
             "Z": [80, 84, 88, 90, 93, 96],         # +20%
         },
+        # Z needs a computable, liquid 20d $vol (~$9M/day) — a top mover
+        # with no volume data is now treated as thin and dropped.
+        volumes_by_symbol={"Z": 100_000},
     )
     out = p._build_missed_opportunities_digest(
         lookback_days=5, move_threshold_pct=8.0,
@@ -1701,3 +1708,34 @@ def test_evening_prompt_tags_low_quality_top_movers():
     )
     assert "weak" in msg  # volume_confirmation_ratio < 1.5
     assert "single-day gap" in msg  # concentration >= 70
+
+
+@patch("src.execution.broker._get_sector", return_value="Technology")
+def test_digest_drops_top_mover_with_uncomputable_dollar_volume(_sec):
+    """2026-12 audit: warrants / rights / fresh listings have < 5 bars with
+    positive close×volume, so avg_dvol_m is None and the $5M floor used to
+    be skipped — all 11 junk rows that reached the evening prompt came in
+    this way. A top-mover-only symbol with no computable $vol is thin;
+    a universe symbol with the same bars is still kept."""
+    p = _pipeline_with(
+        universe=["A"],
+        top_movers=[{"symbol": "RVSN", "percent_change": 40.0, "price": 2.0}],
+        market_closes_by_symbol={
+            "A": [100, 105, 108, 110, 113, 118],      # universe, no volume
+            "RVSN": [1.0, 1.2, 1.4, 1.5, 1.7, 2.0],   # top mover, no volume
+        },
+    )
+    out = p._build_missed_opportunities_digest(
+        lookback_days=5, move_threshold_pct=8.0,
+    )
+    syms = {s.symbol for s in out}
+    assert "A" in syms
+    assert "RVSN" not in syms
+
+
+def test_digest_passes_universe_as_top_mover_keep_list():
+    """The broker's junk filter must never drop a universe symbol."""
+    p = _pipeline_with(universe=["NVDA", "BRK-B"])
+    p._build_missed_opportunities_digest(lookback_days=5, move_threshold_pct=8.0)
+    kwargs = p.broker.get_top_movers.call_args.kwargs
+    assert set(kwargs["keep_symbols"]) == {"NVDA", "BRK-B"}

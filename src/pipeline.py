@@ -4228,7 +4228,9 @@ class TradingPipeline:
         universe = list(getattr(self.config.trading, "universe", []) or [])
         universe_set = {s.upper() for s in universe if s}
         try:
-            top_movers = self.broker.get_top_movers(n=top_movers_count) or []
+            top_movers = self.broker.get_top_movers(
+                n=top_movers_count, keep_symbols=universe,
+            ) or []
         except Exception as exc:
             logger.warning("missed_ops: get_top_movers failed: %s", exc)
             top_movers = []
@@ -4300,12 +4302,18 @@ class TradingPipeline:
 
             # Liquidity pre-filter: thin TOP-MOVER-only symbols drop out here.
             # Universe symbols bypass — they're already curated for quality.
-            if (source == "top_mover"
-                    and avg_dvol_m is not None
-                    and avg_dvol_m < min_top_mover_dollar_volume_m):
+            # An UNcomputable 20d $vol (< 5 bars with positive close×volume:
+            # new listings, warrants, rights) counts as thin — all 11 junk
+            # rows that reached the evening prompt Sep-Dec 2026 came through
+            # this None bypass.
+            if source == "top_mover" and (
+                avg_dvol_m is None or avg_dvol_m < min_top_mover_dollar_volume_m
+            ):
                 logger.debug(
-                    "missed_ops: dropping thin top-mover %s (avg $vol %.1fM < %.1fM)",
-                    sym, avg_dvol_m, min_top_mover_dollar_volume_m,
+                    "missed_ops: dropping thin top-mover %s (avg $vol %s < %.1fM)",
+                    sym,
+                    "n/a" if avg_dvol_m is None else f"{avg_dvol_m:.1f}M",
+                    min_top_mover_dollar_volume_m,
                 )
                 continue
 
