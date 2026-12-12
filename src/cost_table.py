@@ -45,6 +45,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import tempfile
 import time
 from pathlib import Path
 
@@ -227,20 +228,46 @@ def _fetch_litellm_dataset() -> dict | None:
         logger.warning("pricing fetch from LiteLLM failed: %s", exc)
         return None
     try:
-        _CACHE_PATH.parent.mkdir(parents=True, exist_ok=True)
-        # Atomic write: dump to .tmp first, then rename. Prevents a
-        # process-kill mid-write from leaving the cache file half-
-        # serialised (next process would try to JSON-parse garbage,
-        # log a warning, and fall through to network fetch — not
-        # broken, just noisy). os.replace is atomic on POSIX +
-        # within the same filesystem (which we always are here since
-        # tmp + target are in the same data/ dir).
-        tmp_path = _CACHE_PATH.with_suffix(_CACHE_PATH.suffix + ".tmp")
-        tmp_path.write_text(json.dumps(data))
-        os.replace(str(tmp_path), str(_CACHE_PATH))
+        _write_cache_atomic(data)
     except Exception as exc:
         logger.warning("pricing cache write failed: %s", exc)
     return data
+
+
+def _write_cache_atomic(data: dict) -> None:
+    """Atomically replace the pricing cache with ``data``.
+
+    Dump to a tmp file in the cache's own directory, then os.replace —
+    a process-kill mid-write can never leave a half-serialised cache
+    (os.replace is atomic on POSIX within one filesystem).
+
+    The tmp name is UNIQUE per writer (NamedTemporaryFile). It used to be a
+    fixed ``pricing_cache.json.tmp``: at the 09:30 ET tick morning and
+    intra_check start in the same second, both find a just-expired cache,
+    and the first os.replace moved the second process's tmp out from under
+    it (ENOENT, seen 2026-08-05 / 10-22 / 12-04). The tmp file is removed
+    on any failure so nothing lingers in data/.
+    """
+    _CACHE_PATH.parent.mkdir(parents=True, exist_ok=True)
+    tmp = tempfile.NamedTemporaryFile(
+        "w",
+        dir=str(_CACHE_PATH.parent),
+        prefix=_CACHE_PATH.name + ".",
+        suffix=".tmp",
+        delete=False,
+        encoding="utf-8",
+    )
+    tmp_name = tmp.name
+    try:
+        with tmp:
+            json.dump(data, tmp)
+        os.replace(tmp_name, str(_CACHE_PATH))
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
 
 
 def refresh_pricing(force: bool = False) -> bool:

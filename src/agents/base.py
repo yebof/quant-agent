@@ -1,3 +1,4 @@
+import hashlib
 import json
 import logging
 import os
@@ -367,6 +368,11 @@ def _is_retryable(exc: Exception) -> bool:
     return True
 
 
+def _short_digest(text: str) -> str:
+    """sha1[:12] of ``text`` — a log-line pointer to the agent_logs row."""
+    return hashlib.sha1(text.encode("utf-8", errors="replace")).hexdigest()[:12]
+
+
 @dataclass
 class AgentResult:
     raw_text: str
@@ -613,7 +619,15 @@ class BaseAgent(ABC):
         (see src/replay.py / scripts/replay_decision.py). `run()` = build +
         `_execute`; behavior is identical to the pre-extraction loop."""
         logger.info("Agent %s running with model %s", self.name, self.model)
-        logger.info("Agent %s input:\n%s", self.name, user_message)
+        # Full prompt only at DEBUG (2026-12-13 audit #25): the INFO dumps were
+        # ~88% of journal volume and duplicate agent_logs.input_message. The
+        # INFO line keeps length + a sha1 prefix so a log line can still be
+        # matched against the stored row.
+        logger.info(
+            "Agent %s input: %d chars sha1=%s",
+            self.name, len(user_message), _short_digest(user_message),
+        )
+        logger.debug("Agent %s input:\n%s", self.name, user_message)
 
         max_retries = _max_retries()
         deadline_s = _retry_deadline_s()
@@ -685,6 +699,16 @@ class BaseAgent(ABC):
             if self._fallback_model and self._fallback_api_key:
                 failover = self._try_failover(user_message, primary_error)
             if failover is None:
+                # agent_logs is only written on success, so this is the one
+                # place a fully failed call leaves a trace of WHAT was sent
+                # (the full text is at DEBUG; the agent rebuilds the same
+                # input from the same run's context).
+                logger.warning(
+                    "Agent %s FAILED after retries + failover — input was %d chars "
+                    "sha1=%s (full prompt logged at DEBUG only): %s",
+                    self.name, len(user_message), _short_digest(user_message),
+                    primary_error,
+                )
                 raise primary_error
             raw_text, input_tokens, output_tokens, finish_reason = failover
             actual_model = self._fallback_model
@@ -728,7 +752,11 @@ class BaseAgent(ABC):
             self.name, input_tokens, output_tokens, tokens,
             fmt_cost(cost), actual_model,
         )
-        logger.info("Agent %s output:\n%s", self.name, raw_text)
+        logger.info(
+            "Agent %s output: %d chars sha1=%s",
+            self.name, len(raw_text or ""), _short_digest(raw_text or ""),
+        )
+        logger.debug("Agent %s output:\n%s", self.name, raw_text)
         return AgentResult(
             raw_text=raw_text,
             tokens_used=tokens,
