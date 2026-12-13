@@ -25,6 +25,11 @@ def _atomic_write(path: Path, data: str) -> None:
     os.replace(str(tmp), str(path))
 
 
+def _is_valid_symbol(sym) -> bool:
+    """A ticker-shaped key: non-empty str without ``_``."""
+    return isinstance(sym, str) and bool(sym.strip()) and "_" not in sym
+
+
 class TechStore:
     def __init__(self, data_dir: str = "data/tech"):
         self.data_dir = Path(data_dir)
@@ -59,11 +64,26 @@ class TechStore:
           per day, trimmed to last 14. Enables PM to see signal trajectory.
         Symbols absent from today's batch are left untouched (they may reappear
         on a later day when they re-enter the pre-filter).
+
+        Phantom LLM keys (``AAPL_CORRECTION``, ``ZS_FINAL``, ``AAPL_REDO`` —
+        2026-06/07) are never written, and any already on disk are pruned:
+        a real ticker never contains ``_`` (class shares use ``-``/``.``).
+        tech_analyst drops unsubmitted symbols upstream since audit round 2;
+        this is the store-side belt so old junk stops riding along forever.
         """
         today = str(et_today())
         prior = self.load()
+        junk = [k for k in prior if not _is_valid_symbol(k)]
+        for k in junk:
+            prior.pop(k, None)
+        if junk:
+            logger.warning("TechStore: pruned %d phantom symbol key(s): %s",
+                           len(junk), sorted(junk))
         for a in new_analyses:
             sym = a.symbol
+            if not _is_valid_symbol(sym):
+                logger.warning("TechStore: skipping phantom symbol %r", sym)
+                continue
             prior_entry = prior.get(sym, {}) or {}
             if prior_entry.get("rating") == a.rating:
                 first_seen = prior_entry.get("first_seen_date", today)

@@ -62,12 +62,89 @@ _FUND_BUFFER_MIN_USD = 50.0
 _BUY_LIMIT_PAD = 1.001
 _SELL_LIMIT_PAD = 0.999
 
+# Funding-sell convergence wait. The vehicles' marketable limits fill in
+# ≤11s historically, but one SGOV sell took 38s (2026-10-15) — past the
+# generic 15s wait — and the BUY phase then read cash without its proceeds,
+# so core_beta sold SPY to cover what SGOV was already paying for.
+FUNDING_SELL_WAIT_S = 45.0
+_SETTLED_ORDER_STATES = frozenset({
+    "filled", "canceled", "cancelled", "expired", "rejected",
+    "done_for_day", "replaced", "stopped", "suspended",
+})
+
+
+def settle_funding_sell(
+    pipeline, *, order_id, symbol: str, qty: float, est_price: float,
+    limit_price: float, context: str,
+) -> tuple[float, float]:
+    """Wait for a vehicle funding SELL to converge; return
+    ``(freed, pending_proceeds)``.
+
+    ``freed`` is the ACTUAL cash released (filled_qty × filled_avg_price),
+    not the order's notional. ``pending_proceeds`` is the expected proceeds
+    of the still-open remainder (at the limit, a sell's floor) when the
+    order is not yet terminal — callers may use it only to shrink a
+    DOWNSTREAM funding need (never as spendable cash: if the open sell were
+    later cancelled, BUYs sized on it would overdraw, breaking
+    allow_margin=false). When the broker can't say what happened (fill info
+    unavailable) this falls back to the pre-fix ``qty × est_price``
+    estimate so behaviour is never worse than before.
+    """
+    broker = pipeline.broker
+    status = None
+    try:
+        status = broker.wait_for_order_terminal(
+            order_id, timeout_seconds=FUNDING_SELL_WAIT_S,
+        )
+    except Exception as e:  # noqa: BLE001
+        logger.warning("%s: wait for funding sell %s on %s failed: %s",
+                       context, order_id, symbol, e)
+    try:
+        info = broker.get_order_fill_info(order_id)
+    except Exception as e:  # noqa: BLE001
+        logger.warning("%s: fill info for funding sell %s on %s failed: %s",
+                       context, order_id, symbol, e)
+        info = None
+    if not isinstance(info, dict) or str(info.get("status") or "") == "invalid_id":
+        if isinstance(status, str) and status and status.lower() not in _SETTLED_ORDER_STATES:
+            # Known still-working, fill unknown → nothing confirmed freed.
+            return 0.0, max(0.0, qty * limit_price)
+        return qty * est_price, 0.0
+    try:
+        filled_qty = float(info.get("filled_qty") or 0)
+    except (TypeError, ValueError):
+        filled_qty = 0.0
+    try:
+        avg = float(info.get("filled_avg_price") or 0)
+    except (TypeError, ValueError):
+        avg = 0.0
+    if not (math.isfinite(avg) and avg > 0):
+        avg = est_price
+    filled_qty = max(0.0, min(filled_qty, qty)) if math.isfinite(filled_qty) else 0.0
+    freed = filled_qty * avg
+    final_status = str(info.get("status") or status or "").lower()
+    pending = 0.0
+    if final_status not in _SETTLED_ORDER_STATES:
+        pending = max(0.0, (qty - filled_qty) * limit_price)
+        logger.warning(
+            "%s: funding sell %s on %s not terminal after %.0fs (status=%s, "
+            "filled %s/%s) — counting only the filled $%.0f; ~$%.0f still pending",
+            context, order_id, symbol, FUNDING_SELL_WAIT_S, final_status or "?",
+            filled_qty, qty, freed, pending,
+        )
+    return freed, pending
+
 
 class CashSweeper:
     """Pipeline-owned helper; all broker/DB access goes through `pipeline`."""
 
     def __init__(self, *, pipeline):
         self._pipeline = pipeline
+        # Expected proceeds of the last funding sell that had not converged
+        # when fund_buys returned (0.0 otherwise). ExecutionStage hands it to
+        # core_beta.fund_buys so the sleeve isn't sold for cash the open
+        # T-bill sell already covers.
+        self.last_funding_pending = 0.0
 
     # ---------- config / views ----------
 
@@ -113,6 +190,45 @@ class CashSweeper:
             return 0.0
         return mv if math.isfinite(mv) and mv > 0 else 0.0
 
+    # SGOV's daily drift is ~0.01%; a drop this size on one day is the
+    # monthly ex-dividend gap (~0.3%), not a trading loss.
+    _EX_DIV_DROP_PCT = -0.15
+
+    def note(self, positions) -> str:
+        """One-line rule-managed description for the evening prompt (audit
+        2026-12 #24). The vehicle is ~80% of NAV and hidden from every
+        holdings list, so without this line the evening could not reconcile
+        NAV-level daily P&L (e.g. the 12-01 ex-dividend drop). Never a
+        position row, never an invitation to trade it."""
+        if not self.enabled():
+            return ""
+        _, parked = self.split_positions(positions)
+        mv = self.parked_value(positions)
+        if parked is None or mv <= 0:
+            return (
+                f"Cash sweep ({self.symbol}, rule-managed, counted as cash, NOT yours "
+                "to trade): currently empty."
+            )
+        try:
+            intraday = float(getattr(parked, "unrealized_intraday_pnl", 0.0) or 0.0)
+        except (TypeError, ValueError):
+            intraday = 0.0
+        if not math.isfinite(intraday):
+            intraday = 0.0
+        base = mv - intraday
+        pct = intraday / base * 100 if base > 0 else 0.0
+        line = (
+            f"Cash sweep ({self.symbol}, rule-managed, counted as cash, NOT yours "
+            f"to trade): ${mv:,.0f}; today's P&L ${intraday:+,.2f} ({pct:+.2f}%)"
+        )
+        if pct <= self._EX_DIV_DROP_PCT:
+            line += (
+                " — a drop this size on a T-bill ETF is its monthly ex-dividend "
+                "price gap; the distribution is paid in cash separately, so it is "
+                "not a trading loss"
+            )
+        return line + "."
+
     def reserve_usd(self, total_value: float) -> float:
         cfg = self._cfg
         if cfg is None or not math.isfinite(total_value) or total_value <= 0:
@@ -128,6 +244,7 @@ class CashSweeper:
         Refreshes ctx.positions / ctx.cash / ctx.total_value from the broker
         after a fill so the BUY phase runs on truth.
         """
+        self.last_funding_pending = 0.0
         if not self.enabled():
             return 0.0
         if not math.isfinite(planned_notional) or planned_notional <= 0:
@@ -178,11 +295,19 @@ class CashSweeper:
         except Exception as e:  # noqa: BLE001 — ledger failure must not strand the fill wait
             logger.warning("cash sweep: insert_trade failed for SWEEP_SELL: %s", e)
 
-        # Block until terminal + finalize protection bookkeeping (no-op for a
-        # stopless vehicle, but keeps the SELL discipline uniform).
-        self._pipeline._finalize_pending_protections([prot], context="CASH SWEEP")
-
-        freed = qty * price
+        # Converge the funding sell BEFORE anything reads cash (audit 2026-12
+        # #32): wait up to 45s, then count only what actually filled. Then
+        # finalize protection bookkeeping (no-op for a stopless vehicle, but
+        # keeps the SELL discipline uniform; already waited → wait=False).
+        freed, pending = settle_funding_sell(
+            self._pipeline, order_id=order.get("id"), symbol=parked.symbol,
+            qty=qty, est_price=price, limit_price=sell_limit,
+            context="cash sweep",
+        )
+        self.last_funding_pending = pending
+        self._pipeline._finalize_pending_protections(
+            [prot], context="CASH SWEEP", wait=False,
+        )
         # Commit each snapshot the moment it's in hand (audit round 2): the
         # old order fetched account THEN positions and assigned ctx only after
         # both — a raise on the second call discarded the already-fetched
@@ -202,8 +327,9 @@ class CashSweeper:
         except Exception as e:  # noqa: BLE001
             logger.warning("cash sweep: position refresh after funding sell failed: %s", e)
         logger.info(
-            "cash sweep: released ~$%.0f from %s (%s sh) — post-refresh cash=$%.2f",
-            freed, parked.symbol, self._pipeline._format_qty(qty), ctx.cash,
+            "cash sweep: released ~$%.0f from %s (%s sh) — post-refresh cash=$%.2f"
+            "%s", freed, parked.symbol, self._pipeline._format_qty(qty), ctx.cash,
+            f" (~${pending:,.0f} still pending)" if pending > 0 else "",
         )
         return freed
 

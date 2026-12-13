@@ -18,10 +18,12 @@ def _pos(symbol, qty, avg, current, sector="Technology") -> Position:
     )
 
 
-def _ta(symbol: str, age: int | None = None) -> TechAnalysisResult:
+def _ta(symbol: str, age: int | None = None, rating: str = "buy") -> TechAnalysisResult:
+    is_sell = rating in ("sell", "strong_sell")
     t = TechAnalysisResult(
-        symbol=symbol, rating="buy", entry_price=100,
-        stop_loss=95, reference_target=110, reasoning="test",
+        symbol=symbol, rating=rating, entry_price=100,
+        stop_loss=105 if is_sell else 95,
+        reference_target=90 if is_sell else 110, reasoning="test",
         reasoning_chain=TechReasoningChain(
             trend="x", momentum="x", volatility="x",
             volume="x", support_resistance="x",
@@ -43,8 +45,9 @@ def test_pmfacts_render_produces_structured_block():
         sector_weights={"Technology": 22.0, "Financial Services": 15.0},
         positions_under_5d=2, positions_5_to_15d=4, positions_over_15d=2,
         positions_drift_flagged=1,
-        tech_signals_count=14, tech_signals_median_age_days=3,
-        tech_signals_stale_count=2,
+        tech_signals_count=14, tech_actionable_count=4,
+        tech_buy_count=3, tech_sell_count=1, tech_neutral_count=10,
+        tech_actionable_median_age_days=3, tech_actionable_stale_count=2,
         rolling_5d_pct=-1.5, rolling_20d_pct=3.0, in_drawdown=False,
     )
     rendered = f.render()
@@ -53,7 +56,10 @@ def test_pmfacts_render_produces_structured_block():
     assert "2/5" in rendered  # scale_downs
     assert "Technology: 22.0%" in rendered
     assert "drift-flagged (weight>12% + P&L>10%): 1" in rendered
-    assert "stale(≥8d)=2" in rendered
+    assert "actionable=4 (buy=3, sell=1)" in rendered
+    assert "stale actionable(≥8d)=2" in rendered
+    assert "median_actionable_age=3d" in rendered
+    assert "neutral=10" in rendered
     assert "in_drawdown=False" in rendered
 
 
@@ -132,11 +138,14 @@ def test_pm_facts_builder_populates_from_positions_and_calibration(tmp_path):
     assert facts.sector_weights.get("Technology") == 88.0  # 20*440/10000 * 100
     assert facts.sector_weights.get("Energy") == 11.0     # 10*110/10000 * 100
 
-    # Signal freshness
+    # Signal freshness (all three are BUYs → all actionable)
     assert facts.tech_signals_count == 3
+    assert facts.tech_actionable_count == 3
+    assert facts.tech_buy_count == 3 and facts.tech_sell_count == 0
+    assert facts.tech_neutral_count == 0
     # Only 2 have ages (3 and 10); median = 6.5 → int(6.5) = 6
-    assert facts.tech_signals_median_age_days == 6
-    assert facts.tech_signals_stale_count == 1  # age 10 ≥ 8
+    assert facts.tech_actionable_median_age_days == 6
+    assert facts.tech_actionable_stale_count == 1  # age 10 ≥ 8
 
     # System perf pass-through
     assert facts.rolling_5d_pct == -2.0
@@ -173,3 +182,49 @@ def test_pm_build_user_message_omits_facts_section_when_none():
             # no facts kwarg
         )
         assert "## Quantitative Facts" not in msg
+
+
+def test_signal_freshness_ignores_long_standing_neutrals(tmp_path):
+    """Audit 2026-12 (#19): 133 names neutral for ~78 days rendered as
+    "130/134 stale, median 78d" and the PM cited it as a reason not to
+    deploy. Age is "days since the rating last changed" — only meaningful
+    for actionable BUY/SELL calls. Neutrals are counted, never aged."""
+    db = Database(str(tmp_path / "t.db"))
+    db.initialize()
+    pipeline = TradingPipeline.__new__(TradingPipeline)
+    pipeline.db = db
+    pipeline.tech_store = MagicMock()
+    pipeline.tech_store.get_history.return_value = []
+
+    analyses = (
+        [_ta(f"N{i}", age=78, rating="neutral") for i in range(10)]
+        + [_ta("V", age=1, rating="buy"),
+           _ta("NVDA", age=9, rating="strong_buy"),
+           _ta("XOM", age=2, rating="sell")]
+    )
+    facts = pipeline._build_pm_facts(
+        positions=[], analyses=analyses, total_value=10_000, cash=10_000,
+        recent_performance={},
+    )
+    assert facts.tech_signals_count == 13
+    assert facts.tech_actionable_count == 3
+    assert facts.tech_buy_count == 2       # buy + strong_buy
+    assert facts.tech_sell_count == 1
+    assert facts.tech_neutral_count == 10
+    # Median over the 3 actionable ages (1, 2, 9) — NOT dragged to 78 by neutrals.
+    assert facts.tech_actionable_median_age_days == 2
+    assert facts.tech_actionable_stale_count == 1  # only NVDA (9d)
+
+    rendered = facts.render()
+    assert "stale actionable(≥8d)=1" in rendered
+    assert "neutral=10" in rendered
+    # The old all-ratings stat must be gone from the PM-facing block.
+    assert "median_age=78" not in rendered
+    assert "stale(≥8d)" not in rendered
+
+
+def test_signal_freshness_all_neutral_has_no_age():
+    f = PMFacts(tech_signals_count=5, tech_neutral_count=5)
+    rendered = f.render()
+    assert "actionable=0 (buy=0, sell=0)" in rendered
+    assert "median_actionable_age=n/a ·" in rendered

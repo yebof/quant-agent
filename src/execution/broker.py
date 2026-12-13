@@ -1,4 +1,5 @@
 import logging
+import re
 import threading
 import time
 import uuid
@@ -83,6 +84,56 @@ def _to_alpaca_symbol(symbol: str) -> str:
 
 def _from_alpaca_symbol(symbol: str) -> str:
     return symbol.replace(".", "-") if symbol else symbol
+
+
+def _utc_sql_timestamp(value) -> str | None:
+    """Broker timestamp (datetime or ISO string) → naive-UTC
+    'YYYY-MM-DD HH:MM:SS', the format SQLite's datetime('now') writes into
+    trades.timestamp — so fill times sort/compare against it as strings.
+    None on anything unparseable."""
+    from datetime import datetime as _dt, timezone as _tz
+    if value is None or value == "":
+        return None
+    dt = value
+    if isinstance(value, str):
+        try:
+            dt = _dt.fromisoformat(value.strip().replace("Z", "+00:00"))
+        except ValueError:
+            return None
+    if not isinstance(dt, _dt):
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=_tz.utc)
+    return dt.astimezone(_tz.utc).replace(tzinfo=None).strftime("%Y-%m-%d %H:%M:%S")
+
+
+# Screener junk filter (2026-12 audit). Alpaca's market-movers screener is
+# dominated by Nasdaq 5-letter warrants / rights / units (ALVOW, OGGWZ,
+# EURKR, BKHAU — 9 of 15 gainers on 2026-12-12), double-W warrants
+# (BGLWW), preferreds (AHT.PRH / AHT-PRI) and when-issued / rights-when-
+# issued lines (NMCO.RTWI). Alpaca's asset metadata says tradable=True /
+# US_EQUITY for every one of them, so only the symbol shape tells them
+# apart. Matched on the RAW Alpaca symbol (before `_from_alpaca_symbol`);
+# dotted class shares (BRK.B, BF.A) are untouched.
+_NON_EQUITY_DOT_SUFFIXES = (".WS", ".WSA", ".WSB", ".U", ".UN", ".RT", ".WI", ".RTWI")
+_NASDAQ_DERIVATIVE_RE = re.compile(r"[A-Z]{4}[WRUZ]|[A-Z]{3,4}WW")
+_PREFERRED_RE = re.compile(r".+(?:\.PR[A-Z]?|-P[A-Z]{0,2})")
+
+
+def _is_non_common_equity_symbol(symbol: str, keep: set[str] | frozenset = frozenset()) -> bool:
+    """True when a screener symbol is a warrant / right / unit / preferred /
+    when-issued line rather than common stock. `keep` (the trading universe,
+    either dash or dot form) always wins — never filter a symbol we trade."""
+    sym = (symbol or "").strip().upper()
+    if not sym:
+        return True
+    if sym in keep or _from_alpaca_symbol(sym) in keep:
+        return False
+    if sym.endswith(_NON_EQUITY_DOT_SUFFIXES):
+        return True
+    if _PREFERRED_RE.fullmatch(sym):
+        return True
+    return bool(_NASDAQ_DERIVATIVE_RE.fullmatch(sym))
 
 
 def _quantize_price(price: float | None) -> float | None:
@@ -543,7 +594,7 @@ class AlpacaBroker:
             )
             return None
 
-    def get_top_movers(self, n: int = 15) -> list[dict]:
+    def get_top_movers(self, n: int = 15, keep_symbols=None) -> list[dict]:
         """Return today's top-`n` gainers from Alpaca's screener.
 
         Output shape: ``[{"symbol": str, "percent_change": float, "price": float}, ...]``,
@@ -552,6 +603,11 @@ class AlpacaBroker:
         the missed-opportunity digest falls back to universe-only when the
         top-movers signal is unavailable, so a degraded screener must never
         crash an evening run. Caller treats [] as "no top-mover augmentation".
+
+        Warrants / rights / units / preferreds are dropped
+        (`_is_non_common_equity_symbol`); `keep_symbols` (the universe) is
+        never filtered. The screener is asked for 4×n (≤50) rows and the
+        result truncated to n after filtering, so junk doesn't eat the slots.
         """
         if n <= 0:
             return []
@@ -577,7 +633,7 @@ class AlpacaBroker:
 
         try:
             movers = self._screener_client.get_market_movers(
-                MarketMoversRequest(top=n)
+                MarketMoversRequest(top=max(n, min(n * 4, 50)))
             )
         except Exception as exc:
             logger.warning("get_top_movers: screener API call failed: %s", exc)
@@ -585,22 +641,14 @@ class AlpacaBroker:
 
         gainers = getattr(movers, "gainers", None) or []
         out: list[dict] = []
-        # Suffix filter — Alpaca's screener returns warrants (.WS, .WSA,
-        # .WSB), units (.U, .UN), and rights (.RT) alongside common stock.
-        # None of these are tradable as equities in our system, and
-        # yfinance 404s on them later — flooding logs with errors. Drop
-        # them at the boundary instead. Class shares (e.g. BRK.B) keep
-        # the dot but are legitimate; the universe uses the dash form
-        # (BRK-B), so any .A/.B from the screener would also be skipped
-        # if we filtered too aggressively. So we only filter the
-        # non-equity-instrument suffixes explicitly.
-        _NON_EQUITY_SUFFIXES = (".WS", ".WSA", ".WSB", ".U", ".UN", ".RT")
+        keep = {str(k).strip().upper() for k in (keep_symbols or []) if k}
         for m in gainers:
             sym = getattr(m, "symbol", None)
             if not sym:
                 continue
             sym_upper = str(sym).upper()
-            if sym_upper.endswith(_NON_EQUITY_SUFFIXES):
+            # Filter on the raw Alpaca form, before dot→dash translation.
+            if _is_non_common_equity_symbol(sym_upper, keep):
                 continue
             sym_upper = _from_alpaca_symbol(sym_upper)
             try:
@@ -1100,7 +1148,111 @@ class AlpacaBroker:
             "status": status,
             "filled_qty": filled_qty,
             "filled_avg_price": filled_avg_price,
+            # Broker fill time (naive UTC) — NOT our reconcile time.
+            "filled_at": _utc_sql_timestamp(getattr(order, "filled_at", None)),
         }
+
+    def list_filled_sell_orders(
+        self, after, limit: int = 500, max_pages: int = 10,
+    ) -> list[dict] | None:
+        """Broker-confirmed FILLED sell orders submitted since `after`.
+
+        Feeds the broker_stop_exits ledger (audit 2026-12 #13): stops the
+        broker triggers have no trades row when they were placed outside the
+        ledger (entry protection / restore / reprotect). Nested OTO legs are
+        flattened. Returns [{order_id, symbol, qty, fill_price, filled_at,
+        order_type}], or None when the query FAILED (so the caller can tell
+        "nothing filled" from "couldn't ask"). Read-only.
+        """
+        # Paginated (integration review 2026-12): a single page is capped at
+        # `limit` (Alpaca max 500) newest-first, and the one-year first-run
+        # backfill also returns every cancelled protective stop — so walk
+        # backwards with `until` = oldest submitted_at of the previous page
+        # until a short page. Bounded by max_pages.
+        try:
+            from alpaca.trading.requests import GetOrdersRequest
+
+            orders: list = []
+            until = None
+            for _page in range(max_pages):
+                page = self.client.get_orders(
+                    filter=GetOrdersRequest(
+                        status=QueryOrderStatus.CLOSED, side=OrderSide.SELL,
+                        after=after, until=until, limit=limit, nested=True,
+                    )
+                ) or []
+                orders.extend(page)
+                if len(page) < limit:
+                    break
+                stamps = [getattr(o, "submitted_at", None) for o in page]
+                stamps = [t for t in stamps if t is not None]
+                if not stamps:
+                    break
+                oldest = min(stamps)
+                if until is not None and oldest >= until:
+                    break  # no progress — avoid looping on identical pages
+                until = oldest
+            else:
+                logger.warning(
+                    "list_filled_sell_orders: stopped after %d pages of %d — "
+                    "older sell orders not scanned", max_pages, limit,
+                )
+        except Exception as exc:
+            logger.warning("list_filled_sell_orders failed: %s", exc)
+            return None
+
+        def _val(o, attr):
+            v = getattr(o, attr, None)
+            return str(getattr(v, "value", v) or "").lower()
+
+        flat: list = []
+        for o in orders or []:
+            flat.append(o)
+            flat.extend(getattr(o, "legs", None) or [])
+        out: list[dict] = []
+        seen: set[str] = set()
+        for o in flat:
+            if _val(o, "side") != "sell":
+                continue
+            status = _val(o, "status")
+            # A stop can sell part of the position while pending_cancel and
+            # then end canceled/expired/replaced with filled_qty>0 (the
+            # settle-wait path handles exactly this) — those shares left the
+            # account too, so they count as an exit of filled_qty.
+            if status != "filled" and status not in (
+                "canceled", "cancelled", "expired", "replaced",
+            ):
+                continue
+            oid = str(getattr(o, "id", "") or "")
+            if not oid or oid in seen:
+                continue
+            seen.add(oid)
+            try:
+                qty = float(getattr(o, "filled_qty", 0) or 0)
+                px = float(getattr(o, "filled_avg_price", 0) or 0)
+            except (TypeError, ValueError):
+                continue
+            filled_at = _utc_sql_timestamp(getattr(o, "filled_at", None))
+            if not filled_at and status != "filled":
+                # partially filled then cancelled: Alpaca may leave filled_at
+                # empty — the shares were gone by the time it went terminal
+                filled_at = _utc_sql_timestamp(
+                    getattr(o, "canceled_at", None)
+                    or getattr(o, "expired_at", None)
+                    or getattr(o, "replaced_at", None)
+                    or getattr(o, "updated_at", None)
+                )
+            if qty <= 0 or px <= 0 or not filled_at:
+                continue
+            out.append({
+                "order_id": oid,
+                "symbol": _from_alpaca_symbol(str(getattr(o, "symbol", "") or "")),
+                "qty": qty,
+                "fill_price": px,
+                "filled_at": filled_at,
+                "order_type": _val(o, "order_type") or _val(o, "type") or None,
+            })
+        return out
 
     def wait_for_order_terminal(
         self,
@@ -1135,6 +1287,78 @@ class AlpacaBroker:
             time.sleep(poll_interval)
 
         return last_status
+
+    # States in which a cancelled protective stop no longer holds shares
+    # (held_for_orders released). `filled` counts: the stop triggered while
+    # pending_cancel — its shares are gone, which the caller's live-qty
+    # re-read then sees.
+    _CANCEL_SETTLED_STATES = frozenset({
+        "canceled", "cancelled", "expired", "filled", "replaced", "rejected",
+    })
+
+    def wait_for_cancels_settled(
+        self,
+        symbol: str,
+        cancelled_ids: list[str],
+        timeout_seconds: float = 15.0,
+        poll_interval: float = 0.5,
+    ) -> tuple[bool, dict[str, dict]]:
+        """Poll each cancelled stop until Alpaca reports it terminal.
+
+        Alpaca acknowledges ``cancel_order_by_id`` immediately but keeps the
+        stop's shares ``held_for_orders`` until the order actually reaches
+        ``canceled`` — 1-11s observed at the open (2026-09-25..10-06: 5 of 20
+        morning protected SELLs were rejected 40310000 'insufficient qty
+        available' ~0.5s after the cancel, the in-line restore then failed the
+        same way, and the position rode stopless ~25 min until the next WAL
+        drain). A stop that is still ``pending_cancel`` can also still
+        trigger, so the caller's live-qty re-read is only trustworthy after
+        this returns settled.
+
+        Returns ``(settled, outcomes)``: ``settled`` is True iff every id
+        reached a settled state before the deadline; ``outcomes`` maps id →
+        ``{"status", "filled_qty"}`` for the ids that settled (a stop that
+        ended ``filled`` / partially filled reduced the position). A poll
+        error counts as not-yet-settled for that round — it never fails open.
+        """
+        ids = [str(i) for i in cancelled_ids if i]
+        outcomes: dict[str, dict] = {}
+        if not ids:
+            return True, outcomes
+        deadline = time.monotonic() + timeout_seconds
+        last_status: dict[str, str] = {}
+        while True:
+            for oid in ids:
+                if oid in outcomes:
+                    continue
+                try:
+                    order = self.client.get_order_by_id(oid)
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(
+                        "wait_for_cancels_settled: poll failed for %s stop %s: %s",
+                        symbol, oid, exc,
+                    )
+                    continue
+                status = str(getattr(getattr(order, "status", None), "value",
+                                     getattr(order, "status", ""))).lower()
+                last_status[oid] = status
+                if status in self._CANCEL_SETTLED_STATES:
+                    try:
+                        filled_qty = float(getattr(order, "filled_qty", 0) or 0)
+                    except (TypeError, ValueError):
+                        filled_qty = 0.0
+                    outcomes[oid] = {"status": status, "filled_qty": filled_qty}
+            if len(outcomes) == len(ids):
+                return True, outcomes
+            if time.monotonic() >= deadline:
+                pending = {oid: last_status.get(oid, "unknown")
+                           for oid in ids if oid not in outcomes}
+                logger.error(
+                    "wait_for_cancels_settled: %s stop cancel(s) not settled "
+                    "after %.0fs: %s", symbol, timeout_seconds, pending,
+                )
+                return False, outcomes
+            time.sleep(poll_interval)
 
     def submit_order(self, symbol: str, qty: float, side: str,
                      limit_price: float | None = None,

@@ -579,7 +579,10 @@ def test_evening_reconciles_before_loading_trade_inputs():
     assert events[0] == "reconcile"
     # limit 30: evening fetches headroom so the SWEEP_* filter can't shrink
     # the real-trade view below the original 20 (feat/returns-optimization)
-    assert ("get_trades", {"limit": 30, "today_only": True, "executed_only": True}) in events
+    # by_fill_time (audit 2026-12 #14): a stop placed days ago that filled
+    # today is one of today's trades.
+    assert ("get_trades", {"limit": 30, "today_only": True, "executed_only": True,
+                           "by_fill_time": True}) in events
     assert pipeline._reconcile_fills.call_count == 2
 
 

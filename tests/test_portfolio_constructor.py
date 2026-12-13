@@ -71,7 +71,9 @@ def test_construct_orders_caps_new_position_but_not_adds():
     assert new[0].action == "BUY" and new[0].allocation_pct == 7.5
     held = Position(symbol="NVDA", qty=60, avg_entry=90, current_price=100,
                     market_value=6_000, unrealized_pnl=600, sector="Technology")
-    add = constructor.construct_orders(
+    # Adds are disabled by default (audit 2026-12 #5); with the flag on they
+    # are stepped and not touched by the new-position cap.
+    add = PortfolioConstructor(ConstructorConfig(adds_enabled=True)).construct_orders(
         targets=[TargetPosition(symbol="NVDA", target_weight_pct=9.0,
                                 conviction="high", thesis="AI")],
         positions=[held], analyses=analyses, total_value=100_000, price_map=price_map,

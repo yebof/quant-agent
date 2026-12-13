@@ -1,3 +1,4 @@
+import hashlib
 import json
 import logging
 import os
@@ -7,6 +8,7 @@ import threading
 import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
+from typing import NamedTuple
 
 from src.cost_table import estimate_cost, fmt_cost
 
@@ -284,14 +286,29 @@ _FALLBACK_MODEL = "claude-opus-4-7"
 # claude-opus-5-5 and its API default effort is `medium` — one level below the
 # `high` every earlier Opus defaults to — so effort is the only depth control
 # and is sent explicitly. `high` also leaves claude-opus-4-7 at its own default.
-# QUANT_AGENT_ANTHROPIC_EFFORT overrides (e.g. `medium` if sessions run long).
+# Resolution order (per agent): `llm.<agent>_effort` in settings.yaml (passed
+# to BaseAgent as `effort=`) > env QUANT_AGENT_ANTHROPIC_EFFORT > `high`.
+# Per-agent because thinking tokens dominate tech_analyst's output cost (the
+# 2026-12 audit: >half of its ~120k output tokens/morning were thinking at
+# `high` while 97-100% of its ratings came back neutral), whereas PM / RM /
+# evening want the full depth.
 _ANTHROPIC_EFFORT_LEVELS = ("low", "medium", "high", "xhigh", "max")
 _DEFAULT_ANTHROPIC_EFFORT = "high"
 # Claude models that 400 on output_config.effort (it arrived with Opus 4.5).
 _NO_EFFORT_PREFIXES = ("claude-haiku-4-5", "claude-sonnet-4-5", "claude-3")
 
 
-def _anthropic_effort() -> str:
+def _anthropic_effort(override: str | None = None) -> str:
+    """Effort for one Anthropic call: the agent's configured `override`
+    (llm.<agent>_effort) when valid, else the env knob, else `high`."""
+    if override:
+        level = str(override).strip().lower()
+        if level in _ANTHROPIC_EFFORT_LEVELS:
+            return level
+        logger.warning(
+            "Agent effort override %r is not one of %s; ignoring it",
+            override, "/".join(_ANTHROPIC_EFFORT_LEVELS),
+        )
     raw = os.environ.get("QUANT_AGENT_ANTHROPIC_EFFORT", "").strip().lower()
     if raw in _ANTHROPIC_EFFORT_LEVELS:
         return raw
@@ -367,6 +384,11 @@ def _is_retryable(exc: Exception) -> bool:
     return True
 
 
+def _short_digest(text: str) -> str:
+    """sha1[:12] of ``text`` — a log-line pointer to the agent_logs row."""
+    return hashlib.sha1(text.encode("utf-8", errors="replace")).hexdigest()[:12]
+
+
 @dataclass
 class AgentResult:
     raw_text: str
@@ -390,6 +412,10 @@ class AgentResult:
     # now tell a swallowed truncation from a real silence.
     finish_reason: str | None = None
     truncated: bool = False
+    # Anthropic prompt-cache tiers — SUBSETS of input_tokens (which stays the
+    # total prompt size). 0 for providers/calls without a cache split.
+    cache_write_tokens: int = 0
+    cache_read_tokens: int = 0
 
     # Top-level keys we recognize as "this looks like a real agent output."
     # When the LLM prose includes an extra JSON fragment (self-correction,
@@ -506,6 +532,94 @@ def load_logged_json(text: str | None):
         return parsed
 
 
+
+def tech_analyses_from_data(data) -> list[dict]:
+    """Normalize one parsed tech_analyst output across historical shape drift.
+
+    Production has emitted at least two JSON shapes for the batch call:
+      - DICT wrapper:  ``{"analyses": [...]}``  (expected)
+      - BARE LIST:     ``[{"symbol": ...}, ...]`` (observed on 2026-04-19
+        tech_analyst logs — 60 items, one per universe symbol; and every
+        chunk segment since the Opus switch)
+
+    Also tolerates a symbol-keyed dict shape ``{"NVDA": {...}, "MSFT": {...}}``
+    as a cheap belt against future drift. Returns a flat list of dicts
+    with at minimum ``symbol`` + ``rating`` keys filled in.
+    """
+    if isinstance(data, list):
+        return [x for x in data if isinstance(x, dict)]
+    if isinstance(data, dict):
+        nested = data.get("analyses")
+        if isinstance(nested, list):
+            return [x for x in nested if isinstance(x, dict)]
+        # A single analysis object. A 1-symbol chunk (e.g. 151 names ->
+        # chunk 7/7 holds just URA) is a 1-element array, and the fragment
+        # fallback in parse_json breaks the array-vs-element shape-score
+        # tie toward the later candidate, i.e. the bare element dict.
+        if "symbol" in data and "rating" in data:
+            return [data]
+        # Symbol-keyed dict: convert to flat list injecting the key as symbol.
+        if data and all(isinstance(v, dict) for v in data.values()):
+            return [{"symbol": sym, **stats} for sym, stats in data.items()]
+    return []
+
+
+# Header TechAnalystAgent.analyze_batch puts in front of each chunk's raw
+# LLM text when it joins them into the single agent_logs.full_response.
+_TECH_CHUNK_HEADER_RE = re.compile(r"(?m)^--- chunk \d+/\d+ ---[ \t]*$")
+
+
+def load_logged_tech_analyses(text: str | None) -> list[dict]:
+    """Every per-symbol analysis in a stored tech_analyst full_response.
+
+    A universe > 25 symbols is analyzed in chunks and logged as
+    ``--- chunk i/N ---`` + newline + raw chunk text segments joined together (6
+    chunks per morning since the 156-name universe). That text is not one
+    JSON document: plain json.loads fails, and load_logged_json's fragment
+    fallback returns ONE chunk (~25 of ~130-156 symbols; 0 before the
+    2026-10-21 fenced-JSON fix). Every reader that rebuilt tech ratings
+    from the log — quarterly digest, thesis-health trajectory, missed-ops —
+    was therefore blind to ~80% of the universe.
+
+    Splits on the chunk headers, parses each segment independently (fenced
+    or bare JSON), normalizes via tech_analyses_from_data and concatenates
+    in chunk order. A symbol seen in more than one segment keeps its LAST
+    rating (mirrors the live ``merged.update`` in analyze_batch). Rows
+    without headers fall back to a single-document parse. A segment that
+    does not parse is skipped (its symbols simply have no rating that day);
+    never raises — returns [] when nothing parses.
+    """
+    if not text:
+        return []
+    headers = list(_TECH_CHUNK_HEADER_RE.finditer(text))
+    if headers:
+        segments = [
+            text[m.end():(headers[i + 1].start() if i + 1 < len(headers) else len(text))]
+            for i, m in enumerate(headers)
+        ]
+    else:
+        segments = [text]
+    out: list[dict] = []
+    index_by_symbol: dict[str, int] = {}
+    for seg in segments:
+        seg = seg.strip()
+        if not seg:
+            continue
+        try:
+            data = load_logged_json(seg)
+        except (json.JSONDecodeError, TypeError):
+            logger.debug("tech log segment failed to parse: %s", seg[:120])
+            continue
+        for analysis in tech_analyses_from_data(data):
+            sym = str(analysis.get("symbol") or "").strip().upper()
+            if sym and sym in index_by_symbol:
+                out[index_by_symbol[sym]] = analysis
+                continue
+            if sym:
+                index_by_symbol[sym] = len(out)
+            out.append(analysis)
+    return out
+
 def _anthropic_final_message(client, **params):
     """Stream one Messages request and return the accumulated final Message."""
     with client.messages.stream(**params) as stream:
@@ -566,9 +680,14 @@ def _build_client(model: str, api_key: str):
 
 class BaseAgent(ABC):
     def __init__(self, api_key: str, model: str, max_tokens: int = 4096,
-                 fallback_api_key: str = "", fallback_model: str | None = None):
+                 fallback_api_key: str = "", fallback_model: str | None = None,
+                 effort: str | None = None):
         self.model = model
         self.max_tokens = max_tokens
+        # Anthropic output_config.effort for this agent (llm.<agent>_effort).
+        # None => env QUANT_AGENT_ANTHROPIC_EFFORT, else `high` — see
+        # _anthropic_effort. Ignored by OpenAI / DeepSeek calls.
+        self.effort = (effort.strip().lower() or None) if isinstance(effort, str) else None
         self._use_deepseek = _is_deepseek_model(model)
         self._use_openai = _is_openai_model(model)
         # Failover target: the configured fallback_model, else (legacy) the
@@ -613,7 +732,15 @@ class BaseAgent(ABC):
         (see src/replay.py / scripts/replay_decision.py). `run()` = build +
         `_execute`; behavior is identical to the pre-extraction loop."""
         logger.info("Agent %s running with model %s", self.name, self.model)
-        logger.info("Agent %s input:\n%s", self.name, user_message)
+        # Full prompt only at DEBUG (2026-12-13 audit #25): the INFO dumps were
+        # ~88% of journal volume and duplicate agent_logs.input_message. The
+        # INFO line keeps length + a sha1 prefix so a log line can still be
+        # matched against the stored row.
+        logger.info(
+            "Agent %s input: %d chars sha1=%s",
+            self.name, len(user_message), _short_digest(user_message),
+        )
+        logger.debug("Agent %s input:\n%s", self.name, user_message)
 
         max_retries = _max_retries()
         deadline_s = _retry_deadline_s()
@@ -623,11 +750,13 @@ class BaseAgent(ABC):
         for attempt in range(max_retries):
             try:
                 if self._use_deepseek:
-                    raw_text, input_tokens, output_tokens, finish_reason = self._call_deepseek(user_message)
+                    call = self._call_deepseek(user_message)
                 elif self._use_openai:
-                    raw_text, input_tokens, output_tokens, finish_reason = self._call_openai(user_message)
+                    call = self._call_openai(user_message)
                 else:
-                    raw_text, input_tokens, output_tokens, finish_reason = self._call_anthropic(user_message)
+                    call = self._call_anthropic(user_message)
+                (raw_text, input_tokens, output_tokens, finish_reason,
+                 cache_write_tokens, cache_read_tokens) = _unpack_call(call)
                 primary_error = None
                 break
             except Exception as e:
@@ -685,8 +814,19 @@ class BaseAgent(ABC):
             if self._fallback_model and self._fallback_api_key:
                 failover = self._try_failover(user_message, primary_error)
             if failover is None:
+                # agent_logs is only written on success, so this is the one
+                # place a fully failed call leaves a trace of WHAT was sent
+                # (the full text is at DEBUG; the agent rebuilds the same
+                # input from the same run's context).
+                logger.warning(
+                    "Agent %s FAILED after retries + failover — input was %d chars "
+                    "sha1=%s (full prompt logged at DEBUG only): %s",
+                    self.name, len(user_message), _short_digest(user_message),
+                    primary_error,
+                )
                 raise primary_error
-            raw_text, input_tokens, output_tokens, finish_reason = failover
+            (raw_text, input_tokens, output_tokens, finish_reason,
+             cache_write_tokens, cache_read_tokens) = _unpack_call(failover)
             actual_model = self._fallback_model
 
         # Truncation detection: a max_tokens / length cutoff means the output
@@ -722,13 +862,23 @@ class BaseAgent(ABC):
                 self.name,
             )
         else:
-            cost = estimate_cost(actual_model, input_tokens, output_tokens)
+            cost = estimate_cost(
+                actual_model, input_tokens, output_tokens,
+                cache_write_tokens=cache_write_tokens,
+                cache_read_tokens=cache_read_tokens,
+            )
         logger.info(
-            "Agent %s completed | tokens in=%d out=%d total=%d | cost=%s | model=%s",
+            "Agent %s completed | tokens in=%d out=%d total=%d "
+            "(cache write=%d read=%d) | cost=%s | model=%s",
             self.name, input_tokens, output_tokens, tokens,
+            cache_write_tokens, cache_read_tokens,
             fmt_cost(cost), actual_model,
         )
-        logger.info("Agent %s output:\n%s", self.name, raw_text)
+        logger.info(
+            "Agent %s output: %d chars sha1=%s",
+            self.name, len(raw_text or ""), _short_digest(raw_text or ""),
+        )
+        logger.debug("Agent %s output:\n%s", self.name, raw_text)
         return AgentResult(
             raw_text=raw_text,
             tokens_used=tokens,
@@ -739,9 +889,11 @@ class BaseAgent(ABC):
             cost_usd=cost,
             finish_reason=finish_reason,
             truncated=truncated,
+            cache_write_tokens=cache_write_tokens,
+            cache_read_tokens=cache_read_tokens,
         )
 
-    def _anthropic_call(self, client, model: str, user_message: str) -> tuple[str, int, int, str | None]:
+    def _anthropic_call(self, client, model: str, user_message: str) -> tuple:
         """One streamed Anthropic Messages call against an arbitrary client+model.
 
         Shared by the primary path (_call_anthropic) and the failover
@@ -755,6 +907,11 @@ class BaseAgent(ABC):
         _LLM_HTTP_TIMEOUT before a non-streamed body sends its first byte;
         streamed, that timeout is per-chunk (ping events keep it alive).
         Only `text` blocks are the answer — thinking blocks come first.
+
+        Returns (text, input_tokens, output_tokens, finish_reason,
+        cache_write_tokens, cache_read_tokens); input_tokens is the TOTAL
+        prompt size (uncached + cache write + cache read), the cache counts
+        are subsets of it so estimate_cost can price each tier.
         """
         with _ANTHROPIC_LLM_SEMAPHORE:
             response = _anthropic_final_message(
@@ -768,9 +925,11 @@ class BaseAgent(ABC):
                 }],
                 messages=[{"role": "user", "content": user_message}],
                 **({} if model.startswith(_NO_EFFORT_PREFIXES)
-                   else {"output_config": {"effort": _anthropic_effort()}}),
+                   else {"output_config": {"effort": _anthropic_effort(self.effort)}}),
             )
-        in_tok, out_tok = _extract_anthropic_usage(response, self.name)
+        usage = _extract_anthropic_usage(response, self.name)
+        in_tok, out_tok = usage.input_tokens, usage.output_tokens
+        cache = (usage.cache_write_tokens, usage.cache_read_tokens)
         finish_reason = getattr(response, "stop_reason", None)
         if not isinstance(finish_reason, str):
             # A streamed message that never got its message_delta = the
@@ -794,16 +953,16 @@ class BaseAgent(ABC):
                 # Legit truncation (whole budget burned before any text) —
                 # surface as truncated '', don't retry/fail over.
                 logger.warning("Anthropic returned empty content (stop_reason=%s)", finish_reason)
-                return ("", in_tok, out_tok, finish_reason)
+                return ("", in_tok, out_tok, finish_reason, *cache)
             raise LLMEmptyResponseError(
                 f"Anthropic returned empty content (stop_reason={finish_reason})"
             )
-        return (text, in_tok, out_tok, finish_reason)
+        return (text, in_tok, out_tok, finish_reason, *cache)
 
-    def _call_anthropic(self, user_message: str) -> tuple[str, int, int, str | None]:
+    def _call_anthropic(self, user_message: str) -> tuple:
         return self._anthropic_call(self.client, self.model, user_message)
 
-    def _call_model(self, client, model: str, user_message: str) -> tuple[str, int, int, str | None]:
+    def _call_model(self, client, model: str, user_message: str) -> tuple:
         if _is_deepseek_model(model):
             return self._deepseek_call(client, model, user_message)
         if _is_openai_model(model):
@@ -812,8 +971,8 @@ class BaseAgent(ABC):
 
     def _try_failover(self, user_message: str, primary_error: Exception):
         """Primary model failed → attempt ONE call on self._fallback_model
-        (any provider). Returns the (text, in_tok, out_tok, finish_reason)
-        tuple on success, or None on failure (caller re-raises the original
+        (any provider). Returns the provider call tuple (see _unpack_call)
+        on success, or None on failure (caller re-raises the original
         primary error). Single-shot: the primary already burned its retry
         budget, so a second full budget here could blow the session window.
         Loud logging either way — a failover is an event the operator must see.
@@ -978,12 +1137,31 @@ class BaseAgent(ABC):
 # Both helpers (a) handle the rare case where `response.usage` is missing
 # (some SDK error paths), (b) emit a WARNING when usage data is absent
 # so the operator notices instead of silently logging $0 cost, and
-# (c) for Anthropic, fold in the cache_creation / cache_read token
-# fields. Currently we don't use prompt caching, so cache_* fields are
-# always 0 and the sum equals input_tokens. If caching is ever enabled,
-# this layer would need a corresponding rate adjustment in cost_table
-# (cache writes = 1.25x input rate, cache reads = 0.1x) — until then
-# the simple sum is harmless and forward-compatible.
+# (c) for Anthropic, report the cache tiers separately. Prompt caching IS
+# on: _anthropic_call sends the static system prompt as an ephemeral
+# cache_control block, so Anthropic splits the prompt into input_tokens
+# (uncached) + cache_creation_input_tokens (write, ~1.25x input rate) +
+# cache_read_input_tokens (read, ~0.1x). AnthropicUsage.input_tokens is the
+# SUM (total prompt size, comparable to OpenAI's prompt_tokens and to
+# pre-split agent_logs rows); the two cache counts are subsets of it that
+# cost_table.estimate_cost prices at their own LiteLLM rates.
+
+
+class AnthropicUsage(NamedTuple):
+    input_tokens: int        # total prompt tokens incl. both cache tiers
+    output_tokens: int
+    cache_write_tokens: int = 0
+    cache_read_tokens: int = 0
+
+
+def _unpack_call(call: tuple) -> tuple[str, int, int, str | None, int, int]:
+    """Normalise a provider-call tuple to (text, in, out, finish_reason,
+    cache_write, cache_read). Anthropic calls return all six; OpenAI /
+    DeepSeek calls return the first four (no cache split → 0, 0)."""
+    text, in_tok, out_tok, finish_reason = call[:4]
+    cache_write = _coerce_token_count(call[4]) if len(call) > 4 else 0
+    cache_read = _coerce_token_count(call[5]) if len(call) > 5 else 0
+    return text, in_tok, out_tok, finish_reason, cache_write, cache_read
 
 def _coerce_token_count(value) -> int:
     """Return value as int iff it really IS an int (numpy.int64 subclasses
@@ -1010,22 +1188,26 @@ def _coerce_token_count(value) -> int:
     return 0
 
 
-def _extract_anthropic_usage(response, agent_name: str) -> tuple[int, int]:
+def _extract_anthropic_usage(response, agent_name: str) -> AnthropicUsage:
     usage = getattr(response, "usage", None)
     if usage is None:
         logger.warning(
             "Anthropic response for %s missing usage object — cost will be flagged as unknown",
             agent_name,
         )
-        return (0, 0)
+        return AnthropicUsage(0, 0)
     in_tok = _coerce_token_count(getattr(usage, "input_tokens", 0))
     cache_create = _coerce_token_count(getattr(usage, "cache_creation_input_tokens", 0))
     cache_read = _coerce_token_count(getattr(usage, "cache_read_input_tokens", 0))
     out_tok = _coerce_token_count(getattr(usage, "output_tokens", 0))
-    # Sum across cache fields so token COUNT is correct even with caching.
-    # Cost rates will need a separate refactor if caching is enabled
-    # (cache write = 1.25x input rate, cache read = 0.1x).
-    return (in_tok + cache_create + cache_read, out_tok)
+    # input_tokens = total prompt (uncached + write + read) so token COUNTS
+    # stay comparable; the tiers ride alongside for tier-correct pricing.
+    return AnthropicUsage(
+        input_tokens=in_tok + cache_create + cache_read,
+        output_tokens=out_tok,
+        cache_write_tokens=cache_create,
+        cache_read_tokens=cache_read,
+    )
 
 
 def _extract_openai_usage(response, agent_name: str) -> tuple[int, int]:

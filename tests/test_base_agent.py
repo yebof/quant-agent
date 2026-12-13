@@ -354,9 +354,10 @@ def test_run_flags_cost_none_when_usage_is_zero_zero():
 
 
 def test_run_with_anthropic_caching_sums_input_correctly():
-    """When prompt caching is enabled in the future, input is split
-    into input_tokens (uncached) + cache_creation_input_tokens +
-    cache_read_input_tokens. Token COUNT must include all three."""
+    """Prompt caching is on, so Anthropic splits the prompt into
+    input_tokens (uncached) + cache_creation_input_tokens +
+    cache_read_input_tokens. The total input COUNT includes all three; the
+    cache tiers ride alongside (cache_write_tokens / cache_read_tokens)."""
     with patch("anthropic.Anthropic") as mock_cls:
         mock_client = MagicMock()
         mock_response = MagicMock()
@@ -374,6 +375,8 @@ def test_run_with_anthropic_caching_sums_input_correctly():
         # Token COUNT must include all three input fields.
         assert result.input_tokens == 1000 + 500 + 3000
         assert result.output_tokens == 200
+        assert result.cache_write_tokens == 500
+        assert result.cache_read_tokens == 3000
 
 
 # === retry classification / truncation / prompt-cache (audit re-scan) ===

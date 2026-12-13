@@ -3,6 +3,7 @@
 import json
 import logging
 import os
+import re
 import shutil
 from datetime import date, timedelta
 from pathlib import Path
@@ -18,6 +19,74 @@ def _parse_iso_date(s: str) -> date | None:
         return date.fromisoformat(s)
     except (ValueError, TypeError):
         return None
+
+
+# key_state_tracker bounds (2026-12 audit #18). Under Opus 5.5 the tracker
+# grew 17 → 132 keys in 7 weeks: every key kept, values rewritten as
+# "Unchanged."/"Carried" placeholders (destroying the state text) or as dated
+# event logs — and the whole thing is fed back into all 4 news sessions plus
+# macro + PM. The prompt asks for <= ~25 entries of <= 300 chars; these are
+# the code-side backstops, deliberately a bit looser than the prompt.
+TRACKER_MAX_KEYS = 30
+TRACKER_MAX_VALUE_CHARS = 400
+# A value is a placeholder only when NOTHING substantive follows the marker:
+# "Unchanged.", "Carried from prior session", "Same as before — no change".
+# "Unchanged. The UK economy stalled in October…" carries real new state and
+# must be kept (36 of 63 live "Unchanged…" values were of that shape), and
+# "Carried-interest closure…" is not a marker at all.
+_PLACEHOLDER_MARKER_RE = re.compile(
+    r"^[\W_]*(?:unchanged|carried(?:\s+(?:forward|over))?|same\s+as\s+before|no\s+change)"
+    r"(?![\w-])",
+    re.IGNORECASE,
+)
+# Words that may follow a marker without making the value substantive.
+_PLACEHOLDER_FILLER = frozenset({
+    "from", "since", "as", "before", "prior", "previous", "yesterday", "last",
+    "session", "sessions", "the", "today", "no", "new", "change", "changes",
+    "update", "updates", "info", "information", "news", "same", "state",
+    "carried", "forward", "over", "unchanged", "see", "above", "morning",
+    "midday", "evening", "close", "report", "narrative", "value", "entry",
+    # A bare confidence tag ("Unchanged, low.") restates nothing — restoring
+    # the previous full state text beats keeping the tag alone.
+    "low", "medium", "high", "confidence", "conviction", "inference",
+})
+_WORD_RE = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
+# "Unchanged. <restated state>" → "<restated state>": the marker is noise once
+# the value is kept. Only a marker followed by sentence punctuation is
+# stripped, so "Unchanged thesis, but …" keeps its grammar.
+_LEADING_MARKER_RE = re.compile(
+    r"^[\W_]*(?:unchanged|carried(?:\s+(?:forward|over))?)\s*[.:;—–]+\s*|"
+    r"^[\W_]*(?:unchanged|carried(?:\s+(?:forward|over))?)\s+[-]+\s+",
+    re.IGNORECASE,
+)
+# Sidecar {key: 'YYYY-MM-DD' last changed} — the tracker itself is a flat
+# dict[str, str], so without this the key-cap drop order would be arbitrary.
+# Deliberately NOT named macro_narrative_*.json (prune() treats those as
+# dated backups).
+_TRACKER_CHANGED_FILE = "key_state_tracker_changed.json"
+
+
+def _is_placeholder(value: str) -> bool:
+    """True only for a bare marker ("Unchanged.", "Carried from prior
+    session") — never when substantive text follows it."""
+    m = _PLACEHOLDER_MARKER_RE.match(value or "")
+    if m is None:
+        return False
+    rest = _WORD_RE.findall(value[m.end():].lower())
+    return all(w in _PLACEHOLDER_FILLER for w in rest)
+
+
+def _strip_leading_marker(value: str) -> str:
+    """Drop a leading "Unchanged." / "Carried —" from a substantive value."""
+    stripped = _LEADING_MARKER_RE.sub("", value, count=1).strip()
+    return stripped or value
+
+
+def _clip(value: str, limit: int = TRACKER_MAX_VALUE_CHARS) -> str:
+    value = value.strip()
+    if len(value) <= limit:
+        return value
+    return value[: limit - 1].rstrip() + "…"
 
 
 def _atomic_write(path: Path, data: str):
@@ -48,8 +117,91 @@ class NewsStore:
                 logger.warning("Failed to load macro narrative")
         return None
 
-    def save_macro_narrative(self, narrative: dict):
+    def _load_tracker_changed(self) -> dict[str, str]:
+        path = self.data_dir / _TRACKER_CHANGED_FILE
+        try:
+            data = json.loads(path.read_text())
+        except (OSError, json.JSONDecodeError):
+            return {}
+        if not isinstance(data, dict):
+            return {}
+        return {str(k): str(v) for k, v in data.items()}
+
+    def _bound_tracker(self, tracker: dict, previous: dict) -> tuple[dict, dict]:
+        """Apply the key_state_tracker guards; returns (tracker, last_changed).
+
+        1. A bare placeholder value ("Unchanged." / "Carried from prior
+           session") for a key whose previous value is real state keeps the
+           OLD text — the placeholder carries no state and would erase the
+           real one. A marker followed by substantive text ("Unchanged. VRT
+           now bullish…") is NEW state: it is kept, minus the leading marker.
+        2. Values are clipped to TRACKER_MAX_VALUE_CHARS.
+        3. Over TRACKER_MAX_KEYS keys → keep the most recently CHANGED ones
+           (sidecar dates; a key the model changed today counts as today,
+           an untracked pre-existing key as oldest), warn on the rest.
+        """
+        today = str(et_today())
+        changed_on = self._load_tracker_changed()
+        out: dict[str, str] = {}
+        last_changed: dict[str, str] = {}
+        carried: list[str] = []
+        for raw_key, raw_val in tracker.items():
+            key = str(raw_key)
+            val = "" if raw_val is None else str(raw_val)
+            old = previous.get(key)
+            old = None if old is None else str(old)
+            if _is_placeholder(val):
+                # Never restore an old value that is itself a bare marker.
+                if old is not None and not _is_placeholder(old):
+                    val = old
+                    carried.append(key)
+            else:
+                val = _strip_leading_marker(val)
+            val = _clip(val)
+            out[key] = val
+            if old is not None and _clip(old) == val:
+                last_changed[key] = changed_on.get(key, "")
+            else:
+                last_changed[key] = today
+        if carried:
+            logger.info(
+                "Macro narrative: %d tracker value(s) were placeholders "
+                "('Unchanged'/'Carried') — kept the previous state text: %s",
+                len(carried), carried,
+            )
+        if len(out) > TRACKER_MAX_KEYS:
+            order = {k: i for i, k in enumerate(out)}
+            ranked = sorted(out, key=lambda k: (last_changed.get(k, ""), -order[k]),
+                            reverse=True)
+            keep = set(ranked[:TRACKER_MAX_KEYS])
+            dropped = [k for k in out if k not in keep]
+            logger.warning(
+                "Macro narrative key_state_tracker has %d keys (> %d) — dropping "
+                "the %d least recently changed: %s",
+                len(out), TRACKER_MAX_KEYS, len(dropped), dropped,
+            )
+            out = {k: v for k, v in out.items() if k in keep}
+            last_changed = {k: last_changed[k] for k in out}
+        return out, last_changed
+
+    def save_macro_narrative(self, narrative: dict) -> dict:
+        """Persist the narrative after bounding its key_state_tracker (see
+        _bound_tracker). Returns the narrative as saved so the caller can
+        hand every consumer (daily report, PM) the same guarded tracker."""
         path = self.data_dir / "macro_narrative.json"
+        if isinstance(narrative, dict) and isinstance(narrative.get("key_state_tracker"), dict):
+            previous = self.load_macro_narrative() or {}
+            prev_tracker = previous.get("key_state_tracker") if isinstance(previous, dict) else None
+            tracker, last_changed = self._bound_tracker(
+                narrative["key_state_tracker"],
+                prev_tracker if isinstance(prev_tracker, dict) else {},
+            )
+            narrative = {**narrative, "key_state_tracker": tracker}
+            try:
+                _atomic_write(self.data_dir / _TRACKER_CHANGED_FILE,
+                              json.dumps(last_changed, indent=2, ensure_ascii=False))
+            except OSError as exc:
+                logger.warning("Failed to write tracker last-changed sidecar: %s", exc)
         # Keep a dated backup before overwriting
         backup = self.data_dir / f"macro_narrative_{et_today()}.json"
         if path.exists() and not backup.exists():
@@ -59,6 +211,7 @@ class NewsStore:
                 pass
         _atomic_write(path, json.dumps(narrative, indent=2, ensure_ascii=False))
         logger.info("Macro narrative updated → %s", path)
+        return narrative
 
     # ── Daily Reports ──
 

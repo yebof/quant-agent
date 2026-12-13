@@ -6,7 +6,7 @@ import time
 import uuid
 from datetime import date
 from pathlib import Path
-from src.trading_calendar import et_now, et_today, session_date_key
+from src.trading_calendar import ET, et_now, et_today, session_date_key
 
 # Earnings preprocess throughput knobs (2026-09-24). Budget = wall-clock after
 # session start past which no NEW filing analysis is started (in-flight ones
@@ -50,7 +50,7 @@ from src.data.news import NewsDataProvider
 from src.data.news_store import NewsStore
 from src.data.macro_store import MacroStore
 from src.data.tech_store import TechStore
-from src.agents.base import load_logged_json
+from src.agents.base import load_logged_json, load_logged_tech_analyses
 from src.agents.tech_analyst import TechAnalystAgent
 # Re-exported for backward-compat with tests that patch
 # `src.pipeline.compute_indicators` (the name historically lived here).
@@ -72,8 +72,9 @@ from src.pipeline_stages import (
     ExecutionStage,
     MorningResearchStage,
     RiskStage,
+    _entry_limit_pad,
 )
-from src.portfolio_constructor import PortfolioConstructor
+from src.portfolio_constructor import ConstructorConfig, PortfolioConstructor
 from src.storage.db import Database
 from src.models import (
     NewsIntelligenceReport,
@@ -285,18 +286,21 @@ class TradingPipeline:
             api_key=_key_for(config.llm.tech_analyst_model),
             model=config.llm.tech_analyst_model,
             max_tokens=config.llm.get_max_tokens("tech_analyst"),
+            effort=config.llm.get_effort("tech_analyst"),
             **_fallback_kwargs("tech_analyst"),
         )
         self.portfolio_manager = PortfolioManagerAgent(
             api_key=_key_for(config.llm.portfolio_manager_model),
             model=config.llm.portfolio_manager_model,
             max_tokens=config.llm.get_max_tokens("portfolio_manager"),
+            effort=config.llm.get_effort("portfolio_manager"),
             **_fallback_kwargs("portfolio_manager"),
         )
         self.risk_manager = RiskManagerAgent(
             api_key=_key_for(config.llm.risk_manager_model),
             model=config.llm.risk_manager_model,
             max_tokens=config.llm.get_max_tokens("risk_manager"),
+            effort=config.llm.get_effort("risk_manager"),
             **_fallback_kwargs("risk_manager"),
         )
         self.risk_engine = RiskRuleEngine(RiskConfig(
@@ -317,27 +321,34 @@ class TradingPipeline:
             api_key=_key_for(config.llm.position_reviewer_model),
             model=config.llm.position_reviewer_model,
             max_tokens=config.llm.get_max_tokens("position_reviewer"),
+            effort=config.llm.get_effort("position_reviewer"),
             **_fallback_kwargs("position_reviewer"),
         )
         self.evening_analyst = EveningAnalystAgent(
             api_key=_key_for(config.llm.evening_analyst_model),
             model=config.llm.evening_analyst_model,
             max_tokens=config.llm.get_max_tokens("evening_analyst"),
+            effort=config.llm.get_effort("evening_analyst"),
             **_fallback_kwargs("evening_analyst"),
         )
         self.news_analyst = NewsAnalystAgent(
             api_key=_key_for(config.llm.news_analyst_model),
             model=config.llm.news_analyst_model,
             max_tokens=config.llm.get_max_tokens("news_analyst"),
+            effort=config.llm.get_effort("news_analyst"),
             **_fallback_kwargs("news_analyst"),
         )
         self.macro_analyst = MacroAnalystAgent(
             api_key=_key_for(config.llm.macro_analyst_model),
             model=config.llm.macro_analyst_model,
             max_tokens=config.llm.get_max_tokens("macro_analyst"),
+            effort=config.llm.get_effort("macro_analyst"),
             **_fallback_kwargs("macro_analyst"),
         )
-        self.news_provider = NewsDataProvider()
+        self.news_provider = NewsDataProvider(
+            alpaca_api_key=config.api_keys.alpaca_key,
+            alpaca_secret_key=config.api_keys.alpaca_secret,
+        )
         self.news_store = NewsStore()
         self.macro_store = MacroStore()
         self.tech_store = TechStore()
@@ -345,12 +356,14 @@ class TradingPipeline:
             api_key=_key_for(config.llm.earnings_analyst_model),
             model=config.llm.earnings_analyst_model,
             max_tokens=config.llm.get_max_tokens("earnings_analyst"),
+            effort=config.llm.get_effort("earnings_analyst"),
             **_fallback_kwargs("earnings_analyst"),
         )
         self.meta_reflector = MetaReflectorAgent(
             api_key=_key_for(config.llm.meta_reflector_model),
             model=config.llm.meta_reflector_model,
             max_tokens=config.llm.get_max_tokens("meta_reflector"),
+            effort=config.llm.get_effort("meta_reflector"),
             **_fallback_kwargs("meta_reflector"),
         )
         self.earnings_provider = EarningsDataProvider()
@@ -368,7 +381,11 @@ class TradingPipeline:
         # Deterministic Target → Orders translator. Phase 2 of the architecture:
         # the LLM (PM) emits TargetPositions (intent); the constructor does the
         # math that turns intent into concrete TradeDecision orders.
-        self.portfolio_constructor = PortfolioConstructor()
+        # The constructor mirrors ExecutionStage's entry pad so the R/R it
+        # shows the RM is computed at the same padded price execution gates on.
+        self.portfolio_constructor = PortfolioConstructor(
+            ConstructorConfig(entry_limit_pad=_entry_limit_pad(self)),
+        )
         # Phase 4 #1: morning research stage — parallel macro/news/tech/earnings
         # fan-out extracted from the inline nested-function block.
         self.morning_research_stage = MorningResearchStage(
@@ -567,8 +584,9 @@ class TradingPipeline:
                 mv = parked.market_value
                 if isinstance(mv, (int, float)) and math.isfinite(mv) and mv > 0:
                     cash = cash + mv
-        # Core beta sleeve: same contract — hidden from exposure math (it
-        # shrinks 1:1 as single names deploy) and credited as FUNDABLE cash
+        # Core beta sleeve: same contract — hidden from exposure math (its
+        # target falls by regime fraction × 1pp per pp of single names
+        # deployed) and credited as FUNDABLE cash
         # (ExecutionStage sells it, after the T-bills, before BUYs submit).
         core = self._core_beta()
         if core is not None:
@@ -1048,7 +1066,10 @@ class TradingPipeline:
         ``None`` when the symbol must be skipped — stop-clear failed, the
         submit raised, or the broker rejected. In every skip case the
         protective stops are already restored (or were never cancelled), so
-        the caller just ``continue``s with no naked-position window.
+        the caller just ``continue``s with no naked-position window — except
+        when the stop cancels did not settle within the wait (or the in-line
+        restore failed): then the write-ahead row is left for the next
+        session's drain, which restores coverage once the broker converges.
 
         The caller owns qty/price selection, ``insert_trade``, the orders list,
         and any accounting (projected_proceeds, sell_order_ids); this owns the
@@ -1085,6 +1106,37 @@ class TradingPipeline:
                 "reject the SELL on held_for_orders)", label, symbol,
             )
             return None
+        # audit 2026-12 (#1): Alpaca settles a stop cancel asynchronously
+        # (1-11s at the open) and keeps the shares held_for_orders until it
+        # does — 5 of 20 morning protected SELLs were rejected 40310000 ~0.5s
+        # after the cancel, and the in-line restore failed the same way. Wait
+        # for the cancels to settle BEFORE the live-qty re-read (a
+        # pending_cancel stop can still trigger, so the re-read below is only
+        # trustworthy once they are terminal). On timeout: do not submit, do
+        # not restore in-line (it would hit the same hold) — the write-ahead
+        # row stays and the next session's drain restores coverage once the
+        # broker has converged.
+        stop_filled_qty = 0.0
+        if stop_specs:
+            settled, stop_specs, stop_filled_qty = self._settle_stop_cancels(
+                symbol, stop_specs, wal_row_id,
+            )
+            if not settled:
+                if wal_row_id is None:
+                    # The write-ahead insert failed earlier — retry it so the
+                    # drain has a recovery intent (sentinel row → restore
+                    # from the live position once the broker converges).
+                    wal_row_id = self._write_ahead_protection_restore(
+                        symbol, position_qty_before_sell, stop_specs,
+                    )
+                logger.error(
+                    "%s: NOT submitting %s — cancelled protective stop(s) are "
+                    "still pending_cancel after the settle wait (the SELL would "
+                    "be rejected on held_for_orders). WAL row %s left in place: "
+                    "the next session's drain restores coverage.",
+                    label, symbol, wal_row_id,
+                )
+                return None
         # 2026-09-22 review (CCJ 2026-09-01): the caller's qty comes from a
         # position snapshot taken at session start. Between that snapshot
         # and this point a GTC stop can fill — 39 of CCJ's 56 shares had
@@ -1097,6 +1149,30 @@ class TradingPipeline:
         live_qty = self._live_long_qty(symbol)
         if isinstance(live_qty, bool) or not isinstance(live_qty, (int, float)):
             live_qty = None  # unknown (lookup failed / fully-mocked seam) → snapshot
+        if live_qty is None and stop_filled_qty > 0:
+            # The re-read failed, but the settle wait already told us a stop
+            # SOLD shares while pending_cancel — the snapshot is known stale.
+            # Use snapshot − stop fills as the best bound instead (a full
+            # stop fill + a failed re-read would otherwise SELL into a flat
+            # position and open a short; audit 2026-12 #1 review).
+            known_left = position_qty_before_sell - stop_filled_qty
+            if known_left <= 1e-9:
+                logger.warning(
+                    "%s: %s protective stop(s) filled %s of the %s snapshot "
+                    "shares while pending_cancel and the live re-read failed — "
+                    "NOT submitting the SELL (it would open a short). WAL row "
+                    "%s left for the drain to reconcile against the live "
+                    "position.", label, symbol, self._format_qty(stop_filled_qty),
+                    self._format_qty(position_qty_before_sell), wal_row_id,
+                )
+                return None
+            logger.warning(
+                "%s: %s live re-read failed after stop fill(s) of %s while "
+                "pending_cancel — clamping to snapshot − fills = %s",
+                label, symbol, self._format_qty(stop_filled_qty),
+                self._format_qty(known_left),
+            )
+            live_qty = known_left
         if live_qty is not None:
             if live_qty <= 0:
                 logger.warning(
@@ -1150,15 +1226,17 @@ class TradingPipeline:
             # restored; the others rode naked until drain).
             logger.error("%s: submit failed for %s: %s", label, symbol, exc)
             if stop_specs:
-                self.broker._restore_stop_orders(
-                    symbol, stop_specs, check_idempotency=False,
+                self._restore_stops_after_failed_sell(
+                    symbol, stop_specs, wal_row_id, label,
+                    position_qty_before_sell=position_qty_before_sell,
                 )
             return None
         if not self._order_accepted(order, symbol, "sell"):
             # Broker rejected — restore the stops we just cancelled.
             if stop_specs:
-                self.broker._restore_stop_orders(
-                    symbol, stop_specs, check_idempotency=False,
+                self._restore_stops_after_failed_sell(
+                    symbol, stop_specs, wal_row_id, label,
+                    position_qty_before_sell=position_qty_before_sell,
                 )
             return None
         # audit F5: tag the order dict so the notifier's intervention banner +
@@ -1174,6 +1252,147 @@ class TradingPipeline:
             "specs": stop_specs, "wal_row_id": wal_row_id,
         }
         return order, prot
+
+    # Cancel-settle ceiling for protected SELLs: the slowest observed Alpaca
+    # cancel at the open took 11.2s (GME 2026-10-06), so 5s would not do.
+    _STOP_CANCEL_SETTLE_TIMEOUT_S = 15.0
+
+    def _settle_stop_cancels(
+        self,
+        symbol: str,
+        stop_specs: list[dict],
+        wal_row_id: int | None,
+        *,
+        adjust: bool = True,
+    ) -> tuple[bool, list[dict], float]:
+        """Block until the just-cancelled protective stops are terminal.
+
+        Returns ``(settled, specs, stop_filled_qty)``. ``specs`` is
+        ``stop_specs`` with any shares a stop SOLD while pending_cancel
+        removed (a fully filled stop is dropped, a partly filled one shrinks)
+        — restoring those would over-protect a position that no longer holds
+        them. ``stop_filled_qty`` is the total of those shares, so the caller
+        can bound the SELL qty even if its live re-read fails. The WAL row is
+        re-written to match (best-effort; the drain also collapses to the
+        live position). ``settled=False`` on timeout or an unexpected error:
+        the caller must not submit.
+        """
+        waiter = getattr(self.broker, "wait_for_cancels_settled", None)
+        if not callable(waiter):
+            return True, stop_specs, 0.0
+        ids = [str(s.get("id")) for s in stop_specs if s.get("id")]
+        if not ids:
+            return True, stop_specs, 0.0
+        try:
+            result = waiter(
+                symbol, ids, timeout_seconds=self._STOP_CANCEL_SETTLE_TIMEOUT_S,
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.error(
+                "cancel-settle wait raised for %s: %s — treating as unsettled",
+                symbol, exc,
+            )
+            return False, stop_specs, 0.0
+        if not (isinstance(result, tuple) and len(result) == 2):
+            # Fully-mocked broker seam (tests) — nothing to wait on.
+            return True, stop_specs, 0.0
+        settled, outcomes = result
+        if not settled:
+            return False, stop_specs, 0.0
+        if not adjust:
+            return True, stop_specs, 0.0
+        outcomes = outcomes if isinstance(outcomes, dict) else {}
+        adjusted: list[dict] = []
+        changed = False
+        total_filled = 0.0
+        for spec in stop_specs:
+            out = outcomes.get(str(spec.get("id"))) or {}
+            try:
+                filled = float(out.get("filled_qty") or 0)
+            except (TypeError, ValueError):
+                filled = 0.0
+            if filled <= 0:
+                adjusted.append(spec)
+                continue
+            changed = True
+            total_filled += filled
+            remaining = float(spec.get("qty", 0) or 0) - filled
+            logger.warning(
+                "%s protective stop %s FILLED %s share(s) while pending_cancel "
+                "(status=%s) — dropping them from the restore specs",
+                symbol, spec.get("id"), self._format_qty(filled),
+                out.get("status"),
+            )
+            if remaining > 1e-9:
+                adjusted.append({**spec, "qty": remaining})
+        if changed and wal_row_id is not None:
+            import json as _json
+            try:
+                self.db.update_pending_protection_restore_specs(
+                    wal_row_id, _json.dumps(adjusted),
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "WAL: failed to narrow row %d specs for %s after a stop "
+                    "fill: %s (drain collapses to the live position)",
+                    wal_row_id, symbol, exc,
+                )
+        return True, adjusted, total_filled
+
+    def _restore_stops_after_failed_sell(
+        self,
+        symbol: str,
+        stop_specs: list[dict],
+        wal_row_id: int | None,
+        label: str,
+        *,
+        position_qty_before_sell: float | None = None,
+    ) -> None:
+        """In-line restore when the protected SELL never reached the broker
+        (submit raised / rejected). Waits for the cancels to settle first —
+        restoring while a cancel is still pending is rejected on the same
+        held_for_orders hold. The write-ahead row is never discharged here:
+        on success the drain no-ops it idempotently, on any failure it is the
+        recovery path (re-written here if the original insert had failed)."""
+        def _ensure_wal() -> None:
+            if wal_row_id is None and position_qty_before_sell is not None:
+                self._write_ahead_protection_restore(
+                    symbol, position_qty_before_sell, stop_specs,
+                )
+        # adjust=False: stop_specs were already narrowed by the pre-submit
+        # settle; re-applying the fill outcomes would subtract them twice.
+        settled, _, _ = self._settle_stop_cancels(
+            symbol, stop_specs, None, adjust=False,
+        )
+        if not settled:
+            logger.error(
+                "%s: %s stop cancel(s) still unsettled after the failed SELL — "
+                "not restoring in-line; WAL row %s drives the restore next "
+                "session", label, symbol, wal_row_id,
+            )
+            _ensure_wal()
+            return
+        try:
+            result = self.broker._restore_stop_orders(
+                symbol, stop_specs, check_idempotency=False,
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.error(
+                "%s: in-line stop restore raised for %s: %s — WAL row %s "
+                "drives the restore next session", label, symbol, exc, wal_row_id,
+            )
+            _ensure_wal()
+            return
+        failed = None
+        if isinstance(result, tuple) and len(result) == 2:
+            failed = result[1]
+        if failed:
+            logger.error(
+                "%s: in-line stop restore for %s left %d spec(s) unplaced — "
+                "WAL row %s drives the restore next session",
+                label, symbol, len(failed), wal_row_id,
+            )
+            _ensure_wal()
 
     def _finalize_pending_protections(
         self,
@@ -2208,11 +2427,16 @@ class TradingPipeline:
                 continue
             fill_qty = info.get("filled_qty") or None
             fill_price = info.get("filled_avg_price") or None
+            # Broker fill time (audit 2026-12 #13/#14): a GTC TRAIL_STOP that
+            # fills days after placement must be dated to its FILL, not to
+            # when it was placed or when this reconciler happened to run.
+            fill_at = info.get("filled_at") or None
             if status in terminal_ok:
                 self.db.update_trade_fill(
                     broker_order_id=order_id, fill_status="filled",
                     fill_qty=fill_qty,
                     fill_price=fill_price,
+                    fill_at=fill_at,
                 )
                 logger.info(
                     "Reconciled %s: filled (qty=%s, avg=$%s)",
@@ -2223,6 +2447,7 @@ class TradingPipeline:
                     broker_order_id=order_id, fill_status=status,
                     fill_qty=fill_qty,
                     fill_price=fill_price,
+                    fill_at=fill_at if fill_qty else None,
                 )
                 if fill_qty and float(fill_qty) > 0:
                     logger.warning(
@@ -2234,6 +2459,262 @@ class TradingPipeline:
                     logger.warning("Reconciled %s: did NOT fill (status=%s)", order_id, status)
             # Non-terminal statuses (new, accepted, partially_filled) stay
             # 'submitted' for the next reconciliation pass to pick up.
+
+    # Sleeve vehicles are rule-managed; their exits are never "stop-outs" of
+    # an LLM position. Defaults cover a sleeve that is disabled in config
+    # today but still has historical orders at the broker.
+    _SLEEVE_DEFAULT_SYMBOLS = ("SPY", "SGOV")
+    _BROKER_STOP_ORDER_TYPES = frozenset(("stop", "stop_limit", "trailing_stop"))
+
+    def _sleeve_symbols(self) -> set[str]:
+        out = set(self._SLEEVE_DEFAULT_SYMBOLS)
+        for helper in (self._sweeper(), self._core_beta()):
+            sym = getattr(helper, "symbol", None) if helper is not None else None
+            if isinstance(sym, str) and sym:
+                out.add(sym)
+        return out
+
+    def _sync_broker_stop_exits(self) -> int:
+        """Record broker-triggered SELL fills that have no trades row.
+
+        Audit 2026-12 #13: entry-protection GTC stop-limits and the stops
+        restore/reprotect re-create get new broker ids that are never written
+        to trades. When the broker fills one, the exit was invisible: FIFO
+        calibration kept the lot open forever (25 phantom lots, the 45-day
+        win rate PM/reviewer read was off by ~19pp) and evening watched
+        positions vanish with no exit. This writes them to the SEPARATE
+        broker_stop_exits table — never to trades, whose every write must
+        pass _order_accepted() (there is no submit of ours here; these are
+        broker-confirmed FILLED stop / stop_limit / trailing_stop orders
+        only). Sleeve symbols are excluded.
+
+        GTC orders live up to ~90 days and Alpaca filters on SUBMISSION
+        time, so the lookback is 95 days (a one-year sweep on the very first
+        run backfills history); inserts are idempotent on the broker id.
+        Orders that ARE in trades get their broker fill time back-filled
+        into trades.fill_at when it is still NULL (legacy filled rows).
+        Best-effort: any failure is logged and returns 0.
+        """
+        from datetime import datetime as _dt, timedelta as _td, timezone as _tz
+        lister = getattr(self.broker, "list_filled_sell_orders", None)
+        if not callable(lister):
+            return 0
+        try:
+            first_run = self.db.count_broker_stop_exits() == 0
+            lookback = 365 if first_run else 95
+            orders = lister(_dt.now(_tz.utc) - _td(days=lookback))
+            if not isinstance(orders, list) or not orders:
+                return 0
+            sleeves = self._sleeve_symbols()
+            known = self.db.known_trade_order_ids(o.get("order_id") for o in orders)
+            # Only ledger rows still missing their broker fill time get an
+            # UPDATE — after the first pass that's ~none, so the sync no
+            # longer issues one locked UPDATE+commit per known order every
+            # session.
+            try:
+                needs_fill_at = self.db.order_ids_missing_fill_at(known)
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("fill_at pre-select failed: %s", exc)
+                needs_fill_at = set()
+            if not isinstance(needs_fill_at, (set, frozenset, list, tuple)):
+                needs_fill_at = set()
+            added = 0
+            for o in orders:
+                oid = o.get("order_id")
+                sym = o.get("symbol") or ""
+                if oid and oid in known:
+                    # Already in the ledger: just date it by the broker fill
+                    # (rows reconciled before trades.fill_at existed).
+                    if oid in needs_fill_at:
+                        try:
+                            self.db.backfill_fill_at(oid, o["filled_at"])
+                        except Exception as exc:  # noqa: BLE001
+                            logger.debug("fill_at backfill failed for %s: %s", oid, exc)
+                    continue
+                if not oid or not sym or sym in sleeves:
+                    continue
+                # Only broker-TRIGGERED orders. A market/limit SELL missing
+                # from trades by id is one of OUR legacy rows written before
+                # broker ids were stored (2026-04, NULL broker_order_id) —
+                # recording it would count that exit twice.
+                if (o.get("order_type") or "") not in self._BROKER_STOP_ORDER_TYPES:
+                    continue
+                if self.db.insert_broker_stop_exit(
+                    broker_order_id=oid, symbol=sym, qty=o["qty"],
+                    fill_price=o["fill_price"], filled_at=o["filled_at"],
+                    order_type=o.get("order_type"),
+                ):
+                    added += 1
+                    logger.info(
+                        "broker stop exit recorded: %s %s sh @ $%.2f filled %s UTC "
+                        "(%s, order %s — no trades row)",
+                        sym, self._format_qty(float(o["qty"])),
+                        float(o["fill_price"]), o["filled_at"],
+                        o.get("order_type") or "?", oid,
+                    )
+            return added
+        except Exception as exc:  # noqa: BLE001 — observability, never fatal
+            logger.warning("broker stop-exit sync failed (non-fatal): %s", exc)
+            return 0
+
+    def _build_stop_exits_for_evening(self, lookback_days: int = 5) -> list[dict]:
+        """Broker-triggered stop exits filled in the last `lookback_days`
+        ET calendar days (today included), for evening's input.
+
+        Two sources: filled TRAIL_STOP trades rows dated by their broker
+        fill time (COALESCE(fill_at, timestamp)), and broker_stop_exits rows
+        (entry-protection / restored stops with no trades row). Each row
+        carries the entry price of the last executed BUY before the fill
+        and the realized %. Sleeve symbols are excluded. These are NOT
+        discretionary SELL decisions — they are shown so a holding missing
+        from positions is read as a normal stop-out, not a ledger gap; they
+        stay out of the SELL-grading loop. Best-effort: [] on failure.
+        """
+        from datetime import timedelta as _td
+        try:
+            today = et_today()
+            since_utc, _ = Database._et_day_utc_bounds(today - _td(days=lookback_days - 1))
+            _, until_utc = Database._et_day_utc_bounds(today)
+            today_start_utc, _ = Database._et_day_utc_bounds(today)
+            sleeves = self._sleeve_symbols()
+            rows: list[dict] = []
+            for t in self.db.get_filled_trail_stops(since_utc, until_utc):
+                when = t.get("fill_at") or t.get("timestamp") or ""
+                rows.append({
+                    "symbol": t.get("symbol"),
+                    "qty": float(t.get("fill_qty") or t.get("qty") or 0),
+                    "fill_price": float(t.get("fill_price") or t.get("price") or 0),
+                    "filled_at": when,
+                    "source": "trailing stop (TRAIL_STOP)",
+                })
+            for b in self.db.get_broker_stop_exits(since_utc=since_utc, until_utc=until_utc):
+                rows.append({
+                    "symbol": b.get("symbol"),
+                    "qty": float(b.get("qty") or 0),
+                    "fill_price": float(b.get("fill_price") or 0),
+                    "filled_at": b.get("filled_at") or "",
+                    "source": f"broker {b.get('order_type') or 'stop'} (entry-protection / restored stop)",
+                })
+            out: list[dict] = []
+            for r in rows:
+                sym = r.get("symbol") or ""
+                if not sym or sym in sleeves or r["qty"] <= 0 or r["fill_price"] <= 0:
+                    continue
+                entry = None
+                buy = self.db.get_last_buy_before(sym, r["filled_at"])
+                if buy:
+                    try:
+                        entry = float(buy.get("fill_price") or buy.get("price") or 0) or None
+                    except (TypeError, ValueError):
+                        entry = None
+                r["entry_price"] = entry
+                r["realized_pct"] = (
+                    round((r["fill_price"] / entry - 1) * 100, 2) if entry else None
+                )
+                r["is_today"] = r["filled_at"] >= today_start_utc
+                r["fill_date_et"] = self._utc_sql_to_et_date(r["filled_at"])
+                out.append(r)
+            out.sort(key=lambda r: r["filled_at"], reverse=True)
+            return out[:15]
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("evening stop-exit feed failed (proceeding without): %s", exc)
+            return []
+
+    # Exits whose sale realizes P&L against yesterday's close. Buys don't
+    # realize; sleeve sells do (they are part of NAV).
+    _NON_EXIT_ACTIONS = frozenset(
+        ("BUY", "SWEEP_BUY", "CORE_BETA_BUY", "COVER_SHORT", "HOLD"),
+    )
+
+    def _prior_close(self, symbol: str) -> float | None:
+        """Last daily close strictly before today (ET), from broker bars."""
+        try:
+            bars = self.broker.get_bars(symbol, lookback_days=10)
+        except Exception:  # noqa: BLE001
+            return None
+        if not isinstance(bars, list):
+            return None
+        today = et_today()
+        prior = [b for b in bars if getattr(b, "date", None) is not None
+                 and b.date < today]
+        if not prior:
+            return None
+        try:
+            px = float(prior[-1].close)
+        except (TypeError, ValueError, AttributeError):
+            return None
+        return px if px > 0 else None
+
+    def _build_pnl_reconciliation(
+        self, all_positions, daily_pnl: float, stop_exits: list[dict] | None = None,
+    ) -> str:
+        """Deterministic attribution line for evening (audit 2026-12 #24).
+
+        Σ broker intraday P&L over EVERY position (sleeves included — SGOV is
+        ~80% of NAV) + P&L realized today on exits measured against the prior
+        close, vs the NAV-level daily P&L. The residual is labelled rather
+        than explained away: post-close marks, dividends and fees are not
+        observable here. "" when nothing could be computed.
+        """
+        try:
+            held = 0.0
+            for p in all_positions or []:
+                try:
+                    held += float(getattr(p, "unrealized_intraday_pnl", 0.0) or 0.0)
+                except (TypeError, ValueError):
+                    continue
+            exits: list[tuple[str, float, float]] = []
+            for t in self.db.get_trades(
+                limit=200, today_only=True, executed_only=True, by_fill_time=True,
+            ):
+                if (t.get("action") or "") in self._NON_EXIT_ACTIONS:
+                    continue
+                t = self._actualize_trade_row(t)
+                exits.append((t.get("symbol") or "", float(t.get("qty") or 0),
+                              float(t.get("price") or 0)))
+            for r in stop_exits or []:
+                if r.get("is_today") and str(r.get("source", "")).startswith("broker"):
+                    exits.append((r.get("symbol") or "", float(r.get("qty") or 0),
+                                  float(r.get("fill_price") or 0)))
+            realized = 0.0
+            unpriced = 0
+            closes: dict[str, float | None] = {}
+            for sym, qty, px in exits:
+                if not sym or qty <= 0 or px <= 0:
+                    continue
+                if sym not in closes:
+                    closes[sym] = self._prior_close(sym) if len(closes) < 12 else None
+                ref = closes[sym]
+                if ref is None:
+                    unpriced += 1
+                    continue
+                realized += qty * (px - ref)
+            explained = held + realized
+            residual = float(daily_pnl) - explained
+            line = (
+                "P&L reconciliation (deterministic): Σ today's P&L of all positions "
+                f"incl. rule-managed sleeves ${held:+,.2f} + realized on today's exits "
+                f"vs prior close ${realized:+,.2f} = ${explained:+,.2f}; NAV daily P&L "
+                f"${float(daily_pnl):+,.2f}; residual ${residual:+,.2f} "
+                "(post-close marks / dividends / fees)"
+            )
+            if unpriced:
+                line += (
+                    f"; {unpriced} exit(s) had no prior close and sit in the residual"
+                )
+            return line + "."
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("evening P&L reconciliation failed: %s", exc)
+            return ""
+
+    @staticmethod
+    def _utc_sql_to_et_date(ts: str) -> str:
+        from datetime import datetime as _dt, timezone as _tz
+        try:
+            dt = _dt.strptime(ts[:19], "%Y-%m-%d %H:%M:%S").replace(tzinfo=_tz.utc)
+        except (TypeError, ValueError):
+            return (ts or "")[:10]
+        return dt.astimezone(ET).date().isoformat()
 
     def _reconcile_orphan_pending_submits(self) -> int:
         """Resolve BUY write-ahead orphans (audit F4).
@@ -3033,6 +3514,125 @@ class TradingPipeline:
         out.sort(key=lambda r: r["sell_date"], reverse=True)
         return out[:10]
 
+    # Deterministic SELL tape grade (audit 2026-12 #34). Thresholds are in
+    # ATR units of the move since exit RELATIVE to SPY: a name that out-ran
+    # the index by ≥1.5 ATR after we sold was sold early; ≥3 ATR, wrongly.
+    #
+    # Measured at MATURITY, at read time (`_build_trade_grade_summary`), never
+    # at evening: evening grades a sell 0-2 days after the exit, when there is
+    # no post-exit SPY bar yet — the SPY leg collapsed to 0 and a pure beta
+    # day graded as "premature" (review of the #34 change). So the grade only
+    # exists once both the stock and SPY have ≥ _TAPE_HORIZON_DAYS daily bars
+    # after the sell date, and both legs are marked at the SAME bar date's
+    # close. Younger sells carry no tape grade; the reviewer falls back to
+    # the evening LLM grade for them.
+    _TAPE_HORIZON_DAYS = 5
+    _TAPE_PREMATURE_ATR = 1.5
+    _TAPE_WRONG_ATR = 3.0
+    _TAPE_FALLBACK_ATR_PCT = 2.0   # when bars are too short for ATR14
+    # Sells in the reviewer's 14-insight window are up to ~1 month old; the
+    # bars must also cover the 15 pre-exit sessions ATR14 needs.
+    _TAPE_BARS_LOOKBACK_DAYS = 90
+    # Bound the read-time broker calls (one get_bars per distinct symbol).
+    _TAPE_MAX_SYMBOLS = 20
+    # 5 trading days can't have elapsed in fewer calendar days than this —
+    # cheap pre-filter so young sells never trigger a bar fetch.
+    _TAPE_MIN_CALENDAR_AGE_DAYS = 7
+
+    @staticmethod
+    def _atr_pct(bars, ref_price: float, period: int = 14) -> float | None:
+        """ATR(period) of daily bars as % of ref_price (None if too short)."""
+        if not bars or len(bars) < period + 1 or ref_price <= 0:
+            return None
+        trs = []
+        for prev, cur in zip(bars[-period - 1:-1], bars[-period:]):
+            try:
+                trs.append(max(cur.high - cur.low, abs(cur.high - prev.close),
+                               abs(cur.low - prev.close)))
+            except (TypeError, AttributeError):
+                return None
+        return sum(trs) / len(trs) / ref_price * 100
+
+    def _compute_sell_tape_grade(
+        self, sell: dict, spy_bars: list, bars: list | None = None,
+    ) -> dict | None:
+        """Matured tape grade for one SELL (`symbol`, `sell_date`,
+        `sell_price`). Stock leg: sell fill → close of the t+5 trading-day
+        bar; SPY leg: SPY close on the sell date → SPY close on that SAME
+        t+5 bar date. Returns None — never a partial measurement — when
+        either leg lacks the bars (sell younger than t+5, SPY bar missing
+        for the date, unusable inputs). `bars` = the symbol's daily bars
+        when the caller already has them, else fetched from the broker."""
+        from datetime import date as _date
+        sym = sell.get("symbol")
+        try:
+            sell_px = float(sell.get("sell_price") or 0)
+            sell_day = _date.fromisoformat(str(sell.get("sell_date"))[:10])
+        except (TypeError, ValueError):
+            return None
+        if not sym or sell_px <= 0:
+            return None
+        if bars is None:
+            try:
+                bars = self.broker.get_bars(
+                    sym, lookback_days=self._TAPE_BARS_LOOKBACK_DAYS)
+            except Exception:  # noqa: BLE001
+                bars = []
+        bars = bars if isinstance(bars, list) else []
+        upto = [b for b in bars if getattr(b, "date", None) and b.date <= sell_day]
+        after = [b for b in bars if getattr(b, "date", None) and b.date > sell_day]
+        if len(after) < self._TAPE_HORIZON_DAYS:
+            return None    # not matured — no grade rather than a partial one
+        t5 = after[self._TAPE_HORIZON_DAYS - 1]
+        spy_by_date = {b.date: b for b in (spy_bars or [])
+                       if getattr(b, "date", None)}
+        spy_t5 = spy_by_date.get(t5.date)
+        spy_upto = [b for d, b in sorted(spy_by_date.items()) if d <= sell_day]
+        if spy_t5 is None or not spy_upto:
+            return None    # no SPY data point → no beta adjustment → no grade
+        try:
+            px_now = float(t5.close)
+            spy_now = float(spy_t5.close)
+            spy_ref = float(spy_upto[-1].close)
+        except (TypeError, ValueError):
+            return None
+        if px_now <= 0 or spy_now <= 0 or spy_ref <= 0:
+            return None
+        move = (px_now / sell_px - 1) * 100
+        spy_move = (spy_now / spy_ref - 1) * 100
+        rel = move - spy_move
+        atr = self._atr_pct(upto, sell_px)
+        unit = atr if atr and atr > 0 else self._TAPE_FALLBACK_ATR_PCT
+        if rel >= self._TAPE_WRONG_ATR * unit:
+            grade = "wrong"
+        elif rel >= self._TAPE_PREMATURE_ATR * unit:
+            grade = "premature"
+        else:
+            grade = "correct"
+        return {
+            "tape_grade": grade,
+            "tape_move_vs_spy_pct": round(rel, 2),
+            "tape_atr_pct": round(atr, 2) if atr else None,
+            "tape_horizon_days": self._TAPE_HORIZON_DAYS,
+        }
+
+    def _attach_tape_grades(self, sell_grades: list, recent_sells: list) -> list:
+        """Strip any tape_* values the LLM put on its SellGrades before they
+        are persisted — those fields are code-owned. Evening grades a sell
+        0-2 days after the exit, too early for the t+5 tape measurement,
+        so nothing is computed here: `_build_trade_grade_summary` measures
+        each sell at read time once it has matured. `recent_sells` is kept
+        for call-site symmetry. Never raises."""
+        blank = {"tape_grade": None, "tape_move_vs_spy_pct": None,
+                 "tape_atr_pct": None, "tape_horizon_days": None}
+        out = []
+        for g in sell_grades or []:
+            try:
+                out.append(g.model_copy(update=blank))
+            except Exception:  # noqa: BLE001
+                out.append(g)
+        return out if sell_grades else sell_grades
+
     @staticmethod
     def _backfill_market_relative(buy_grades: list, recent_buys: list) -> list:
         """Fill `BuyGrade.market_relative_move_pct` (when the LLM left it
@@ -3377,6 +3977,8 @@ class TradingPipeline:
             return _with_reality(empty)
 
         sell_counts = {"correct": 0, "premature": 0, "wrong": 0}
+        llm_sell_counts = {"correct": 0, "premature": 0, "wrong": 0}
+        n_tape_graded = 0
         buy_counts = {"correct": 0, "premature": 0, "wrong": 0}
         sell_premature_by_symbol: dict[str, int] = {}
         sell_wrong_by_symbol: dict[str, int] = {}
@@ -3410,6 +4012,65 @@ class TradingPipeline:
             return v
 
         rows_in_window = rows[:lookback_days]  # newest first from get_recent_insights
+
+        # audit 2026-12 #34 (review fix): the tape grade is measured HERE, at
+        # read time, once a sell has ≥ t+5 post-exit bars for both the stock
+        # and SPY — evening sees each sell only 0-2 days after the exit, too
+        # early to measure it. Bars are fetched lazily, once per symbol, only
+        # for sells old enough to have matured, and capped.
+        from datetime import date as _date, timedelta as _td
+        tape_age_cutoff = et_today() - _td(days=self._TAPE_MIN_CALENDAR_AGE_DAYS)
+        bars_cache: dict[str, list] = {}
+        spy_cache: list = []
+        spy_loaded = [False]
+
+        def _get_bars(sym: str) -> list | None:
+            if sym in bars_cache:
+                return bars_cache[sym]
+            if len(bars_cache) >= self._TAPE_MAX_SYMBOLS:
+                return None
+            try:
+                b = self.broker.get_bars(
+                    sym, lookback_days=self._TAPE_BARS_LOOKBACK_DAYS)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("tape grade: bars for %s failed: %s", sym, exc)
+                b = []
+            bars_cache[sym] = b if isinstance(b, list) else []
+            return bars_cache[sym]
+
+        def _tape_grade_for(g: dict) -> str | None:
+            # A persisted grade counts only if it was measured at maturity.
+            stored = g.get("tape_grade")
+            if stored in sell_counts and (g.get("tape_horizon_days") or 0) >= \
+                    self._TAPE_HORIZON_DAYS:
+                return stored
+            sym = (g.get("symbol") or "").upper()
+            try:
+                sell_day = _date.fromisoformat(str(g.get("sell_date"))[:10])
+            except (TypeError, ValueError):
+                return None
+            if not sym or sell_day > tape_age_cutoff:
+                return None
+            bars = _get_bars(sym)
+            if not bars:
+                return None
+            if not spy_loaded[0]:
+                spy_loaded[0] = True
+                try:
+                    sb = self.broker.get_bars(
+                        "SPY", lookback_days=self._TAPE_BARS_LOOKBACK_DAYS)
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("tape grade: SPY bars failed: %s", exc)
+                    sb = []
+                spy_cache.extend(sb if isinstance(sb, list) else [])
+            if not spy_cache:
+                return None
+            try:
+                tape = self._compute_sell_tape_grade(g, spy_cache, bars=bars)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("tape grade failed for %s: %s", sym, exc)
+                return None
+            return (tape or {}).get("tape_grade")
         # One SELL, one vote. `_build_recent_sells_for_grading` uses a 2-day
         # window with no already-graded filter, so evening re-grades the same
         # trade on 2-3 consecutive nights and each re-grade used to count as an
@@ -3436,7 +4097,19 @@ class TradingPipeline:
                     if key in seen_sells:
                         continue
                     seen_sells.add(key)
-                grade = g.get("grade")
+                llm_grade = g.get("grade")
+                if llm_grade in llm_sell_counts:
+                    llm_sell_counts[llm_grade] += 1
+                # audit 2026-12 #34: the deterministic tape grade (move since
+                # exit vs SPY at t+5 trading days, in ATR units) drives the
+                # miss rate and the repeat-offender lists; the LLM grade is
+                # the fallback for sells not yet matured / unmeasurable.
+                tape = _tape_grade_for(g)
+                if tape in sell_counts:
+                    n_tape_graded += 1
+                    grade = tape
+                else:
+                    grade = llm_grade
                 if grade in sell_counts:
                     sell_counts[grade] += 1
                 if sym and grade == "premature":
@@ -3454,6 +4127,8 @@ class TradingPipeline:
             "n_sells": sum(sell_counts.values()),
             "n_buys": sum(buy_counts.values()),
             "sell_counts": sell_counts,
+            "llm_sell_counts": llm_sell_counts,
+            "n_tape_graded": n_tape_graded,
             "buy_counts": buy_counts,
             "repeat_premature_symbols": sorted(
                 s for s, c in sell_premature_by_symbol.items() if c >= 2
@@ -3569,7 +4244,9 @@ class TradingPipeline:
             "worst": moves[:3],
         }
 
-    def _build_recent_missed_lessons(self, lookback_days: int = 14) -> str:
+    def _build_recent_missed_lessons(
+        self, lookback_days: int = 14, symbols_bars: dict | None = None,
+    ) -> str:
         """PM L3d memory: themes that evening flagged ≥ 2 times as missed.
 
         Reads `insights.missed_opportunities_json` for the last N days, skips
@@ -3580,10 +4257,21 @@ class TradingPipeline:
         sees "nuclear/power keeps showing up — am I blind to it?" before
         deciding today's positions.
 
+        Audit 2026-12 (#20): flags are reported in two groups — up-move
+        misses (the name had already run ≥ 8%) and value_entry_missed
+        (dip-buy on a pullback) — because they are different signals with
+        different forward behaviour. When `symbols_bars` (the morning's
+        already-fetched universe bars, incl. SPY) is supplied, each shown
+        symbol carries its realized move since its first flag, absolute and
+        vs SPY, so the PM sees whether the "miss" kept running or faded
+        (since 9/23 flagged names did −6.6pp vs SPY over 20d). No fetches
+        here: symbols without bars just omit the outcome.
+
         Empty string when there's nothing worth surfacing — PM's L3d section
         then shows a default "no recurring missed themes" note.
         """
         import json as _json
+        from datetime import date as _date
         try:
             rows = self.db.get_recent_insights(limit=lookback_days + 5)
         except Exception as e:
@@ -3600,9 +4288,12 @@ class TradingPipeline:
             "trend_timing_miss", "theme_blindspot", "fundamentals_mispricing",
             "value_entry_missed",
         }
-        theme_dates: dict[str, set[str]] = {}
-        theme_symbols: dict[str, list[str]] = {}
-        theme_lessons: dict[str, str] = {}  # most recent lesson text per theme
+        # Grouping keys are (kind, key): "dip" for value_entry_missed (a
+        # DOWN-move dip-buy flag by definition), "up" for the rest.
+        theme_dates: dict[tuple, set[str]] = {}
+        theme_symbols: dict[tuple, list[str]] = {}
+        theme_lessons: dict[tuple, str] = {}  # most recent lesson text per theme
+        first_flag: dict[tuple, dict[str, str]] = {}  # {gkey: {sym: oldest date}}
         for row in rows[:lookback_days]:
             row_date = row.get("date") or ""
             raw = row.get("missed_opportunities_json")
@@ -3630,6 +4321,7 @@ class TradingPipeline:
                 cat = m.get("miss_category")
                 if cat not in real_miss_cats:
                     continue
+                kind = "dip" if cat == "value_entry_missed" else "up"
                 theme = (m.get("theme_if_any") or "").strip()
                 sym = (m.get("symbol") or "").strip().upper()
                 # DUAL grouping keys. RC4 (2026-07-16): theme_if_any is LLM
@@ -3649,22 +4341,26 @@ class TradingPipeline:
                 if not keys:
                     continue
                 for key in keys:
-                    theme_dates.setdefault(key, set()).add(row_date)
-                    theme_symbols.setdefault(key, []).append(sym)
+                    gkey = (kind, key)
+                    theme_dates.setdefault(gkey, set()).add(row_date)
+                    theme_symbols.setdefault(gkey, []).append(sym)
+                    if sym and row_date:
+                        firsts = first_flag.setdefault(gkey, {})
+                        if sym not in firsts or row_date < firsts[sym]:
+                            firsts[sym] = row_date
                     # Rows are newest-first; first lesson seen is freshest.
-                    if key not in theme_lessons:
+                    if gkey not in theme_lessons:
                         lesson = (m.get("lesson") or "").strip()
                         if lesson:
-                            theme_lessons[key] = lesson[:200]
+                            theme_lessons[gkey] = lesson[:200]
         # Keep themes seen in ≥ 2 distinct EPISODES (audit round 2): the
         # missed-ops digest uses a rolling 5-session window, so one big
         # single-day move re-emits the same miss on ~5 consecutive evenings —
         # "≥2 distinct dates" was auto-satisfied by every one-off spike.
         # Dates within 5 days of the previous date collapse into one episode.
         def _episodes(dates: set[str]) -> int:
-            from datetime import date as _d
             parsed = sorted(
-                _d.fromisoformat(x) for x in dates
+                _date.fromisoformat(x) for x in dates
                 if isinstance(x, str) and len(x) >= 10
             ) if dates else []
             if not parsed:
@@ -3689,22 +4385,110 @@ class TradingPipeline:
         if not recurring:
             return ""
         # Sort by occurrence count desc, then key alpha for determinism.
-        recurring.sort(key=lambda x: (-x[1], x[0]))
-        lines: list[str] = []
-        for key, n_days in recurring[:5]:
-            syms = theme_symbols.get(key, [])
-            uniq = sorted(set(syms))
+        recurring.sort(key=lambda x: (-x[1], x[0][1], x[0][0]))
+
+        bars_map = symbols_bars if isinstance(symbols_bars, dict) else {}
+
+        def _close_on_or_before(sym: str, d: _date):
+            bars = bars_map.get(sym)
+            if not isinstance(bars, list) or not bars:
+                return None, None
+            ref = None
+            for b in bars:
+                bd = getattr(b, "date", None)
+                if isinstance(bd, _date) and bd <= d:
+                    ref = b
+            last = bars[-1]
+            ref_c = getattr(ref, "close", None) if ref is not None else None
+            last_c = getattr(last, "close", None)
+            if not (isinstance(ref_c, (int, float)) and ref_c > 0
+                    and isinstance(last_c, (int, float)) and last_c > 0):
+                return None, None
+            return float(ref_c), float(last_c)
+
+        def _since_flag(sym: str, d0: str) -> str:
+            try:
+                d = _date.fromisoformat(d0[:10])
+            except (TypeError, ValueError):
+                return ""
+            ref, last = _close_on_or_before(sym, d)
+            if ref is None:
+                return ""
+            move = (last / ref - 1.0) * 100.0
+            out = f"{sym} {move:+.1f}%"
+            s_ref, s_last = _close_on_or_before("SPY", d)
+            if s_ref is not None:
+                spy_move = (s_last / s_ref - 1.0) * 100.0
+                out += f" ({move - spy_move:+.1f}pp vs SPY)"
+            return out + f" since {d0[:10]}"
+
+        def _render(gkey: tuple, n_days: int) -> str:
+            syms = theme_symbols.get(gkey, [])
+            uniq = sorted(set(x for x in syms if x))
             sym_tally = ", ".join(
                 f"{s}×{syms.count(s)}" if syms.count(s) > 1 else s
                 for s in uniq[:6]
             )
-            lesson = theme_lessons.get(key, "")
-            label = key[4:] if key.startswith("sym:") else key
+            label = gkey[1][4:] if gkey[1].startswith("sym:") else gkey[1]
             line = f"- {label}: {n_days} days (symbols: {sym_tally})"
+            firsts = first_flag.get(gkey, {})
+            outcomes = [
+                o for o in (_since_flag(s, firsts[s]) for s in uniq[:6] if s in firsts)
+                if o
+            ]
+            if outcomes:
+                line += f" — realized since first flag: {'; '.join(outcomes)}"
+            lesson = theme_lessons.get(gkey, "")
             if lesson:
                 line += f' — latest lesson: "{lesson}"'
-            lines.append(line)
-        return "\n".join(lines)
+            return line
+
+        sections: list[str] = []
+        for kind, heading in (
+            ("up", "Up-move misses (name had already run ≥8% when flagged — "
+                   "chasing risk):"),
+            ("dip", "Dip-buy misses (value_entry_missed — a pullback entry "
+                    "that was not taken):"),
+        ):
+            group = [(k, n) for k, n in recurring if k[0] == kind][:4]
+            if group:
+                sections.append(
+                    heading + "\n" + "\n".join(_render(k, n) for k, n in group)
+                )
+        return "\n\n".join(sections)
+
+    def _prune_artifact_stores(self) -> None:
+        """Retention for data/checkpoints + data/evening_replays (audit #41).
+
+        Old morning checkpoints are deleted after 14 days (load() only ever
+        reads today's file); evening replays are never deleted (replay /
+        paper evidence) and are gzipped after 30 days ONLY when
+        QUANT_AGENT_GZIP_EVENING_REPLAYS is set — out-of-repo paper scripts
+        read the plain <date>.json files. Each step is best-effort:
+        housekeeping must never fail the evening session.
+        """
+        from src import decision_checkpoint, housekeeping
+        from src.trading_calendar import et_today
+
+        try:
+            today = et_today()
+        except Exception as e:  # noqa: BLE001
+            logger.warning("artifact housekeeping skipped (no ET date): %s", e)
+            return
+        try:
+            n = housekeeping.prune_checkpoints(decision_checkpoint.CHECKPOINT_DIR, today)
+            if n:
+                logger.info("Pruned %d old decision checkpoint(s)", n)
+        except Exception as e:  # noqa: BLE001
+            logger.warning("checkpoint prune failed: %s", e)
+        if not housekeeping.replay_gzip_enabled():
+            return
+        try:
+            n = housekeeping.gzip_old_evening_replays(housekeeping.EVENING_REPLAY_DIR, today)
+            if n:
+                logger.info("Compressed %d old evening replay file(s)", n)
+        except Exception as e:  # noqa: BLE001
+            logger.warning("evening replay compression failed: %s", e)
 
     def _persist_evening_replay_inputs(
         self,
@@ -3727,6 +4511,10 @@ class TradingPipeline:
         outlook_calibration: dict,
         missed_ops_snapshots: list,
         thesis_health_context: dict,
+        core_beta_note: str = "",
+        sweep_note: str = "",
+        pnl_reconciliation: str = "",
+        stop_exits: list | None = None,
         root_dir: str = "data/evening_replays",
     ) -> Path:
         """Freeze the full evening-analyst input set as JSON so a candidate
@@ -3779,6 +4567,10 @@ class TradingPipeline:
                 "outlook_calibration": _dump(outlook_calibration),
                 "missed_ops_snapshots": [_dump(s) for s in (missed_ops_snapshots or [])],
                 "thesis_health_context": _dump(thesis_health_context),
+                "core_beta_note": core_beta_note,
+                "sweep_note": sweep_note,
+                "pnl_reconciliation": pnl_reconciliation,
+                "stop_exits": _dump(stop_exits or []),
             },
         }
 
@@ -3902,6 +4694,13 @@ class TradingPipeline:
                     "thesis_health earnings deep-dive failed for %s: %s",
                     sym, exc,
                 )
+            # No 10-Q/10-K ever on file (foreign private issuers on
+            # 20-F/40-F/6-K: TSM, ASML, NVO, NOK, EQNR, CCJ) → a
+            # numbers-only yfinance digest, labelled as such, instead of
+            # nothing. Symbols with a filing history that merely failed to
+            # load keep the old behaviour (no substitute).
+            if deep_dive is None:
+                deep_dive = self._fundamentals_digest_if_no_filings(sym)
 
             out[sym] = {
                 "symbol": sym,
@@ -3922,6 +4721,23 @@ class TradingPipeline:
             }
         return out
 
+    def _fundamentals_digest_if_no_filings(self, sym: str) -> dict | None:
+        """yfinance fundamentals digest for a stock with no 10-Q/10-K history
+        in the earnings manifest. ETFs and any failure → None."""
+        try:
+            from src.data.earnings import ETFS
+            sym_u = (sym or "").upper()
+            if not sym_u or sym_u in ETFS:
+                return None
+            manifest = getattr(self.earnings_provider, "manifest", {}) or {}
+            if any(str(k).startswith(f"{sym_u}_") for k in manifest):
+                return None
+            digest = self.market.get_fundamentals_digest(sym_u)
+            return digest if isinstance(digest, dict) else None
+        except Exception as exc:  # noqa: BLE001 — optional context
+            logger.debug("fundamentals digest failed for %s: %s", sym, exc)
+            return None
+
     def _thesis_tech_trajectory_map(
         self, lookback_days: int,
     ) -> dict[str, list[str]]:
@@ -3929,9 +4745,8 @@ class TradingPipeline:
         `lookback_days` of tech_analyst logs. Returns {sym: ["buy","hold",
         "buy","strong_buy"]} newest-first. Uses the same shape-normalizer
         as the missed_ops digest so bare-list / dict-wrapped / symbol-keyed
-        shapes all work. Empty dict on failure."""
-        import json as _json
-        from src.evolution.quarterly_digest import _tech_analyses_from_data
+        shapes all work, and every chunk of a multi-chunk log is read
+        (load_logged_tech_analyses). Empty dict on failure."""
         try:
             rows = self.db.get_recent_agent_outputs(
                 agent_name="tech_analyst",
@@ -3943,11 +4758,7 @@ class TradingPipeline:
             return {}
         by_sym: dict[str, list[str]] = {}
         for row in rows:
-            try:
-                data = load_logged_json(row.get("full_response"))
-            except (_json.JSONDecodeError, TypeError):
-                continue
-            for a in _tech_analyses_from_data(data):
+            for a in load_logged_tech_analyses(row.get("full_response")):
                 sym = (a.get("symbol") or "").upper()
                 rating = a.get("rating")
                 if sym and rating:
@@ -4225,7 +5036,9 @@ class TradingPipeline:
         universe = list(getattr(self.config.trading, "universe", []) or [])
         universe_set = {s.upper() for s in universe if s}
         try:
-            top_movers = self.broker.get_top_movers(n=top_movers_count) or []
+            top_movers = self.broker.get_top_movers(
+                n=top_movers_count, keep_symbols=universe,
+            ) or []
         except Exception as exc:
             logger.warning("missed_ops: get_top_movers failed: %s", exc)
             top_movers = []
@@ -4297,12 +5110,18 @@ class TradingPipeline:
 
             # Liquidity pre-filter: thin TOP-MOVER-only symbols drop out here.
             # Universe symbols bypass — they're already curated for quality.
-            if (source == "top_mover"
-                    and avg_dvol_m is not None
-                    and avg_dvol_m < min_top_mover_dollar_volume_m):
+            # An UNcomputable 20d $vol (< 5 bars with positive close×volume:
+            # new listings, warrants, rights) counts as thin — all 11 junk
+            # rows that reached the evening prompt Sep-Dec 2026 came through
+            # this None bypass.
+            if source == "top_mover" and (
+                avg_dvol_m is None or avg_dvol_m < min_top_mover_dollar_volume_m
+            ):
                 logger.debug(
-                    "missed_ops: dropping thin top-mover %s (avg $vol %.1fM < %.1fM)",
-                    sym, avg_dvol_m, min_top_mover_dollar_volume_m,
+                    "missed_ops: dropping thin top-mover %s (avg $vol %s < %.1fM)",
+                    sym,
+                    "n/a" if avg_dvol_m is None else f"{avg_dvol_m:.1f}M",
+                    min_top_mover_dollar_volume_m,
                 )
                 continue
 
@@ -4439,13 +5258,12 @@ class TradingPipeline:
 
         Production tech_analyst emits two different JSON shapes depending on
         which code path wrote the log — either ``{"analyses": [...]}`` or a
-        BARE LIST of per-symbol dicts. We delegate shape normalization to
-        `quarterly_digest._tech_analyses_from_data` so both paths stay in
-        sync — adding a third shape should only require editing that helper.
+        BARE LIST of per-symbol dicts, and a >25-symbol batch is logged as
+        ``--- chunk i/N ---`` segments. `base.load_logged_tech_analyses`
+        handles both (shared with the quarterly digest and the thesis
+        trajectory map) so every reader sees every chunk.
         """
-        import json as _json
         from datetime import timedelta
-        from src.evolution.quarterly_digest import _tech_analyses_from_data
         try:
             rows = self.db.get_recent_agent_outputs(
                 agent_name="tech_analyst", limit=lookback_days * 3,
@@ -4460,11 +5278,7 @@ class TradingPipeline:
             ts_date = (row.get("timestamp") or "")[:10]
             if not ts_date or ts_date < cutoff_str:
                 continue
-            try:
-                data = load_logged_json(row.get("full_response"))
-            except (_json.JSONDecodeError, TypeError):
-                continue
-            for a in _tech_analyses_from_data(data):
+            for a in load_logged_tech_analyses(row.get("full_response")):
                 sym = (a.get("symbol") or "").upper()
                 rating = a.get("rating")
                 if not sym or not rating:
@@ -4814,12 +5628,22 @@ class TradingPipeline:
                 if weight > 12 and pnl_pct > 10:
                     f.positions_drift_flagged += 1
 
-        # Signal freshness
-        ages = [a.signal_age_days for a in analyses if a.signal_age_days is not None]
+        # Signal freshness — over ACTIONABLE ratings only. signal_age_days is
+        # "days since the rating last changed", so including neutrals turned
+        # 133 long-standing neutrals into "130/134 stale, median 78d" and the
+        # PM cited it as a reason not to deploy. Neutrals are counted, not aged.
+        _buy = {"buy", "strong_buy"}
+        _sell = {"sell", "strong_sell"}
+        actionable = [a for a in analyses if a.rating in _buy or a.rating in _sell]
         f.tech_signals_count = len(analyses)
+        f.tech_actionable_count = len(actionable)
+        f.tech_buy_count = sum(1 for a in actionable if a.rating in _buy)
+        f.tech_sell_count = sum(1 for a in actionable if a.rating in _sell)
+        f.tech_neutral_count = sum(1 for a in analyses if a.rating == "neutral")
+        ages = [a.signal_age_days for a in actionable if a.signal_age_days is not None]
         if ages:
-            f.tech_signals_median_age_days = int(statistics.median(ages))
-            f.tech_signals_stale_count = sum(1 for a in ages if a >= 8)
+            f.tech_actionable_median_age_days = int(statistics.median(ages))
+            f.tech_actionable_stale_count = sum(1 for a in ages if a >= 8)
 
         # System perf
         f.rolling_5d_pct = recent_performance.get("rolling_5d_pct")
@@ -4926,6 +5750,37 @@ class TradingPipeline:
         price_map = {p.symbol: p.current_price for p in positions}
         return account, positions, price_map
 
+    def _news_priority_symbols(self) -> list[str]:
+        """Held names first, then the PM's last two target lists — the
+        symbols whose news can move today's decisions. Best-effort: any
+        lookup failure just shortens the list. Reads the local positions
+        table (not the broker) — a prioritization hint isn't worth an extra
+        Alpaca round-trip inside the research stage."""
+        out: list[str] = []
+        try:
+            for row in self.db.get_positions(open_only=True) or []:
+                sym = str((row or {}).get("symbol") or "").upper()
+                if sym and sym not in out:
+                    out.append(sym)
+        except Exception as e:  # noqa: BLE001
+            logger.debug("news priority: positions unavailable: %s", e)
+        try:
+            rows = self.db.get_recent_agent_outputs(agent_name="portfolio_manager", limit=2)
+        except Exception as e:  # noqa: BLE001
+            logger.debug("news priority: PM targets unavailable: %s", e)
+            rows = []
+        for row in rows or []:
+            try:
+                data = load_logged_json(row.get("full_response"))
+                for tgt in (data.get("targets") or []):
+                    if isinstance(tgt, dict) and tgt.get("symbol"):
+                        sym = str(tgt["symbol"]).upper()
+                        if sym not in out:
+                            out.append(sym)
+            except Exception:  # noqa: BLE001 — one bad row loses only its own targets
+                continue
+        return out
+
     def _run_news_update(self, run_id: str, session: str = "morning") -> "NewsIntelligenceReport | None":
         """Fetch news, run intelligence analysis, save report. Session-aware.
 
@@ -4941,6 +5796,18 @@ class TradingPipeline:
             news_text = self.news_provider.format_for_prompt(news_items)
             stock_mentions = self.news_provider.tag_symbol_mentions(
                 news_items, self.config.trading.universe)
+            # Symbol-tagged Alpaca News (held names + recent PM targets
+            # first). Feeds only the news analyst's stock-specific section;
+            # best-effort — any failure leaves the RSS mentions untouched.
+            try:
+                from src.data.news import merge_stock_mentions
+                alpaca_mentions = self.news_provider.fetch_alpaca_symbol_news(
+                    self._news_priority_symbols(), self.config.trading.universe,
+                )
+                if isinstance(alpaca_mentions, dict) and alpaca_mentions:
+                    stock_mentions = merge_stock_mentions(alpaca_mentions, stock_mentions)
+            except Exception as e:  # noqa: BLE001 — optional source
+                logger.warning("[%s] Alpaca news merge skipped: %s", session, e)
             previous_narrative = self.news_store.load_macro_narrative()
             # For midday/evening, load the most recent prior session report as
             # a diff baseline. Prefer midday over morning when both exist
@@ -4963,8 +5830,25 @@ class TradingPipeline:
             )
             if intel_report:
                 report_dict = intel_report.model_dump()
+                # Bounded tracker (placeholder carry-forward, value clip, key
+                # cap) is what EVERY consumer sees: the persisted narrative,
+                # today's report file and the in-memory report PM reads.
+                # A failed narrative save must not cost the session its
+                # daily report: fall back to the unguarded narrative.
+                try:
+                    saved_narrative = self.news_store.save_macro_narrative(
+                        report_dict["macro_narrative"])
+                except Exception as exc:
+                    logger.warning("[%s] Macro narrative save failed (%s) — "
+                                   "continuing with the unguarded tracker",
+                                   session, exc)
+                    saved_narrative = None
+                if isinstance(saved_narrative, dict) and isinstance(
+                        saved_narrative.get("key_state_tracker"), dict):
+                    report_dict["macro_narrative"] = saved_narrative
+                    intel_report.macro_narrative.key_state_tracker = dict(
+                        saved_narrative["key_state_tracker"])
                 self.news_store.save_daily_report(report_dict, session=session)
-                self.news_store.save_macro_narrative(report_dict["macro_narrative"])
                 if report_dict.get("stock_news"):
                     self.news_store.save_stock_alerts(report_dict["stock_news"])
                 self.news_store.save_raw_headlines(
@@ -4984,6 +5868,8 @@ class TradingPipeline:
                 input_tokens=result.input_tokens,
                 output_tokens=result.output_tokens,
                 cost_usd=result.cost_usd,
+                cache_write_tokens=getattr(result, "cache_write_tokens", None),
+                cache_read_tokens=getattr(result, "cache_read_tokens", None),
             )
             return intel_report
         except Exception as e:
@@ -5826,6 +6712,7 @@ class TradingPipeline:
             # audit F4: resolve BUY write-ahead orphans from a prior
             # crashed session before this run touches positions/cash.
             self._reconcile_orphan_pending_submits()
+            self._sync_broker_stop_exits()  # audit 2026-12 #13
             # 0b. Broker-truth coverage audit (independent of the WAL): catch
             # any long that's gone naked WITHOUT leaving a recovery row.
             coverage_gaps = self._reconcile_stop_coverage()
@@ -6296,6 +7183,7 @@ class TradingPipeline:
         # next-morning's drain — codex r8 #2.
         self._drain_pending_protection_restores()
         self._reconcile_orphan_pending_submits()  # audit F4
+        self._sync_broker_stop_exits()  # audit 2026-12 #13
         # Broker-truth coverage audit (independent of the WAL).
         coverage_gaps = self._reconcile_stop_coverage()
 
@@ -6515,6 +7403,8 @@ class TradingPipeline:
                 input_tokens=md_result.input_tokens,
                 output_tokens=md_result.output_tokens,
                 cost_usd=md_result.cost_usd,
+                cache_write_tokens=getattr(md_result, "cache_write_tokens", None),
+                cache_read_tokens=getattr(md_result, "cache_read_tokens", None),
             )
 
             # Risk check: if daily loss limit breached, force-sell all. Else:
@@ -6739,6 +7629,8 @@ class TradingPipeline:
                     input_tokens=agent_result.input_tokens,
                     output_tokens=agent_result.output_tokens,
                     cost_usd=agent_result.cost_usd,
+                    cache_write_tokens=getattr(agent_result, "cache_write_tokens", None),
+                    cache_read_tokens=getattr(agent_result, "cache_read_tokens", None),
                 )
             except Exception as e:
                 logger.error("Earnings preprocess: log insert failed for %s: %s", sym, e)
@@ -7044,7 +7936,12 @@ class TradingPipeline:
         # narratives (facts / thesis-health / missed-ops held-set) — parked
         # T-bills have no thesis to review. ctx keeps broker truth.
         sweeper = self._sweeper()
+        sweep_note = ""
         if sweeper is not None:
+            try:
+                sweep_note = sweeper.note(positions)
+            except Exception as e:  # noqa: BLE001 — a note never fails evening
+                logger.warning("evening: sweep note failed: %s", e)
             positions, _parked = sweeper.split_positions(positions)
         core_beta_note = ""
         core = self._core_beta()
@@ -7056,6 +7953,7 @@ class TradingPipeline:
         # canceled/expired orders do not get narrated as real trades, and
         # partial terminal fills are reflected in the trade list.
         self._reconcile_fills()
+        self._sync_broker_stop_exits()  # audit 2026-12 #13
 
         # Phase 4 #5: daily_pnl write is deferred to the atomic
         # save_evening_snapshot() below, along with insights. Doing both in
@@ -7084,12 +7982,23 @@ class TradingPipeline:
         _sweep_sym = sweeper.symbol if sweeper is not None else None
         today_trades = [
             self._actualize_trade_row(t)
-            for t in self.db.get_trades(limit=30, today_only=True, executed_only=True)
+            # by_fill_time: a GTC stop placed days ago that the broker filled
+            # TODAY is one of today's exits (audit 2026-12 #14 — XLP's 12-04
+            # TRAIL_STOP filled 12-10 never reached this list).
+            for t in self.db.get_trades(
+                limit=30, today_only=True, executed_only=True, by_fill_time=True,
+            )
             if (t.get("action") or "") not in (
                 "SWEEP_BUY", "SWEEP_SELL", "CORE_BETA_BUY", "CORE_BETA_SELL",
             )
             and (t.get("symbol") or "") not in {s for s in (_core_sym, _sweep_sym) if s}
         ][:20]
+        # Broker-triggered stop exits (audit 2026-12 #13/#14) and a
+        # deterministic P&L reconciliation (#24) — both computed, no LLM.
+        stop_exits = self._build_stop_exits_for_evening(lookback_days=5)
+        pnl_reconciliation = self._build_pnl_reconciliation(
+            ctx.positions, daily_pnl, stop_exits,
+        )
         # Feed yesterday's insights back so evening can grade its own prior outlook
         # against today's reality — enables calibration over time.
         prior_outlook = self.db.get_latest_insights(before_date=today_str)
@@ -7161,6 +8070,10 @@ class TradingPipeline:
                 outlook_calibration=outlook_calibration,
                 missed_ops_snapshots=missed_ops_snapshots,
                 thesis_health_context=thesis_health_context,
+                core_beta_note=core_beta_note,
+                sweep_note=sweep_note,
+                pnl_reconciliation=pnl_reconciliation,
+                stop_exits=stop_exits,
             )
         except Exception as e:
             logger.warning("evening replay input persistence failed: %s", e)
@@ -7186,6 +8099,9 @@ class TradingPipeline:
                 missed_ops_snapshots=missed_ops_snapshots,
                 thesis_health_context=thesis_health_context,
                 core_beta_note=core_beta_note,
+                sweep_note=sweep_note,
+                pnl_reconciliation=pnl_reconciliation,
+                stop_exits=stop_exits,
             )
         except Exception as e:
             from src.agents.base import AgentResult
@@ -7214,6 +8130,8 @@ class TradingPipeline:
             input_tokens=ev_result.input_tokens,
             output_tokens=ev_result.output_tokens,
             cost_usd=ev_result.cost_usd,
+            cache_write_tokens=getattr(ev_result, "cache_write_tokens", None),
+            cache_read_tokens=getattr(ev_result, "cache_read_tokens", None),
         )
 
         # True close-to-close ("4pm-to-4pm") P&L. account.last_equity is the
@@ -7253,8 +8171,10 @@ class TradingPipeline:
             # bar is present the first branch already uses it as the
             # official close, and when it's absent there is nothing to
             # backfill yet.
+            prev_point: tuple[str, float] | None = None
             for d, close_val in closes:
-                if d == today_str:
+                prior, prev_point = prev_point, (d, close_val)
+                if d >= today_str:
                     continue
                 # Mirror the `prev_close > 0` guard above: Alpaca
                 # portfolio_history can emit 0.0 (pre-funding / account
@@ -7278,6 +8198,37 @@ class TradingPipeline:
                         )
                 except Exception as exc:
                     logger.warning("equity_close backfill failed for %s: %s", d, exc)
+                # Missing-row self-heal (2026-12-13 audit #37): a trading day
+                # whose evening crashed before its write (06-08..06-10) left
+                # no daily_pnl row at all, and nothing ever filled it —
+                # _compute_recent_performance's rows[5]/rows[20] windows
+                # silently stretch by a day per gap. portfolio_history only
+                # has points for trading days; daily_pnl is computed from
+                # the consecutive closes (both validated like above).
+                # INSERT OR IGNORE never touches an existing row.
+                if prior is None:
+                    continue
+                prev_d, prev_val = prior
+                if not (math.isfinite(prev_val) and prev_val > 0):
+                    continue
+                try:
+                    if date.fromisoformat(d).weekday() >= 5:
+                        continue
+                    day_pnl = close_val - prev_val
+                    if self.db.insert_missing_daily_pnl(
+                        date=d,
+                        total_value=close_val,
+                        daily_pnl=day_pnl,
+                        daily_return_pct=day_pnl / prev_val * 100,
+                        equity_close=close_val,
+                    ):
+                        logger.warning(
+                            "daily_pnl row was MISSING for %s — backfilled from "
+                            "portfolio_history (close %.2f, prev %s %.2f)",
+                            d, close_val, prev_d, prev_val,
+                        )
+                except Exception as exc:
+                    logger.warning("daily_pnl gap backfill failed for %s: %s", d, exc)
         except Exception as e:
             logger.warning("4pm snapshot fetch failed: %s — using real-time P&L", e)
 
@@ -7297,6 +8248,12 @@ class TradingPipeline:
                 )
             except Exception as exc:  # noqa: BLE001
                 logger.warning("market_relative back-fill failed: %s", exc)
+            try:
+                analysis.sell_grades = self._attach_tape_grades(
+                    analysis.sell_grades, recent_sells,
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("sell tape grades failed: %s", exc)
             self.db.save_evening_snapshot(
                 date=today_str,
                 total_value=total_value, daily_pnl=daily_pnl,
@@ -7369,6 +8326,7 @@ class TradingPipeline:
                 logger.info("Pruned %d old raw earnings filing(s)", pruned_e)
         except Exception as e:
             logger.warning("earnings file-store prune failed: %s", e)
+        self._prune_artifact_stores()
 
         logger.info("Evening: value=$%.2f, PnL=$%.2f (%.2f%%), risk=%s",
                      total_value, daily_pnl, daily_return_pct,
@@ -7387,6 +8345,9 @@ class TradingPipeline:
                 "Dead-man's check: expected session(s) left no agent_logs "
                 "today: %s", ", ".join(missing_sessions),
             )
+        backup_warning = self._backup_staleness_warning()
+        if backup_warning:
+            logger.warning("Backup check: %s", backup_warning)
         return {
             "status": "analyzed",
             "total_value": total_value,
@@ -7398,6 +8359,9 @@ class TradingPipeline:
             # Observability: surface a silently-missing session + the loss cap
             # so the notifier can raise deterministic escalation (not just LLM).
             "missing_sessions": missing_sessions,
+            # None (silent) unless the newest nightly DB backup is >48h old
+            # or absent (scripts/backup_db.py, quant-agent-backup.timer).
+            "backup_warning": backup_warning,
             "max_daily_loss_pct": getattr(
                 getattr(self.config, "risk", None), "max_daily_loss_pct", None,
             ),
@@ -7408,6 +8372,17 @@ class TradingPipeline:
             "pnl_4pm": pnl_4pm,
             "pnl_4pm_pct": pnl_4pm_pct,
         }
+
+    @staticmethod
+    def _backup_staleness_warning() -> str | None:
+        """Best-effort: None when a DB backup <48h old exists, else a one-line
+        reason. Never raises — observability must not fail the evening."""
+        try:
+            from src.backup import backup_staleness_warning
+            return backup_staleness_warning()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("backup staleness check failed: %s", exc)
+            return None
 
     def _expected_sessions_missing_today(self) -> list[str]:
         """Best-effort internal dead-man's check: on a trading day, which of
@@ -7429,6 +8404,27 @@ class TradingPipeline:
             return []
         # run_id prefix -> display name; morning's prefix is 'run'.
         expected = {"run": "morning", "midday": "midday", "close": "close"}
+        # audit 2026-12 #28a: on an early-close day (11/27 13:00) midday and
+        # close correctly return early_close WITHOUT writing agent_logs, and
+        # this check then raised a false ⚠️. Drop a session whose window
+        # opens at/after the calendar's session close (the same
+        # `et_now() >= session_close` rule run_position_review applies).
+        # A failed / unusable calendar lookup keeps the old behaviour.
+        session_close = None
+        if hasattr(self.broker, "get_session_close"):
+            try:
+                session_close = self.broker.get_session_close()
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("missing-session check: session close lookup failed: %s", exc)
+                session_close = None
+        from datetime import datetime as _dt
+        if isinstance(session_close, _dt):
+            from src.trading_calendar import SESSION_WINDOWS
+            close_et = session_close.astimezone(ET) if session_close.tzinfo else session_close
+            close_min = close_et.hour * 60 + close_et.minute
+            for prefix in ("midday", "close"):
+                if close_min <= SESSION_WINDOWS[prefix][0]:
+                    expected.pop(prefix, None)
         missing = [name for prefix, name in expected.items() if prefix not in present]
 
         # RC5 (2026-07-16): "any run- row exists" cannot tell a completed
@@ -7692,6 +8688,8 @@ class TradingPipeline:
                     input_tokens=ev_result.input_tokens,
                     output_tokens=ev_result.output_tokens,
                     cost_usd=ev_result.cost_usd,
+                    cache_write_tokens=getattr(ev_result, "cache_write_tokens", None),
+                    cache_read_tokens=getattr(ev_result, "cache_read_tokens", None),
                 )
             except Exception as exc:
                 logger.warning("meta_reflector agent_log insert failed: %s", exc)

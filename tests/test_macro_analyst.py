@@ -252,16 +252,16 @@ def test_macro_analyze_survives_one_malformed_observation(mock_cls):
 # Sanity-check tests — _apply_sanity_checks soft floors
 # ===========================================================================
 #
-# The prompt teaches stricter rules than we enforce here (see the docstring
-# on `_apply_sanity_checks`); the literal "ANY stale → MUST be low" would
-# peg confidence at 'low' essentially every session because BLS/BEA
-# inflation + unemployment prints are monthly and almost always show
-# staleness_days > 3. The sanity check enforces only the two most
-# flagrant violations the LLM occasionally makes:
-#   - confidence='high' with stale/null indicators → downgrade to 'medium'
-#   - regime_shift=True with < 2 fresh indicators → clear it
-# Existing tests assert confidence='medium' with stale indicators stays
-# unchanged — the sanity check must not regress that.
+# 2026-12 audit: freshness is defined once in
+# `src.data.macro.indicator_freshness` (daily ≤ 2 bd; monthly = current
+# release; cached/null never fresh). With monthly prints no longer counted
+# stale while their release is current, the prompt's "ANY stale/null →
+# confidence low" rule is enforced in code too:
+#   - any null/stale primary indicator → confidence forced to 'low'
+#   - regime_shift=True with < 2 fresh indicators (or no fresh daily) → clear
+# MACRO_SUMMARY's legacy inflation/unemployment dicts carry no
+# release_current, so they fall back to the daily threshold (10d / 15d →
+# stale).
 
 _ALL_FRESH_MACRO = {
     "vix":           {"current": 19.5, "mean_5d": 20.1, "trend": "falling",
@@ -328,9 +328,8 @@ def _mock_macro_llm(mock_cls, response_dict: dict):
 @patch("anthropic.Anthropic")
 def test_sanity_check_downgrades_high_confidence_when_indicator_stale(mock_cls, caplog):
     """LLM self-inflates to confidence='high' but inflation is stale 10d.
-    Sanity check must downgrade to 'medium' per the prompt's
-    Confidence Calibration rule ('high' requires all indicators
-    fresh)."""
+    Sanity check must downgrade to 'low' per the prompt's Confidence
+    Calibration rule (any stale/null → low)."""
     _mock_macro_llm(mock_cls, _llm_response_dict(confidence="high", regime_shift=False))
 
     agent = MacroAnalystAgent(api_key="test", model="claude-sonnet-4-6")
@@ -339,9 +338,9 @@ def test_sanity_check_downgrades_high_confidence_when_indicator_stale(mock_cls, 
         analysis, _ = agent.analyze(macro_summary=MACRO_SUMMARY, universe=["SPY"])
 
     assert analysis is not None
-    assert analysis.confidence == "medium", (
+    assert analysis.confidence == "low", (
         "high confidence with stale inflation (10d) / unemployment (15d) "
-        "must be downgraded to 'medium' by the sanity check"
+        "must be downgraded to 'low' by the sanity check"
     )
     # Warning log surfaces which indicators triggered the downgrade so
     # the operator can spot when the LLM is misbehaving.
@@ -354,8 +353,8 @@ def test_sanity_check_downgrades_high_confidence_when_indicator_stale(mock_cls, 
 @patch("anthropic.Anthropic")
 def test_sanity_check_downgrades_high_confidence_when_indicator_null(mock_cls):
     """LLM emits 'high' but VIX is missing entirely. Treated as
-    not-provably-fresh → downgrade to 'medium'."""
-    macro = {**MACRO_SUMMARY}
+    null → downgrade to 'low'."""
+    macro = {**_ALL_FRESH_MACRO}
     del macro["vix"]
     _mock_macro_llm(mock_cls, _llm_response_dict(confidence="high", regime_shift=False))
 
@@ -363,27 +362,22 @@ def test_sanity_check_downgrades_high_confidence_when_indicator_null(mock_cls):
     analysis, _ = agent.analyze(macro_summary=macro, universe=["SPY"])
 
     assert analysis is not None
-    assert analysis.confidence == "medium"
+    assert analysis.confidence == "low"
 
 
 @patch("anthropic.Anthropic")
-def test_sanity_check_leaves_medium_confidence_unchanged_with_stale(mock_cls):
-    """LLM emits 'medium' with stale inflation/unemployment. The
-    sanity check only acts on 'high' violations; medium passes through
-    unchanged. This pins the soft interpretation of the prompt rule —
-    the literal 'ANY stale → low' would peg every session at low
-    because monthly indicators are usually stale.
-    """
+def test_sanity_check_downgrades_medium_confidence_with_stale(mock_cls):
+    """LLM emits 'medium' while inflation/unemployment are stale (legacy
+    dicts, 10d/15d, no release_current). The prompt's rule is 'any stale
+    or null → low', and it is now enforced in code because current
+    monthly prints no longer read as stale."""
     _mock_macro_llm(mock_cls, _llm_response_dict(confidence="medium", regime_shift=False))
 
     agent = MacroAnalystAgent(api_key="test", model="claude-sonnet-4-6")
     analysis, _ = agent.analyze(macro_summary=MACRO_SUMMARY, universe=["SPY"])
 
     assert analysis is not None
-    assert analysis.confidence == "medium", (
-        "medium confidence with stale indicators must NOT be modified "
-        "— the sanity check only catches the 'high' violation"
-    )
+    assert analysis.confidence == "low"
 
 
 @patch("anthropic.Anthropic")

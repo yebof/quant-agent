@@ -25,7 +25,30 @@ logger = logging.getLogger(__name__)
 SEC_BASE = "https://data.sec.gov"
 SEC_ARCHIVES = "https://www.sec.gov/Archives/edgar/data"
 SEC_TICKERS_URL = "https://www.sec.gov/files/company_tickers.json"
-USER_AGENT = "quant-agent research@example.com"  # SEC requires contact info
+# SEC fair-access policy asks every client to declare a real organisation /
+# contact in its User-Agent ("Sample Company Name AdminContact@<domain>")
+# and blocks undeclared ones. The operator's real value lives in the local
+# .env as SEC_USER_AGENT — never in the repo. The placeholder below is only
+# a fallback, and using it logs one WARNING per process.
+USER_AGENT = "quant-agent research@example.com"  # fallback placeholder
+_sec_ua_warned = False
+
+
+def _sec_user_agent() -> str:
+    """User-Agent for SEC requests: env SEC_USER_AGENT, else the placeholder
+    (with a single warning per process)."""
+    global _sec_ua_warned
+    ua = (os.environ.get("SEC_USER_AGENT") or "").strip()
+    if ua:
+        return ua
+    if not _sec_ua_warned:
+        _sec_ua_warned = True
+        logger.warning(
+            "SEC_USER_AGENT is not set — SEC EDGAR requests use the placeholder "
+            "User-Agent %r. Set SEC_USER_AGENT=\"<org or name> <contact email>\" "
+            "in .env (SEC fair-access policy).", USER_AGENT,
+        )
+    return USER_AGENT
 REQUEST_DELAY = 0.12  # SEC rate limit: 10 req/s
 
 # ETFs don't have SEC 10-Q/10-K filings — skip them at the entry point to
@@ -38,6 +61,70 @@ ETFS = {"SPY", "QQQ", "IWM", "DIA", "XLF", "XLE", "XLV", "XLI", "XLP",
         # 2026-09-24 universe expansion: macro / international / thematic
         "GLD", "TLT", "IBIT", "EFA", "EEM", "FXI", "INDA", "EWJ", "XBI", "URA",
         "SGOV"}
+
+
+# Financial-table numerics: `$1,234`, bare comma thousands `1,234,567`,
+# parenthesized negatives `(123)`. Dense in statements, ~absent in cover
+# pages, TOCs and XBRL boilerplate. Shared by the dense-region fallback and
+# the per-section validators below.
+_FIN_NUMERIC_RE = re.compile(r"\$[\d,]+(?:\.\d+)?|\d{1,3}(?:,\d{3})+|\(\d{1,3}(?:,\d{3})*\)")
+# A located financial_statements body with fewer numerics than this is a
+# table-of-contents fragment, not a statement (2026-12 audit: 68/204 filings
+# fed the LLM a 200-2,700-char TOC as "FINANCIAL STATEMENTS", 0 numbers).
+_MIN_FIN_NUMERIC_TOKENS = 10
+# Window after a heading used to rank financial-statement candidates.
+_FIN_DENSITY_WINDOW = 3000
+# A narrative heading (MD&A / Risk Factors) followed by another Item heading
+# within this many chars is a TOC / page-navigation entry, not the section.
+_NARRATIVE_MIN_LEAD = 120
+# Caption lines that open a primary financial statement.
+_STATEMENT_CAPTION_RE = re.compile(
+    r"(?i)\bunaudited\b|\bin\s+(?:millions|thousands|billions)\b|"
+    r"\b(?:months|weeks|quarters?|years?)\s+ended\b"
+)
+# Bare 1-3 digit line = a TOC page reference. Only ever applied to whole
+# lines (`_whole_lines`): on a window cut mid-line ("June 28,\n202|5") the
+# `$` would match the end of the slice and read the year stub as a page
+# number.
+_PAGE_NUMBER_LINE_RE = re.compile(r"(?m)^\d{1,3}$")
+# Text before a statement heading on its own line that still makes it a
+# heading ("Item 1.", "UNAUDITED", "Johnson & Johnson and subsidiaries"),
+# as opposed to a prose mention ("… recognized in our consolidated
+# statements of operations …"): short, and not ending in a function word.
+_HEADING_PREFIX_MAX_CHARS = 40
+_HEADING_SUFFIX_MAX_CHARS = 80
+_PROSE_PREFIX_TAIL_RE = re.compile(
+    r"(?i)\b(?:the|our|its|their|in|on|of|to|within|from|into|and|or|"
+    r"related|selected|accompanying)$"
+)
+# Per-section body cap in the structured output.
+_SECTION_MAX_CHARS = 12000
+
+
+def _whole_lines(text: str, start: int, length: int) -> str:
+    """``text[start:start+length]`` minus a trailing partial line, so
+    line-anchored patterns never see a line the window cut in half."""
+    end = start + length
+    if end >= len(text):
+        return text[start:]
+    if text[end] == "\n":
+        return text[start:end]
+    cut = text.rfind("\n", start, end)
+    return text[start:cut] if cut != -1 else ""
+
+
+def _on_own_line(text: str, m: "re.Match[str]") -> bool:
+    """True when a heading match reads as a heading line rather than a
+    mention inside a sentence (see _HEADING_PREFIX_MAX_CHARS)."""
+    line_start = text.rfind("\n", 0, m.start()) + 1
+    line_end = text.find("\n", m.end())
+    if line_end == -1:
+        line_end = len(text)
+    prefix = text[line_start:m.start()].strip()
+    suffix = text[m.end():line_end].strip()
+    return (len(prefix) <= _HEADING_PREFIX_MAX_CHARS
+            and not _PROSE_PREFIX_TAIL_RE.search(prefix)
+            and len(suffix) <= _HEADING_SUFFIX_MAX_CHARS)
 
 
 @dataclass
@@ -255,7 +342,7 @@ class EarningsDataProvider:
         per-symbol `try: except Exception` move on.
         """
         start = time.time()
-        req = Request(url, headers={"User-Agent": USER_AGENT, "Accept-Encoding": "identity"})
+        req = Request(url, headers={"User-Agent": _sec_user_agent(), "Accept-Encoding": "identity"})
         last_exc: Exception | None = None
         for attempt in range(max_retries):
             elapsed = time.time() - start
@@ -429,6 +516,24 @@ class EarningsDataProvider:
 
         # Structured path
         sections = self._extract_key_sections(text)
+        # Per-section fallback (2026-12 audit): when the financial-statements
+        # heading only ever led to TOC text (rejected by the numeric check
+        # in _extract_key_sections) but MD&A was located, keep the
+        # structured MD&A and substitute the densest numeric region for the
+        # financials — instead of either feeding the TOC fragment or
+        # dropping MD&A for the 30k whole-document slice.
+        if "financial_statements" not in sections and "mdna" in sections:
+            fin_start = self._find_financial_dense_region(text, _SECTION_MAX_CHARS)
+            line_start = text.rfind("\n", 0, fin_start) + 1
+            if fin_start - line_start <= 200:       # start on a whole line
+                fin_start = line_start
+            fin_body = text[fin_start:fin_start + _SECTION_MAX_CHARS].strip()
+            if len(_FIN_NUMERIC_RE.findall(fin_body)) >= _MIN_FIN_NUMERIC_TOKENS:
+                sections = {"financial_statements": fin_body, **sections}
+                logger.info(
+                    "Financial statements heading not usable; using dense "
+                    "numeric region @ %d for that section", fin_start,
+                )
         structured_output = ""
         if sections:
             parts: list[str] = []
@@ -440,8 +545,8 @@ class EarningsDataProvider:
                 if not body:
                     continue
                 # Per-section cap — MD&A on a 10-K can run 40K+ on its own.
-                if len(body) > 12000:
-                    body = body[:12000] + "\n[... section truncated ...]"
+                if len(body) > _SECTION_MAX_CHARS:
+                    body = body[:_SECTION_MAX_CHARS] + "\n[... section truncated ...]"
                 header = label.replace("_", " ").upper()
                 section_text = f"=== {header} ===\n{body}"
                 if total + len(section_text) + 2 > max_chars:
@@ -454,12 +559,16 @@ class EarningsDataProvider:
             if parts:
                 structured_output = "\n\n".join(parts)
 
-        # If structured extraction produced meaningful content (≥3K chars),
-        # use it. Below that the sections are either sparse ('see 10-K')
-        # stubs or our patterns missed the real headers — fall back to the
-        # truncated full text so the LLM still has something to work with.
+        # If structured extraction produced meaningful content (≥3K chars)
+        # AND it carries financial numbers, use it. Below that the sections
+        # are either sparse ('see 10-K') stubs or our patterns missed the
+        # real headers — fall back to the truncated full text so the LLM
+        # still has something to work with. The financials requirement is
+        # what stops a long risk-factors body from masking an empty
+        # financial section (the pre-2026-12 gate only looked at length).
         MIN_STRUCTURED_SIZE = 3000
-        if structured_output and len(structured_output) >= MIN_STRUCTURED_SIZE:
+        if (structured_output and len(structured_output) >= MIN_STRUCTURED_SIZE
+                and "financial_statements" in sections):
             logger.info(
                 "Extracted %d section(s) from filing → %d chars (down from %d)",
                 len(sections), len(structured_output), len(text),
@@ -502,7 +611,7 @@ class EarningsDataProvider:
         if len(text) <= window:
             return 0
         # Slide in 10 steps across the document; cheap, ~10 regex passes.
-        pattern = re.compile(r"\$[\d,]+(?:\.\d+)?|\d{1,3}(?:,\d{3})+|\(\d{1,3}(?:,\d{3})*\)")
+        pattern = _FIN_NUMERIC_RE
         step = max(window // 10, 1000)
         scores: list[tuple[int, int]] = []  # (count, start)
         for start in range(0, len(text) - window + 1, step):
@@ -524,38 +633,44 @@ class EarningsDataProvider:
     def _extract_key_sections(self, text: str) -> dict[str, str]:
         """Locate financial / MD&A / risk-factor section bodies via regex.
 
-        Filings typically carry a table of contents listing 'Item 1. ...',
-        'Item 2. ...' near the top — those are pointers, not the section
-        bodies themselves. We prefer matches beyond the first ~15K chars
-        (past the TOC) when multiple matches exist. Body extends from the
-        header to the next detected section/stop marker.
+        Filings carry a table of contents (and, in many iXBRL 10-Qs, a
+        per-Part navigation list and a running page header) that repeat
+        every section title. Picking "the first match past 15K chars" used
+        to land on those: in iXBRL filings the hidden XBRL + cover text
+        alone push the TOC past 15K (2026-12 audit: MA / MRVL / TJX / WMT
+        10-Qs fed the LLM a TOC fragment for all three sections). Instead
+        each candidate heading is validated on its content:
+
+          - financial_statements: statement headings proper (on their own
+            line, followed by a caption such as "(Unaudited)" / "(in
+            millions …)" / "Three Months Ended" and no TOC page number) are
+            tried first in document order, then the other own-line
+            headings, then mid-sentence prose mentions — each of the last
+            two by numeric density in the text after it (up to the next
+            same-title heading, ≤3K chars). The first whose (capped) body carries
+            ≥ _MIN_FIN_NUMERIC_TOKENS numerics wins. None → the section is
+            omitted and `_extract_text` substitutes the dense region.
+          - mdna / risk_factors: candidates whose heading is followed by
+            another Item heading within _NARRATIVE_MIN_LEAD chars are TOC /
+            navigation entries and are skipped; the first remaining one
+            wins.
+
+        A body runs from the heading to the next section/stop marker,
+        ignoring running page headers (stop lines that repeat ≥ 4 times in
+        the document, and stops sitting right on a same-title heading).
         """
-        # Each entry: (label, pattern, strategy)
-        # - "first":    the pattern matches a distinctive heading and the
-        #               first occurrence is the real one.
-        # - "skip_toc": the pattern matches a section title that DOES appear
-        #               in a TOC — prefer the first occurrence past ~15K
-        #               chars. Originally only used for mdna / risk_factors,
-        #               but R6 log audit (May 2026) found 58 filings where
-        #               financial_statements matched a TOC-style entry and
-        #               produced a tiny (200-700 char) body — affected
-        #               PG / SBUX / V / ABT / AMZN / CAT / COP / LLY 10-Qs
-        #               whose internal "Index to Financial Statements"
-        #               navigation listed "Consolidated Statements of
-        #               Operations" before the real section started. Switched
-        #               to skip_toc so we land on the actual table.
         patterns = [
             ("financial_statements", re.compile(
                 r"(?im)(?:condensed\s+)?consolidated\s+statements?\s+of\s+(?:operations?|income|earnings)\b"
-            ), "skip_toc"),
+            )),
             ("mdna", re.compile(
                 # [\u2019'] accepts both ASCII apostrophe and the curly
                 # quote U+2019 that SEC HTML filings commonly use.
                 r"(?im)^\s*(?:item\s*[27]\.?)\s*management[\u2019']?s?\s+discussion"
-            ), "skip_toc"),
+            )),
             ("risk_factors", re.compile(
                 r"(?im)^\s*(?:item\s*1a\.?)\s*risk\s+factors"
-            ), "skip_toc"),
+            )),
         ]
         stop_pattern = re.compile(
             r"(?im)^\s*(?:item\s*\d+[a-z]?\.?\s|"
@@ -563,38 +678,120 @@ class EarningsDataProvider:
             r"exhibit\s+index|"
             r"part\s+(?:i|ii|iii|iv)\b)"
         )
-        all_stops = sorted(m.start() for m in stop_pattern.finditer(text))
+        stop_matches = list(stop_pattern.finditer(text))
 
-        found: dict[str, str] = {}
-        for label, pat, strategy in patterns:
-            matches = list(pat.finditer(text))
-            if not matches:
-                continue
-            if strategy == "first":
-                chosen = matches[0]
-            else:  # skip_toc
-                chosen = next(
-                    (m for m in matches if m.start() >= 15000),
-                    matches[-1],
-                )
+        # Running page headers ("PART I", "ITEM 2. MANAGEMENT'S ...") repeat
+        # on every page; treating them as section ends cuts a body at the
+        # first page break. A stop line seen ≥ 4 times is a header.
+        def _line_key(pos: int) -> str:
+            end = text.find("\n", pos)
+            line = text[pos:end if end != -1 else len(text)]
+            return re.sub(r"\s+", " ", line.strip().lower())[:80]
+
+        line_counts: dict[str, int] = {}
+        for m in stop_matches:
+            k = _line_key(m.start())
+            line_counts[k] = line_counts.get(k, 0) + 1
+        all_stops = sorted(
+            m.start() for m in stop_matches if line_counts[_line_key(m.start())] < 4
+        )
+
+        def _near_any(pos: int, starts: list[int], slack: int = 8) -> bool:
+            return any(abs(pos - st) <= slack for st in starts)
+
+        def _body_from(chosen, same_starts: list[int]) -> str:
             body_start = chosen.end()
             # Next stop after (body_start + 200) — don't let the header's
-            # own "Item X" mention terminate its own body.
+            # own "Item X" mention terminate its own body — and not one
+            # that is itself a repeat of this section's heading.
             next_stop = None
             for stop in all_stops:
-                if stop > body_start + 200:
+                if stop > body_start + 200 and not _near_any(stop, same_starts):
                     next_stop = stop
                     break
-            body = (
+            return (
                 text[body_start:next_stop].strip()
                 if next_stop else text[body_start:].strip()
             )
-            # Low threshold — 10-Q Risk Factors sections often read "No
-            # material changes from 10-K" in ~200-400 chars, which is still
-            # useful information (confirms no new risks flagged). Below 150
-            # is almost certainly a false-positive match.
-            if len(body) >= 150:
-                found[label] = body
+
+        def _lead_chars(chosen, same_starts: list[int]) -> int:
+            """Chars between the heading and the next (other) Item / Part
+            heading — tiny for TOC and navigation entries."""
+            for m in stop_matches:
+                if m.start() <= chosen.start() + 2:
+                    continue
+                if _near_any(m.start(), same_starts):
+                    continue
+                return max(0, m.start() - chosen.end())
+            return len(text) - chosen.end()
+
+        found: dict[str, str] = {}
+        for label, pat in patterns:
+            matches = list(pat.finditer(text))
+            if not matches:
+                continue
+            same_starts = [m.start() for m in matches]
+            # Stop-pattern matches begin at the line start, which can sit a
+            # few chars before the section regex's own match start.
+            line_starts = [text.rfind("\n", 0, st) + 1 for st in same_starts]
+            same_starts = sorted(set(same_starts) | set(line_starts))
+
+            if label == "financial_statements":
+                def _density(m, _all=matches):
+                    later = [o.start() for o in _all if o.start() > m.end()]
+                    end = min([m.end() + _FIN_DENSITY_WINDOW] + later)
+                    return len(_FIN_NUMERIC_RE.findall(text[m.end():end]))
+                # Tier 1 (document order): a statement heading proper — on
+                # its own line, followed within 300 chars by a statement
+                # caption ("(Unaudited)", "(in millions …)", "Three Months
+                # Ended") and no TOC page-number line. Tier 2: other
+                # own-line headings by numeric density (unusual captions).
+                # Tier 3: prose mentions ("… included in the Consolidated
+                # Statements of Operations for …") by density — notes
+                # tables are dense too, so they only win when nothing that
+                # looks like a heading validates.
+                def _is_statement_heading(m):
+                    head = text[m.end():m.end() + 300]
+                    return (bool(_STATEMENT_CAPTION_RE.search(head))
+                            and not _PAGE_NUMBER_LINE_RE.search(
+                                _whole_lines(text, m.end(), 200)))
+                own_line = [m for m in matches if _on_own_line(text, m)]
+                tier1 = [m for m in own_line if _is_statement_heading(m)]
+                tier2 = sorted((m for m in own_line if m not in tier1),
+                               key=lambda m: -_density(m))  # stable
+                tier3 = sorted((m for m in matches if m not in own_line),
+                               key=lambda m: -_density(m))
+                ranked = tier1 + tier2 + tier3
+                for m in ranked:
+                    body = _body_from(m, same_starts)
+                    # Validate what will actually be sent (the capped head),
+                    # not numbers that sit past the per-section cap.
+                    head = body[:_SECTION_MAX_CHARS]
+                    if len(_FIN_NUMERIC_RE.findall(head)) >= _MIN_FIN_NUMERIC_TOKENS:
+                        found[label] = body
+                        break
+                continue
+
+            for idx, m in enumerate(matches):
+                if _lead_chars(m, same_starts) < _NARRATIVE_MIN_LEAD:
+                    continue        # TOC / navigation entry
+                # TOCs that list sub-sections under the Item (BA: "Item 2.
+                # MD&A … 35 / Consolidated Results … 35 / Commercial
+                # Airplanes … 4x") pass the lead test; they show up as a run
+                # of bare page-number lines. Only skipped when a later
+                # candidate exists, so the last heading is never lost.
+                if idx < len(matches) - 1:
+                    head = _whole_lines(text, m.end(), 300)
+                    if len(_PAGE_NUMBER_LINE_RE.findall(head)) >= 3:
+                        continue
+                body = _body_from(m, same_starts)
+                # Low threshold — 10-Q Risk Factors sections often read "No
+                # material changes from 10-K" in ~200-400 chars, which is
+                # still useful information. Below 150 is almost certainly
+                # a false-positive match.
+                if len(body) >= 150:
+                    found[label] = body
+                    break
         return found
 
     def _get_analysis_path(self, symbol: str, form_type: str, filing_date: str) -> str:

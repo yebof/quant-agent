@@ -41,7 +41,7 @@ def test_build_daily_csv_close_to_close_pnl_and_drawdown(monkeypatch):
     # daily return row1 = 500/100000 = +0.5000%
     assert float(out[1]["Daily Return %"]) == pytest.approx(0.5, abs=1e-3)
     # SPY blank on fetch failure
-    assert out[1]["SPY Close"] == "" and out[1]["SPY Return %"] == ""
+    assert out[1]["SPY Close"] == "" and out[1]["SPY Price Return %"] == ""
 
 
 def test_build_daily_csv_empty_returns_empty_bytes():
@@ -61,7 +61,7 @@ def test_build_daily_csv_populates_spy(monkeypatch):
     assert out[0]["SPY Close"] == "500.00"
     assert out[1]["SPY Close"] == "505.00"
     # SPY return row1 = (505-500)/500 = +1.0000%
-    assert float(out[1]["SPY Return %"]) == pytest.approx(1.0, abs=1e-3)
+    assert float(out[1]["SPY Price Return %"]) == pytest.approx(1.0, abs=1e-3)
 
 
 @patch("src.execution.broker.TradingClient")
@@ -194,10 +194,10 @@ def test_build_daily_csv_filters_nan_spy(monkeypatch):
     raw = notifier.build_daily_csv(closes)
     assert b"nan" not in raw.lower()              # no '+nan' leak anywhere
     out = _parse_csv(raw)
-    assert out[1]["SPY Close"] == "" and out[1]["SPY Return %"] == ""   # NaN day blank
+    assert out[1]["SPY Close"] == "" and out[1]["SPY Price Return %"] == ""   # NaN day blank
     assert out[2]["SPY Close"] == "503.00"
     # 05-28 diffs vs the last VALID prior close (05-26 = 500): (503-500)/500 = +0.6%
-    assert float(out[2]["SPY Return %"]) == pytest.approx(0.6, abs=1e-3)
+    assert float(out[2]["SPY Price Return %"]) == pytest.approx(0.6, abs=1e-3)
 
 
 def test_run_daily_skipped_when_telegram_disabled(monkeypatch):

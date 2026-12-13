@@ -5,7 +5,9 @@ from pathlib import Path
 import yaml
 from pydantic import BaseModel, Field, field_validator, model_validator
 
-from src.agents.base import _is_deepseek_model, _is_openai_model
+from src.agents.base import (
+    _ANTHROPIC_EFFORT_LEVELS, _is_deepseek_model, _is_openai_model,
+)
 
 
 class ApiKeysConfig(BaseModel):
@@ -79,6 +81,46 @@ class LLMConfig(BaseModel):
     position_reviewer_fallback_model: str | None = None
     evening_analyst_fallback_model: str | None = None
     meta_reflector_fallback_model: str | None = None
+    # Per-agent Anthropic effort (output_config.effort: low / medium / high /
+    # xhigh / max). Opus 5.5 thinking can't be disabled, so effort is the
+    # only depth/cost knob. `None` => env QUANT_AGENT_ANTHROPIC_EFFORT, else
+    # `high` (BaseAgent._anthropic_effort). Ignored for OpenAI / DeepSeek.
+    tech_analyst_effort: str | None = None
+    news_analyst_effort: str | None = None
+    macro_analyst_effort: str | None = None
+    earnings_analyst_effort: str | None = None
+    portfolio_manager_effort: str | None = None
+    risk_manager_effort: str | None = None
+    position_reviewer_effort: str | None = None
+    evening_analyst_effort: str | None = None
+    meta_reflector_effort: str | None = None
+
+    @field_validator(
+        "tech_analyst_effort",
+        "news_analyst_effort",
+        "macro_analyst_effort",
+        "earnings_analyst_effort",
+        "portfolio_manager_effort",
+        "risk_manager_effort",
+        "position_reviewer_effort",
+        "evening_analyst_effort",
+        "meta_reflector_effort",
+    )
+    @classmethod
+    def _effort_level_valid(cls, v: str | None) -> str | None:
+        # Fail fast at config load: a typo'd effort would otherwise be
+        # silently ignored at call time (or 400 the call if sent raw).
+        if v is None:
+            return None
+        level = str(v).strip().lower()
+        if not level:
+            return None
+        if level not in _ANTHROPIC_EFFORT_LEVELS:
+            raise ValueError(
+                f"per-agent effort must be one of {'/'.join(_ANTHROPIC_EFFORT_LEVELS)} "
+                f"(or null to inherit); got {v!r}"
+            )
+        return level
 
     @field_validator("max_tokens")
     @classmethod
@@ -132,6 +174,11 @@ class LLMConfig(BaseModel):
         global `fallback_model`, else None (BaseAgent's legacy default)."""
         override = getattr(self, f"{agent_name}_fallback_model", None)
         return override or self.fallback_model or None
+
+    def get_effort(self, agent_name: str) -> str | None:
+        """Anthropic effort override for `agent_name` (llm.<agent>_effort),
+        or None to let BaseAgent fall back to env / `high`."""
+        return getattr(self, f"{agent_name}_effort", None) or None
 
 
 class RiskConfig(BaseModel):
@@ -244,6 +291,12 @@ class TradingConfig(BaseModel):
     # the absolute minimum for any indicator).
     lookback_days: int = Field(ge=1)
     schedule: ScheduleConfig
+    # Single-name BUY limit = max(entry, last trade) × (1 + pad), as a
+    # FRACTION (0.0025 = 0.25%). Unpadded limits at the last trade sat a few
+    # bps under the ask at the open and 42% of approved entries were
+    # cancelled unfilled by the 15s protection wait (audit 2026-12 #7). The
+    # 5% deviation guard still applies to the padded price.
+    entry_limit_pad: float = Field(default=0.0025, ge=0, le=0.01)
 
 
 class StorageConfig(BaseModel):

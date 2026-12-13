@@ -52,6 +52,12 @@ def _mock_stage_seam(pipeline, *, specs=(), ok=True, wal_row_id=None):
     pipeline._finalize_pending_protections = _types.MethodType(
         _TP._finalize_pending_protections, pipeline,
     )
+    pipeline._settle_stop_cancels = _types.MethodType(
+        _TP._settle_stop_cancels, pipeline,
+    )
+    pipeline._restore_stops_after_failed_sell = _types.MethodType(
+        _TP._restore_stops_after_failed_sell, pipeline,
+    )
 
 
 def test_stage_classes_take_pipeline_reference():
@@ -469,7 +475,7 @@ def test_execution_stage_allows_buys_when_daily_loss_not_breached_after_refresh(
         decisions=[
             TradeDecision(
                 action="BUY", symbol="SPY", allocation_pct=10,
-                entry_price=99.0, stop_loss=92.0, take_profit=110.0,
+                entry_price=99.0, stop_loss=92.0, take_profit=115.0,
                 reasoning="normal dip buy",
             ),
         ],
@@ -758,6 +764,9 @@ def test_morning_research_stage_tech_uses_prior_macro_snapshot(mock_compute_indi
     stage.run(ctx)
 
     assert macro_store.load_last_state.call_count == 1
+    # Morning macro asks for the same-day yfinance ^VIX/^TNX snapshot
+    # (FRED closes are 1-2 sessions old at 09:30 ET — 2026-12 audit).
+    macro_provider.get_macro_summary.assert_called_once_with(include_intraday=True)
     tech_kwargs = tech_agent.analyze_batch.call_args.kwargs
     assert tech_kwargs["prior_macro_regime"] == "risk-off"
     assert tech_kwargs["prior_macro_outlook"] == "bearish"

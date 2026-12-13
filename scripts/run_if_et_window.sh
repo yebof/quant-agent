@@ -137,6 +137,13 @@ fi
 LOCK_ACQUIRED=0
 LOCK_OWNER_FILE="${SESSION_LOCK_DIR}/owner"
 
+# Kernel boot id: a random UUID minted per boot, immune to wall-clock steps
+# (unlike /proc/stat btime, which is derived from the CURRENT clock and moves
+# when NTP steps it). Empty where unavailable (macOS) — the boot rule then
+# simply doesn't apply and the age rule is the fallback.
+CURRENT_BOOT_ID="${BOOT_ID_OVERRIDE-$(cat /proc/sys/kernel/random/boot_id 2>/dev/null || true)}"
+CURRENT_BOOT_ID="${CURRENT_BOOT_ID//[[:space:]]/}"
+
 acquire_session_lock() {
     if [[ "$MODE" == "intra_check" ]]; then
         return 0
@@ -144,7 +151,7 @@ acquire_session_lock() {
 
     if mkdir "$SESSION_LOCK_DIR" 2>/dev/null; then
         LOCK_ACQUIRED=1
-        echo "${MODE} ${ET_DATE} ${NOW_UNIX} $$" > "$LOCK_OWNER_FILE"
+        echo "${MODE} ${ET_DATE} ${NOW_UNIX} $$ ${CURRENT_BOOT_ID}" > "$LOCK_OWNER_FILE"
         return 0
     fi
 
@@ -152,20 +159,51 @@ acquire_session_lock() {
     LOCK_TS=""
     if [[ -f "$LOCK_OWNER_FILE" ]]; then
         LOCK_VALUE="$(cat "$LOCK_OWNER_FILE" 2>/dev/null || true)"
-        read -r _LOCK_MODE _LOCK_DATE LOCK_TS _LOCK_PID <<< "$LOCK_VALUE"
+        read -r _LOCK_MODE _LOCK_DATE LOCK_TS _LOCK_PID _LOCK_BOOT_ID <<< "$LOCK_VALUE"
     fi
 
+    # A lock is stale when ANY of these holds:
+    #   (1) age > SESSION_LOCK_MAX_AGE_SEC (the original rule; kept as the
+    #       backstop for every case the checks below can't decide);
+    #   (2) the recorded owner PID (the wrapper's own $$, which stays alive
+    #       for the whole python run) is no longer alive — a crashed /
+    #       SIGKILLed wrapper or a host reboot mid-session (2026-09-29: a
+    #       pre-market reboot left a dead-PID lock that blocked the next
+    #       tick until it aged out);
+    #   (3) the owner file records a DIFFERENT kernel boot_id than the
+    #       current one. Guards PID reuse after a reboot: a recycled PID can
+    #       make (2) report a false "alive", but no lock from a previous boot
+    #       can belong to a live session. boot_id (not an mtime-vs-btime
+    #       comparison) because btime follows wall-clock steps: an NTP step
+    #       right after boot could make a LIVE lock look pre-boot. Lock files
+    #       without a boot_id (older wrapper, macOS) skip this rule.
+    # A false "alive" from (2) only falls back to rule (1), so these checks
+    # can only ever shorten a stale lock's lifetime, never steal a live one.
+    LOCK_STALE_REASON=""
     if [[ "$LOCK_TS" =~ ^[0-9]+$ ]]; then
         LOCK_AGE=$((NOW_UNIX - LOCK_TS))
         if [[ "$LOCK_AGE" -gt "$SESSION_LOCK_MAX_AGE_SEC" ]]; then
-            echo "[$(date '+%Y-%m-%d %H:%M:%S %Z')] Removing stale quant-agent session lock (${LOCK_AGE}s old): ${LOCK_VALUE}" >&2
-            rm -f "$LOCK_OWNER_FILE"
-            rmdir "$SESSION_LOCK_DIR" 2>/dev/null || true
-            if mkdir "$SESSION_LOCK_DIR" 2>/dev/null; then
-                LOCK_ACQUIRED=1
-                echo "${MODE} ${ET_DATE} ${NOW_UNIX} $$" > "$LOCK_OWNER_FILE"
-                return 0
-            fi
+            LOCK_STALE_REASON="${LOCK_AGE}s old"
+        fi
+    fi
+    if [[ -z "$LOCK_STALE_REASON" && "${_LOCK_PID:-}" =~ ^[0-9]+$ ]]; then
+        if ! kill -0 "$_LOCK_PID" 2>/dev/null; then
+            LOCK_STALE_REASON="owner pid ${_LOCK_PID} not alive"
+        fi
+    fi
+    if [[ -z "$LOCK_STALE_REASON" && -n "${_LOCK_BOOT_ID:-}" && -n "$CURRENT_BOOT_ID" \
+          && "$_LOCK_BOOT_ID" != "$CURRENT_BOOT_ID" ]]; then
+        LOCK_STALE_REASON="written before current boot (boot_id ${_LOCK_BOOT_ID})"
+    fi
+
+    if [[ -n "$LOCK_STALE_REASON" ]]; then
+        echo "[$(date '+%Y-%m-%d %H:%M:%S %Z')] Removing stale quant-agent session lock (${LOCK_STALE_REASON}): ${LOCK_VALUE}" >&2
+        rm -f "$LOCK_OWNER_FILE"
+        rmdir "$SESSION_LOCK_DIR" 2>/dev/null || true
+        if mkdir "$SESSION_LOCK_DIR" 2>/dev/null; then
+            LOCK_ACQUIRED=1
+            echo "${MODE} ${ET_DATE} ${NOW_UNIX} $$ ${CURRENT_BOOT_ID}" > "$LOCK_OWNER_FILE"
+            return 0
         fi
     fi
 
@@ -230,7 +268,45 @@ ping_healthcheck() {
     curl -fsS --max-time 10 --retry 2 "${HEALTHCHECKS_URL}${suffix}" >/dev/null 2>&1 || true
 }
 
+# Pre-python alerting (2026-12-13). Everything below this point used to
+# assume python itself reports any non-kill failure from main.py's finally
+# block. That is false whenever python never gets as far as constructing
+# its notifier: a missing / dangling interpreter (exit 126/127 — the
+# 2026-12-06 OS upgrade purged python3.12 and left .venv/bin/python
+# dangling) or an ImportError / SyntaxError at module import (exit 1).
+# Two pieces close that gap:
+#   * pre-flight: the interpreter must be executable, else push + exit 127;
+#   * sentinel: main.py touches $QUANT_AGENT_NOTIFIER_SENTINEL right after
+#     TelegramNotifier() is built. A non-zero, non-3 exit with the sentinel
+#     ABSENT means python never reached a state where it could report, so
+#     the wrapper pushes on its behalf.
+# Both pushes are rate-limited to one per mode per ET day (a marker file in
+# LAST_RUN_DIR) so a broken interpreter can't send 14 intra_check pushes a
+# day. Every curl stays best-effort: alerting never fails a session.
+PRENOTIFIER_MARKER="${LAST_RUN_DIR}/prenotifier-alert-${MODE}"
+notify_prenotifier_failure() {
+    local text="$1"
+    if [[ -f "$PRENOTIFIER_MARKER" ]] && [[ "$(cat "$PRENOTIFIER_MARKER" 2>/dev/null || true)" == "$ET_DATE" ]]; then
+        echo "[$(date '+%Y-%m-%d %H:%M:%S %Z')] pre-notifier alert for ${MODE} already sent today; not pushing again" >&2
+        return 0
+    fi
+    echo "$ET_DATE" > "$PRENOTIFIER_MARKER" 2>/dev/null || true
+    notify_telegram "$text"
+}
+
+if [[ ! -x "$PYTHON" ]]; then
+    echo "[$(date '+%Y-%m-%d %H:%M:%S %Z')] ${MODE}: interpreter missing or not executable: ${PYTHON}" >&2
+    notify_prenotifier_failure "🔴 quant-agent ${MODE}: interpreter missing (${PYTHON}) on ${ET_DATE} — no session can run until the venv is rebuilt."
+    ping_healthcheck "/fail"
+    exit 127
+fi
+
+NOTIFIER_SENTINEL="${LAST_RUN_DIR}/notifier-up.${MODE}.$$"
+rm -f "$NOTIFIER_SENTINEL"
+export QUANT_AGENT_NOTIFIER_SENTINEL="$NOTIFIER_SENTINEL"
+
 if "$TIMEOUT" --kill-after=30 1200 "$PYTHON" main.py --mode "$MODE"; then
+    rm -f "$NOTIFIER_SENTINEL"
     # intra_check / earnings_catchup are guard-less (see last-run guard block
     # above) — no marker, so the next 30-min tick can fire freely.
     if [[ "$GUARDLESS" -eq 0 ]]; then
@@ -249,6 +325,9 @@ if "$TIMEOUT" --kill-after=30 1200 "$PYTHON" main.py --mode "$MODE"; then
 else
     STATUS=$?
 fi
+NOTIFIER_WAS_UP=0
+if [[ -f "$NOTIFIER_SENTINEL" ]]; then NOTIFIER_WAS_UP=1; fi
+rm -f "$NOTIFIER_SENTINEL"
 
 # Exit 3 = `partial` (2026-09-24): the earnings session hit its wall-clock
 # budget with filings still queued. Everything analysed is already committed
@@ -262,11 +341,18 @@ fi
 
 echo "[$(date '+%Y-%m-%d %H:%M:%S %Z')] ${MODE} failed with status ${STATUS}; not updating last-run guard" >&2
 # Bash-side push ONLY for violent deaths (124=timeout, 137=SIGKILL,
-# 143=SIGTERM) — those skip python's finally-block notifier entirely. For
-# ordinary non-zero exits python already pushed its own FAILED message;
-# pushing again here would just teach the operator to ignore duplicates.
+# 143=SIGTERM) — those skip python's finally-block notifier entirely — plus
+# the pre-notifier case below (sentinel absent). For ordinary non-zero exits
+# where the sentinel proves python's notifier was up, python already pushed
+# its own FAILED message; pushing again would just teach the operator to
+# ignore duplicates.
 if [[ "$STATUS" -eq 124 || "$STATUS" -eq 137 || "$STATUS" -eq 143 ]]; then
     notify_telegram "🔴 quant-agent ${MODE} KILLED (status ${STATUS}) on ${ET_DATE} — python got no chance to notify. Next tick retries (morning resumes from the decision checkpoint if one was written)."
+elif [[ "$NOTIFIER_WAS_UP" -eq 0 ]]; then
+    # Python exited non-zero before its notifier existed (126/127 = the
+    # interpreter could not be executed; 1/2 = ImportError / SyntaxError /
+    # argparse error at startup). Python pushed nothing — say so once.
+    notify_prenotifier_failure "🔴 quant-agent ${MODE} FAILED BEFORE STARTUP (status ${STATUS}) on ${ET_DATE} — python exited before its notifier was up (import/syntax error or broken interpreter). Check: journalctl --user -u 'quant-agent@${MODE}.service'. Further failures of this mode today are not pushed."
 fi
 ping_healthcheck "/fail"
 exit "$STATUS"

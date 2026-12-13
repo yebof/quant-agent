@@ -71,16 +71,16 @@ def test_update_leaves_absent_symbols_untouched(tmp_path):
     """A symbol that's NOT in today's batch should remain in the cache."""
     store = TechStore(data_dir=str(tmp_path / "tech"))
     older = (et_today() - timedelta(days=3)).isoformat()
-    store.save({"OLD_SYMBOL": {
+    store.save({"OLDSYM": {
         "rating": "buy", "conviction": "medium",
         "first_seen_date": older, "last_rating_date": older,
         "entry_price": 100, "stop_loss": 95, "reference_target": 110,
     }})
 
-    store.update([_analysis("NEW_SYMBOL", rating="buy")])
+    store.update([_analysis("NEWSYM", rating="buy")])
     state = store.load()
-    assert "OLD_SYMBOL" in state
-    assert "NEW_SYMBOL" in state
+    assert "OLDSYM" in state
+    assert "NEWSYM" in state
 
 
 def test_compute_ages_returns_days_since_first_seen(tmp_path):
@@ -141,3 +141,24 @@ def test_compute_ages_returns_zero_for_today(tmp_path):
     store.update([_analysis("NVDA", rating="buy")])  # first_seen = today
     ages = store.compute_ages(["NVDA"])
     assert ages["NVDA"] == 0
+
+
+def test_update_skips_and_prunes_phantom_symbol_keys(tmp_path):
+    """Audit 2026-12 (#19): last_ratings.json carried 24 phantom keys
+    (V_CORRECTION, ZS_FINAL, AAPL_REDO) from 06/07 LLM output. They are
+    never written again and old ones are pruned on the next update; real
+    tickers (incl. class shares like BRK-B) are untouched."""
+    store = TechStore(data_dir=str(tmp_path / "tech"))
+    old = (et_today() - timedelta(days=30)).isoformat()
+    store.save({
+        "V_CORRECTION": {"rating": "buy", "first_seen_date": old},
+        "ZS_FINAL": {"rating": "sell", "first_seen_date": old},
+        "BRK-B": {"rating": "neutral", "first_seen_date": old},
+    })
+    store.update([_analysis("NVDA"), _analysis("AAPL_REDO")])
+    state = store.load()
+    assert "V_CORRECTION" not in state
+    assert "ZS_FINAL" not in state
+    assert "AAPL_REDO" not in state
+    assert "BRK-B" in state and state["BRK-B"]["first_seen_date"] == old
+    assert "NVDA" in state

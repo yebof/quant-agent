@@ -638,3 +638,327 @@ def test_news_store_prune_removes_old_dated_artifacts(tmp_path, monkeypatch):
     assert (base / "macro_narrative_2026-05-25.json").exists()
     assert (base / "macro_narrative.json").exists()
     assert (base / "not_a_date_dir").exists()
+
+
+# === 2026-12 audit: feeds, prompt cap, feed health, tagger, Alpaca news ===
+
+def _item(title, source="CNBC Top News", summary="", hours_ago=1, link=""):
+    from datetime import timedelta
+    return NewsItem(
+        title=title, summary=summary, source=source,
+        published=datetime.now(timezone.utc) - timedelta(hours=hours_ago),
+        link=link,
+    )
+
+
+def test_dead_feeds_removed_and_marketwatch_top_kept():
+    from src.data.news import RSS_FEEDS
+    assert "Reuters Business" not in RSS_FEEDS
+    assert "AP Business" not in RSS_FEEDS
+    assert "MarketWatch Markets" not in RSS_FEEDS
+    assert "MarketWatch Top" in RSS_FEEDS
+    assert not any("rsshub.app" in u or "reutersagency" in u or "marketpulse" in u
+                   for u in RSS_FEEDS.values())
+
+
+def test_format_for_prompt_default_cap_scales_with_lookback():
+    p = NewsDataProvider()
+    items = [_item(f"Headline {i}", hours_ago=i) for i in range(150)]
+    p.last_lookback_hours = 24
+    assert p.format_for_prompt(items).count("[CNBC Top News]") == 60
+    p.last_lookback_hours = 72          # Monday window
+    assert p.format_for_prompt(items).count("[CNBC Top News]") == 100
+
+
+def test_format_for_prompt_trims_per_source_not_oldest_overall():
+    """A heavy source must not push a light source's older items out."""
+    p = NewsDataProvider()
+    p.last_lookback_hours = 24
+    heavy = [_item(f"BBC story {i}", source="BBC Business", hours_ago=i * 0.1)
+             for i in range(80)]
+    fed = [_item(f"Fed release {i}", source="Fed Press Releases", hours_ago=20 + i)
+           for i in range(3)]
+    items = sorted(heavy + fed, key=lambda x: x.published, reverse=True)
+    text = p.format_for_prompt(items)
+    for i in range(3):
+        assert f"Fed release {i}" in text
+    assert text.count("[BBC Business]") == 57
+    # Newest-first order preserved.
+    assert text.index("BBC story 0") < text.index("Fed release 0")
+
+
+def _rss(*ages_hours):
+    """RSS 2.0 bytes with one item per age (hours before now)."""
+    from datetime import timedelta
+    from email.utils import format_datetime
+    now = datetime.now(timezone.utc)
+    items = "".join(
+        f"<item><title>Story {i}</title><link>http://x/{i}</link>"
+        f"<pubDate>{format_datetime(now - timedelta(hours=h))}</pubDate></item>"
+        for i, h in enumerate(ages_hours)
+    )
+    return (f'<?xml version="1.0"?><rss version="2.0"><channel><title>t</title>'
+            f"{items}</channel></rss>").encode()
+
+
+def _fake_urlopen(bodies):
+    def _open(req, timeout=None):
+        body = bodies[req.full_url]
+        if isinstance(body, Exception):
+            raise body
+        resp = MagicMock()
+        resp.read.return_value = body
+        resp.__enter__.return_value = resp
+        return resp
+    return _open
+
+
+def test_fetch_news_feed_health_warns_only_dead_or_frozen(caplog):
+    """WARNING names failed, empty and frozen feeds; a live feed that just
+    had nothing in the window (Fed press releases most days) is INFO only —
+    otherwise the warning fires every session and stops meaning anything."""
+    import logging
+    bodies = {
+        "http://good": _rss(1, 30),
+        "http://dead": RuntimeError("HTTP 404"),
+        "http://empty": _rss(),
+        "http://frozen": _rss(24 * 150, 24 * 160),
+        "http://quiet": _rss(24 * 3, 24 * 6),
+    }
+    feeds = {name.capitalize(): f"http://{name}" for name in
+             ("good", "dead", "empty", "frozen", "quiet")}
+    p = NewsDataProvider(feeds=feeds)
+    with patch("src.data.news.urlopen", side_effect=_fake_urlopen(bodies)), \
+            caplog.at_level(logging.INFO, logger="src.data.news"):
+        items = p.fetch_news(lookback_hours_override=24)
+
+    assert [i.title for i in items] == ["Story 0"]
+    assert p.last_feed_counts == {"Good": 1, "Dead": 0, "Empty": 0, "Frozen": 0, "Quiet": 0}
+    assert p.last_feed_status["Quiet"].raw_entries == 2
+    assert p.last_feed_status["Dead"].error
+
+    warns = [r.getMessage() for r in caplog.records
+             if r.levelno == logging.WARNING and "News feed health" in r.getMessage()]
+    assert len(warns) == 1
+    named = warns[0].split(":", 1)[1]
+    for name in ("Dead", "Empty", "Frozen"):
+        assert name in named
+    assert "Quiet" not in named and "Good" not in named
+    infos = [r.getMessage() for r in caplog.records
+             if r.levelno == logging.INFO and "no items inside the lookback" in r.getMessage()]
+    assert len(infos) == 1 and "Quiet" in infos[0]
+
+
+def test_fetch_news_all_quiet_feeds_emit_no_warning(caplog):
+    import logging
+    p = NewsDataProvider(feeds={"Fed": "http://fed"})
+    with patch("src.data.news.urlopen", side_effect=_fake_urlopen({"http://fed": _rss(48)})), \
+            caplog.at_level(logging.WARNING, logger="src.data.news"):
+        assert p.fetch_news(lookback_hours_override=24) == []
+    assert not [r for r in caplog.records if "News feed health" in r.getMessage()]
+
+
+def test_fetch_news_feed_exception_outside_fetch_feed_counts_as_dead(caplog):
+    import logging
+    p = NewsDataProvider(feeds={"Broken": "http://broken"})
+    with patch.object(p, "_fetch_feed", side_effect=RuntimeError("boom")), \
+            caplog.at_level(logging.WARNING, logger="src.data.news"):
+        p.fetch_news(lookback_hours_override=24)
+    health = [r.getMessage() for r in caplog.records if "News feed health" in r.getMessage()]
+    assert len(health) == 1 and "Broken (error: boom)" in health[0]
+
+
+UNIVERSE = ["NOW", "COST", "LOW", "SO", "SPY", "NET", "MP", "GE", "GEV", "NVDA",
+            "MSFT", "GOOGL", "MU", "AMZN", "TSLA", "META", "PLTR", "BRK-B", "AMD", "LNG", "DRAM"]
+
+
+def _tags(title, summary=""):
+    p = NewsDataProvider()
+    return set(p.tag_symbol_mentions([_item(title, summary=summary)], UNIVERSE))
+
+
+@pytest.mark.parametrize("title", [
+    "Sen. Scott relents on shutdown deal, for now",
+    "10-year Treasury yield rises, now sits at 4.4%",
+    "NHS contract to cost three times the original estimate",
+    "November home sales plunge",
+    "Bitcoin hits two-year low",
+    "Cost of living squeeze deepens",
+    "MP says so much for the budget",
+    "Spy agencies warn on chip smuggling",
+    "LNG exports hit record as Europe restocks",
+    "Net exports widen the deficit",
+    "DRAM prices surge as Samsung cuts output",
+    "Chinese memory maker expands in DRAM",
+])
+def test_tagger_ignores_english_word_false_positives(title):
+    assert _tags(title) == set()
+
+
+def test_tagger_counts_explicit_ticker_forms_for_ambiguous_symbols():
+    assert _tags("Shares of $NOW jump after earnings") == {"NOW"}
+    assert _tags("ServiceNow (NOW) beats on subscriptions") == {"NOW"}
+    assert _tags("Costco Wholesale (NASDAQ: COST) raises dividend") == {"COST"}
+    assert _tags("Memory ETF $DRAM extends rally") == {"DRAM"}
+    assert _tags("Memory ETF (DRAM) sees record inflows") == {"DRAM"}
+
+
+def test_tagger_name_aliases_and_bare_tickers():
+    assert _tags("Nvidia unveils new chip") == {"NVDA"}
+    assert _tags("Microsoft and Alphabet lead tech rally") == {"MSFT", "GOOGL"}
+    assert _tags("Micron sinks on guidance") == {"MU"}
+    assert _tags("GE Vernova jumps on turbine orders") == {"GEV"}
+    assert _tags("Lowe’s beats estimates") == {"LOW"}
+    assert _tags("Palantir wins NHS deal") == {"PLTR"}
+    assert _tags("AMD rallies") == {"AMD"}
+    assert _tags("BRK.B hits a record") == {"BRK-B"}
+    assert _tags("Amazon rainforest fires spread") == set()
+    assert _tags("Meta-analysis finds no effect") == set()
+    assert _tags("Meta signs nuclear deal") == {"META"}
+
+
+def test_tagger_is_case_sensitive_for_bare_tickers():
+    # Lowercase "amd" / "nvda" in prose are not tickers.
+    assert _tags("the amd and nvda fans argue") == set()
+
+
+def test_tagger_aliases_limited_to_universe():
+    p = NewsDataProvider()
+    out = p.tag_symbol_mentions([_item("Nvidia and Tesla rise")], ["NVDA"])
+    assert set(out) == {"NVDA"}
+
+
+class _Art:
+    def __init__(self, aid, headline, symbols, source="benzinga", summary="",
+                 hours_ago=2):
+        from datetime import timedelta
+        self.id = aid
+        self.headline = headline
+        self.symbols = symbols
+        self.source = source
+        self.summary = summary
+        self.url = f"https://example.com/{aid}"
+        self.created_at = datetime.now(timezone.utc) - timedelta(hours=hours_ago)
+
+
+def _news_resp(arts):
+    resp = MagicMock()
+    resp.data = {"news": arts}
+    return resp
+
+
+def test_alpaca_news_disabled_without_keys():
+    p = NewsDataProvider()
+    with patch.object(p, "_make_alpaca_news_client") as mk:
+        assert p.fetch_alpaca_symbol_news(["NVDA"], ["NVDA"]) == {}
+    mk.assert_not_called()
+
+
+def test_alpaca_news_priority_then_rest_and_tagging():
+    p = NewsDataProvider(alpaca_api_key="k", alpaca_secret_key="s")
+    client = MagicMock()
+    client.get_news.side_effect = [
+        _news_resp([
+            _Art(1, "Nvidia faces class action", ["NVDA"]),
+            _Art(2, "Berkshire adds stake", ["BRK.B"]),
+            _Art(3, "Stocks to watch today", ["NVDA", "AAPL", "MSFT", "TSLA", "AMZN"]),
+        ]),
+        _news_resp([
+            _Art(1, "Nvidia faces class action", ["NVDA"]),   # duplicate id
+            _Art(4, "Costco sales beat", ["COST"]),
+            _Art(5, "Not ours", ["ZZZZ"]),
+        ]),
+    ]
+    with patch.object(p, "_make_alpaca_news_client", return_value=client):
+        out = p.fetch_alpaca_symbol_news(
+            ["nvda", "BRK-B", "NOTINUNIVERSE"], ["NVDA", "BRK-B", "COST", "MSFT"],
+        )
+    assert set(out) == {"NVDA", "BRK-B", "COST"}
+    assert [i.title for i in out["NVDA"]] == ["Nvidia faces class action"]
+    assert out["NVDA"][0].source == "Alpaca/benzinga"
+    first_req = client.get_news.call_args_list[0].args[0]
+    second_req = client.get_news.call_args_list[1].args[0]
+    assert first_req.symbols.split(",") == ["NVDA", "BRK.B"]
+    assert set(second_req.symbols.split(",")) == {"COST", "MSFT"}
+    assert first_req.limit == 30 and second_req.limit == 20
+
+
+def test_alpaca_news_degrades_to_empty_on_error():
+    p = NewsDataProvider(alpaca_api_key="k", alpaca_secret_key="s")
+    client = MagicMock()
+    client.get_news.side_effect = RuntimeError("401 unauthorized")
+    with patch.object(p, "_make_alpaca_news_client", return_value=client):
+        assert p.fetch_alpaca_symbol_news(["NVDA"], ["NVDA", "MSFT"]) == {}
+    with patch.object(p, "_make_alpaca_news_client", side_effect=ImportError("no sdk")):
+        assert p.fetch_alpaca_symbol_news(["NVDA"], ["NVDA"]) == {}
+
+
+def test_alpaca_news_per_symbol_cap():
+    p = NewsDataProvider(alpaca_api_key="k", alpaca_secret_key="s")
+    client = MagicMock()
+    client.get_news.return_value = _news_resp(
+        [_Art(i, f"NVDA story {i}", ["NVDA"]) for i in range(10)]
+    )
+    with patch.object(p, "_make_alpaca_news_client", return_value=client):
+        out = p.fetch_alpaca_symbol_news(["NVDA"], ["NVDA"])
+    assert len(out["NVDA"]) == 3
+
+
+def test_merge_stock_mentions_primary_first_and_dedup():
+    from src.data.news import merge_stock_mentions
+    a = {"NVDA": [_item("Nvidia faces class action", source="Alpaca/benzinga")]}
+    b = {"NVDA": [_item("Nvidia faces class action"), _item("Nvidia rallies")],
+         "MSFT": [_item("Microsoft cloud grows")]}
+    out = merge_stock_mentions(a, b)
+    assert [i.title for i in out["NVDA"]] == ["Nvidia faces class action", "Nvidia rallies"]
+    assert out["NVDA"][0].source == "Alpaca/benzinga"
+    assert set(out) == {"NVDA", "MSFT"}
+    assert merge_stock_mentions(MagicMock(), b) == merge_stock_mentions({}, b)
+
+
+def test_state_change_grounded_in_alpaca_stock_item_survives():
+    """The hallucination filter grounds against the stock-specific block
+    too — an event only present in an Alpaca item is not dropped."""
+    from src.models import NewsIntelligenceReport
+    agent = NewsAnalystAgent.__new__(NewsAnalystAgent)
+    payload = {
+        "macro_narrative": {"last_updated": "2026-12-12", "era_themes": ["AI capex"],
+                            "current_regime": "Risk-on, rates on hold", "key_state_tracker": {}},
+        "state_changes": [{
+            "event": "Nvidia class action lawsuit filed",
+            "previous_state": "none", "new_state": "litigation",
+            "market_impact": "headline risk", "affected_symbols": [],
+            "conviction": "medium",
+        }],
+        "stock_news": {}, "market_sentiment": "neutral", "confidence": "medium",
+        "pm_briefing": "Quiet macro day; NVDA litigation headline.",
+    }
+    from src.agents.base import AgentResult
+    agent.run = MagicMock(return_value=AgentResult(
+        raw_text=json.dumps(payload), tokens_used=1, model="m"))
+    mentions = {"NVDA": [_item("Shareholders file class action lawsuit",
+                               source="Alpaca/benzinga")]}
+    report, _ = agent.analyze(news_text="Fed holds rates steady",
+                              stock_mentions=mentions)
+    assert report is not None
+    assert len(report.state_changes) == 1
+
+
+def test_alpaca_news_parses_real_sdk_newsset():
+    """Parse path against the SDK's own NewsSet model (raw API shape)."""
+    from alpaca.data.models.news import NewsSet
+    raw = {"news": [{
+        "id": 101, "headline": "Nvidia delays 10-Q filing", "source": "benzinga",
+        "url": "https://example.com/101", "summary": "Filing pushed back.",
+        "created_at": "2026-12-12T14:30:00Z", "updated_at": "2026-12-12T14:30:00Z",
+        "symbols": ["NVDA"], "author": "x", "content": "", "images": [],
+    }], "next_page_token": None}
+    p = NewsDataProvider(alpaca_api_key="k", alpaca_secret_key="s")
+    client = MagicMock()
+    client.get_news.return_value = NewsSet(raw)
+    with patch.object(p, "_make_alpaca_news_client", return_value=client):
+        out = p.fetch_alpaca_symbol_news(["NVDA"], ["NVDA"], lookback_hours=24 * 3650)
+    item = out["NVDA"][0]
+    assert item.title == "Nvidia delays 10-Q filing"
+    assert item.published.tzinfo is not None
+    assert item.source == "Alpaca/benzinga"

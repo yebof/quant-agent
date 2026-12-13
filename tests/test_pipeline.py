@@ -54,6 +54,12 @@ def _mock_stage_seam(pipeline, *, specs=(), ok=True, wal_row_id=None):
     pipeline._finalize_pending_protections = _types.MethodType(
         _TP._finalize_pending_protections, pipeline,
     )
+    pipeline._settle_stop_cancels = _types.MethodType(
+        _TP._settle_stop_cancels, pipeline,
+    )
+    pipeline._restore_stops_after_failed_sell = _types.MethodType(
+        _TP._restore_stops_after_failed_sell, pipeline,
+    )
 
 
 def _pm_rc() -> ReasoningChain:
@@ -172,7 +178,9 @@ def test_pipeline_morning_run_buy(
     mock_ta = MagicMock()
     spy_analysis = TechAnalysisResult(
         symbol="SPY", rating="buy", entry_price=507.0,
-        reference_target=530.0, stop_loss=490.0, reasoning="Bullish",
+        # R/R ≥ 1.2 at the padded executable price (508.27) — the R/R gate
+        # now always runs (audit 2026-12 #11).
+        reference_target=540.0, stop_loss=490.0, reasoning="Bullish",
         reasoning_chain=_trc(),
     )
     mock_ta.analyze_batch.return_value = ({"SPY": spy_analysis}, _mock_agent_result())
@@ -289,7 +297,8 @@ def test_pipeline_market_order_sizes_from_live_market_price(
     # uses live broker price.
     spy_analysis = TechAnalysisResult(
         symbol="SPY", rating="buy", entry_price=98.0,
-        reference_target=130.0, stop_loss=72.0, reasoning="Bullish",
+        # R/R at the padded executable price 100.25 stays ≥ 1.2 (gate always on).
+        reference_target=140.0, stop_loss=72.0, reasoning="Bullish",
         reasoning_chain=_trc(),
     )
     mock_ta.analyze_batch.return_value = ({"SPY": spy_analysis}, _mock_agent_result())
@@ -2606,7 +2615,7 @@ def test_pipeline_buys_use_refreshed_cash_after_sell_phase(
     # gives $5 risk/share → qty_by_risk = 10 (caps under qty_by_alloc of 30).
     assert buy_kw["qty"] == 7  # 2026-09-23: NEW positions flat-capped at 7.5% of $10k = $750 → 7 sh
     assert buy_kw["side"] == "buy"
-    assert buy_kw["limit_price"] == 100.0
+    assert buy_kw["limit_price"] == 100.25  # last trade + 0.25% entry pad
     assert buy_kw["stop_loss_price"] == 95.0
     assert buy_kw.get("reference_price") is not None
 

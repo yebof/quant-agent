@@ -200,7 +200,9 @@ def test_run_if_et_window_serializes_non_intra_modes(tmp_path):
     last_run_dir = tmp_path / "cache"
     lock_dir = last_run_dir / "active-session.lock"
     lock_dir.mkdir(parents=True)
-    (lock_dir / "owner").write_text("morning 2026-04-20 1000 12345")
+    # Owner PID must be ALIVE (this pytest process) — a dead owner PID now
+    # marks the lock stale (2026-12-13, see test_ops_audit_2026_12_13.py).
+    (lock_dir / "owner").write_text(f"morning 2026-04-20 1000 {os.getpid()}")
 
     timeout_bin = tmp_path / "timeout"
     python_bin = tmp_path / "fake-python"
@@ -394,7 +396,10 @@ def test_wrapper_notifies_telegram_on_timeout_kill(tmp_path):
 def test_wrapper_does_not_duplicate_python_notifier_on_plain_failure(tmp_path):
     """Ordinary non-zero exits: python's own finally-block already pushed —
     a second bash push would train the operator to ignore duplicates."""
-    env = _base_env(tmp_path, "exit 1")
+    # The fake python reaches the point where main.py has built its
+    # notifier (it touches the wrapper's sentinel) and THEN fails — exactly
+    # the case where python's finally block already pushed.
+    env = _base_env(tmp_path, 'touch "$QUANT_AGENT_NOTIFIER_SENTINEL"\nexit 1')
     env |= {"TELEGRAM_BOT_TOKEN": "tok", "TELEGRAM_CHAT_ID": "42"}
     result = _run(env)
     assert result.returncode == 1

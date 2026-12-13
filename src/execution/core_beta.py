@@ -23,7 +23,8 @@ Design contract:
      - `fund_buys(ctx, planned_notional)` before the BUY phase: after the
        T-bill sweep has been unparked, sell just enough of the sleeve that
        raw cash covers the planned single-name BUYs. Single names always
-       have priority — the sleeve shrinks 1:1 as the PM deploys.
+       have priority — in steady state the sleeve target falls by regime
+       fraction × 1pp per pp the PM deploys (1:1 only in risk-on).
 
 2. The vehicle (default SPY) is hidden from every LLM position view and
    its market value is credited as FUNDABLE CASH to the PM / RM /
@@ -66,6 +67,15 @@ _FUND_BUFFER_MIN_USD = 50.0
 
 def _finite_pos(x) -> bool:
     return isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x) and x > 0
+
+
+def _intraday(pos) -> float:
+    """Broker-reported today's P&L of a position (0.0 when absent/invalid)."""
+    try:
+        v = float(getattr(pos, "unrealized_intraday_pnl", 0.0) or 0.0)
+    except (TypeError, ValueError):
+        return 0.0
+    return v if math.isfinite(v) else 0.0
 
 
 class CoreBetaSleeve:
@@ -117,17 +127,31 @@ class CoreBetaSleeve:
         _, core = self.split_positions(positions)
         mv = self.core_value(positions)
         if core is None or mv <= 0:
+            # Audit 2026-12 #36: the old text said the sleeve "shrinks 1:1 as
+            # single names are bought" and mentioned risk-on only. BUYs are
+            # funded from T-bills first, and in steady state each pp of
+            # single names lowers the sleeve target by fraction × 1pp.
+            fractions = ", ".join(
+                f"{r} {v:g}" for r, v in (
+                    (r, self.regime_fraction(r))
+                    for r in ("risk-on", "neutral", "transitional", "risk-off")
+                ) if v is not None
+            )
+            frac_txt = f" (fraction: {fractions})" if fractions else ""
             return (
                 f"Core beta sleeve ({self.symbol}, rule-managed): currently empty. "
-                "It auto-fills the deployment gap with index beta when macro is "
-                "risk-on and shrinks 1:1 as single names are bought — do NOT "
-                f"propose {self.symbol} yourself; its value counts as fundable cash."
+                f"It fills fraction × the single-name deployment gap with index "
+                f"beta{frac_txt}; each 1pp of single names lowers its target by "
+                "fraction × 1pp, and your BUYs are funded from T-bills before "
+                f"the sleeve — do NOT propose {self.symbol} yourself; its value "
+                "counts as fundable cash."
             )
         pct = (mv / total_value * 100) if _finite_pos(total_value) else 0.0
         return (
             f"Core beta sleeve ({self.symbol}, rule-managed): "
             f"{self._pipeline._format_qty(core.qty)} sh ≈ ${mv:,.0f} ({pct:.1f}% of equity), "
-            f"unrealized ${getattr(core, 'unrealized_pnl', 0.0):+,.0f}. Counted as fundable "
+            f"unrealized ${getattr(core, 'unrealized_pnl', 0.0):+,.0f}, "
+            f"today's P&L ${_intraday(core):+,.2f}. Counted as fundable "
             f"cash above; it is auto-sold to fund your single-name BUYs and is NOT "
             f"yours to trade — do not emit {self.symbol} targets or actions."
         )
@@ -280,9 +304,17 @@ class CoreBetaSleeve:
 
     # ---------- funding (sell sleeve before single-name BUYs) ----------
 
-    def fund_buys(self, ctx, planned_notional: float) -> float:
+    def fund_buys(self, ctx, planned_notional: float, *,
+                  pending_proceeds: float = 0.0) -> float:
         """Sell enough of the sleeve that raw cash covers `planned_notional`
-        (call AFTER the T-bill sweeper's fund_buys). Returns dollars freed."""
+        (call AFTER the T-bill sweeper's fund_buys). Returns dollars freed
+        (actual fill, not order notional).
+
+        ``pending_proceeds`` is the expected cash from a T-bill funding sell
+        that had not converged when the sweeper returned (audit 2026-12 #32:
+        a 38s SGOV fill on 2026-10-15 made this sell 8 SPY for cash SGOV was
+        already paying). It only shrinks the sleeve's funding need — it is
+        never treated as spendable cash."""
         if not self.enabled():
             return 0.0
         if not _finite_pos(planned_notional):
@@ -293,6 +325,17 @@ class CoreBetaSleeve:
         buffer_usd = max(_FUND_BUFFER_MIN_USD, planned_notional * _FUND_BUFFER_FRAC)
         cash = ctx.cash if isinstance(ctx.cash, (int, float)) and math.isfinite(ctx.cash) else 0.0
         needed = planned_notional + buffer_usd - cash
+        try:
+            pending = float(pending_proceeds or 0.0)
+        except (TypeError, ValueError):
+            pending = 0.0
+        if math.isfinite(pending) and pending > 0 and needed > 0:
+            logger.info(
+                "core beta: ~$%.0f of an open T-bill funding sell still pending — "
+                "reducing the sleeve funding need $%.0f → $%.0f",
+                pending, needed, needed - pending,
+            )
+            needed -= pending
         min_order = float(getattr(self._cfg, "min_order_usd", 500.0))
         if needed <= 0:
             return 0.0
@@ -332,9 +375,18 @@ class CoreBetaSleeve:
             ),
             run_id=ctx.run_id, order=order,
         )
-        self._pipeline._finalize_pending_protections([prot], context="CORE BETA")
+        # Converge before cash is re-read (audit 2026-12 #32) — count only the
+        # actual fill; then the (already-waited) finalize bookkeeping.
+        from src.execution.cash_sweep import settle_funding_sell
+        freed, _pending = settle_funding_sell(
+            self._pipeline, order_id=order.get("id"), symbol=core.symbol,
+            qty=qty, est_price=price, limit_price=sell_limit,
+            context="core beta",
+        )
+        self._pipeline._finalize_pending_protections(
+            [prot], context="CORE BETA", wait=False,
+        )
         self._funding_run_id = getattr(ctx, "run_id", None)   # one direction per session
-        freed = qty * price
         self._refresh_ctx(ctx, fallback_cash=cash + freed)
         logger.info(
             "core beta: released ~$%.0f from %s (%s sh) — post-refresh cash=$%.2f",

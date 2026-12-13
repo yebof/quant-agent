@@ -35,16 +35,22 @@ Prices are USD per 1M tokens (the canonical unit on Anthropic and
 OpenAI billing pages). LiteLLM's JSON stores per-TOKEN cost; we
 multiply by 1,000,000 when ingesting.
 
-Prompt-caching note: when Anthropic prompt caching is enabled, the
-correct rates differ for cache-write (1.25×) and cache-read (0.1×).
-Currently we don't use caching, so the simple input/output table
-is sufficient.
+Prompt-caching note: Anthropic prompt caching IS on (base.py sends the
+static system prompt as an ephemeral cache_control block). A rate row may
+therefore carry optional `cache_write` / `cache_read` per-million rates,
+ingested from LiteLLM's `cache_creation_input_token_cost` /
+`cache_read_input_token_cost` (Opus 5.5: write $5/M, read $0.20/M vs $4/M
+input). `estimate_cost(..., cache_write_tokens=, cache_read_tokens=)` prices
+those subsets of the prompt at their own rates; a row without them (the
+hand-curated fallback, the pinned DeepSeek rows) prices every input token at
+the plain input rate, exactly as before.
 """
 from __future__ import annotations
 
 import json
 import logging
 import os
+import tempfile
 import time
 from pathlib import Path
 
@@ -126,7 +132,23 @@ def _rates_from_entry(entry: object) -> dict[str, float] | None:
         return None
     if in_rate <= 0 or out_rate <= 0:
         return None
-    return {"input": in_rate * 1_000_000, "output": out_rate * 1_000_000}
+    return {"input": in_rate * 1_000_000, "output": out_rate * 1_000_000,
+            **_cache_rates_from_entry(entry)}
+
+
+def _cache_rates_from_entry(entry: dict) -> dict[str, float]:
+    """Optional prompt-cache tiers from a LiteLLM entry, per-MILLION tokens.
+    Only positive, non-bool numbers are taken; a missing/malformed tier is
+    simply absent (estimate_cost then falls back to the input rate)."""
+    out: dict[str, float] = {}
+    for src_key, our_key in (("cache_creation_input_token_cost", "cache_write"),
+                             ("cache_read_input_token_cost", "cache_read")):
+        rate = entry.get(src_key)
+        if isinstance(rate, bool) or not isinstance(rate, (int, float)):
+            continue
+        if rate > 0:
+            out[our_key] = rate * 1_000_000
+    return out
 
 
 def _apply_litellm_data(data: dict) -> int:
@@ -176,6 +198,7 @@ def _apply_litellm_data(data: dict) -> int:
         PRICING[our_name] = {
             "input":  in_rate * 1_000_000,
             "output": out_rate * 1_000_000,
+            **_cache_rates_from_entry(entry),
         }
         updated += 1
     return updated
@@ -227,20 +250,46 @@ def _fetch_litellm_dataset() -> dict | None:
         logger.warning("pricing fetch from LiteLLM failed: %s", exc)
         return None
     try:
-        _CACHE_PATH.parent.mkdir(parents=True, exist_ok=True)
-        # Atomic write: dump to .tmp first, then rename. Prevents a
-        # process-kill mid-write from leaving the cache file half-
-        # serialised (next process would try to JSON-parse garbage,
-        # log a warning, and fall through to network fetch — not
-        # broken, just noisy). os.replace is atomic on POSIX +
-        # within the same filesystem (which we always are here since
-        # tmp + target are in the same data/ dir).
-        tmp_path = _CACHE_PATH.with_suffix(_CACHE_PATH.suffix + ".tmp")
-        tmp_path.write_text(json.dumps(data))
-        os.replace(str(tmp_path), str(_CACHE_PATH))
+        _write_cache_atomic(data)
     except Exception as exc:
         logger.warning("pricing cache write failed: %s", exc)
     return data
+
+
+def _write_cache_atomic(data: dict) -> None:
+    """Atomically replace the pricing cache with ``data``.
+
+    Dump to a tmp file in the cache's own directory, then os.replace —
+    a process-kill mid-write can never leave a half-serialised cache
+    (os.replace is atomic on POSIX within one filesystem).
+
+    The tmp name is UNIQUE per writer (NamedTemporaryFile). It used to be a
+    fixed ``pricing_cache.json.tmp``: at the 09:30 ET tick morning and
+    intra_check start in the same second, both find a just-expired cache,
+    and the first os.replace moved the second process's tmp out from under
+    it (ENOENT, seen 2026-08-05 / 10-22 / 12-04). The tmp file is removed
+    on any failure so nothing lingers in data/.
+    """
+    _CACHE_PATH.parent.mkdir(parents=True, exist_ok=True)
+    tmp = tempfile.NamedTemporaryFile(
+        "w",
+        dir=str(_CACHE_PATH.parent),
+        prefix=_CACHE_PATH.name + ".",
+        suffix=".tmp",
+        delete=False,
+        encoding="utf-8",
+    )
+    tmp_name = tmp.name
+    try:
+        with tmp:
+            json.dump(data, tmp)
+        os.replace(tmp_name, str(_CACHE_PATH))
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
 
 
 def refresh_pricing(force: bool = False) -> bool:
@@ -364,6 +413,8 @@ def estimate_cost(
     model: str,
     input_tokens: int,
     output_tokens: int,
+    cache_write_tokens: int = 0,
+    cache_read_tokens: int = 0,
 ) -> float | None:
     """Return USD cost for one LLM call. None if the model is unknown.
 
@@ -371,23 +422,40 @@ def estimate_cost(
     logging just the token counts (don't fabricate a $0.00 — that
     would misrepresent in aggregations).
 
-    Cost = (input_tokens * input_rate + output_tokens * output_rate)
-    rates in USD-per-million tokens; result in USD.
+    `input_tokens` is the TOTAL prompt size; `cache_write_tokens` /
+    `cache_read_tokens` are the Anthropic prompt-cache subsets of it.
+    Cost = (uncached * input_rate + cache_write * cache_write_rate
+            + cache_read * cache_read_rate + output_tokens * output_rate)
+    where uncached = input_tokens - cache_write - cache_read, and a cache
+    rate missing from the row falls back to input_rate (so pinned /
+    fallback rows price exactly as before). Rates in USD-per-million
+    tokens; result in USD.
 
     A model not in PRICING triggers a one-time on-demand lookup against the
     LiteLLM dataset (see `_resolve_unknown_model`) so a newly-configured model
     reports real cost without a code change. A model that lookup can't price
     still returns None (we never fabricate a rate).
     """
-    if input_tokens < 0 or output_tokens < 0:
+    cache_write_tokens = cache_write_tokens or 0
+    cache_read_tokens = cache_read_tokens or 0
+    if (input_tokens < 0 or output_tokens < 0
+            or cache_write_tokens < 0 or cache_read_tokens < 0):
         return None
     rates = PRICING.get(model)
     if rates is None:
         rates = _resolve_unknown_model(model)
     if rates is None:
         return None
+    in_rate = rates["input"]
+    # Cache counts are subsets of input_tokens; clamp so an inconsistent
+    # report can't drive the uncached remainder negative.
+    cache_write_tokens = min(cache_write_tokens, input_tokens)
+    cache_read_tokens = min(cache_read_tokens, input_tokens - cache_write_tokens)
+    uncached = input_tokens - cache_write_tokens - cache_read_tokens
     return (
-        input_tokens * rates["input"]
+        uncached * in_rate
+        + cache_write_tokens * rates.get("cache_write", in_rate)
+        + cache_read_tokens * rates.get("cache_read", in_rate)
         + output_tokens * rates["output"]
     ) / 1_000_000.0
 

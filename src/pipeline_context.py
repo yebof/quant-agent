@@ -21,13 +21,19 @@ from __future__ import annotations
 
 import uuid
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Literal
 
 if TYPE_CHECKING:
     from src.models import NewsIntelligenceReport, PortfolioDecision, Position
 
 SessionType = Literal["morning", "midday", "close", "evening", "intra_check", "earnings_preprocess"]
+
+
+def _utcnow_naive() -> datetime:
+    """Naive UTC now — same value datetime.utcnow() gave, without the 3.12
+    DeprecationWarning."""
+    return datetime.now(timezone.utc).replace(tzinfo=None)
 
 
 @dataclass
@@ -40,7 +46,7 @@ class RunContext:
 
     run_id: str
     session: SessionType
-    started_at: datetime = field(default_factory=datetime.utcnow)
+    started_at: datetime = field(default_factory=_utcnow_naive)
 
     # === Set at the start of each run (broker snapshot) ===
     account: dict = field(default_factory=dict)
@@ -122,10 +128,19 @@ class PMFacts:
     positions_over_15d: int = 0
     positions_drift_flagged: int = 0  # weight > 12% + P&L > 10%
 
-    # Signal freshness (from TA output)
-    tech_signals_count: int = 0
-    tech_signals_median_age_days: int | None = None
-    tech_signals_stale_count: int = 0  # age >= 8
+    # Signal freshness (from TA output). Ages are computed over ACTIONABLE
+    # ratings only (buy/strong_buy/sell/strong_sell): `signal_age_days` is
+    # "days since the rating last changed", so a name that has sat at
+    # neutral for 78 days is not a "stale signal" — it is no signal. Mixing
+    # neutrals in rendered e.g. "130/134 stale, median 78d" in Dec 2026 and
+    # the PM cited it as a data-quality reason not to deploy.
+    tech_signals_count: int = 0          # all TA rows this session
+    tech_actionable_count: int = 0       # buy/strong_buy/sell/strong_sell
+    tech_buy_count: int = 0              # buy + strong_buy
+    tech_sell_count: int = 0             # sell + strong_sell
+    tech_neutral_count: int = 0          # no age reported for these
+    tech_actionable_median_age_days: int | None = None
+    tech_actionable_stale_count: int = 0  # actionable with age >= 8
 
     # System performance (existing; surfaced here as facts)
     rolling_5d_pct: float | None = None
@@ -170,6 +185,11 @@ class PMFacts:
                 "- (no RM verdicts on record — cite as [UNSOURCED:no_rm_history])"
             )
 
+        act_age = (
+            f"{self.tech_actionable_median_age_days}d"
+            if self.tech_actionable_median_age_days is not None else "n/a"
+        )
+
         return f"""### Calibration (last 30d closed trades)
 - n={self.closed_trades_30d} · win_rate={_pct(self.win_rate_30d_pct)} · avg_return={_pct(self.avg_return_30d_pct)} · avg_hold={_num(self.avg_hold_days_30d)}d
 
@@ -183,7 +203,7 @@ class PMFacts:
 {sector_lines}
 
 ### Signal Freshness (TA output this session)
-- signals={self.tech_signals_count} · median_age={_num(self.tech_signals_median_age_days)}d · stale(≥8d)={self.tech_signals_stale_count}
+- actionable={self.tech_actionable_count} (buy={self.tech_buy_count}, sell={self.tech_sell_count}) · stale actionable(≥8d)={self.tech_actionable_stale_count} · median_actionable_age={act_age} · neutral={self.tech_neutral_count} (no age — a long-standing neutral is not a stale signal)
 
 ### System Performance
 - rolling 5d={_pct(self.rolling_5d_pct)} · 20d={_pct(self.rolling_20d_pct)} · in_drawdown={self.in_drawdown}{self._render_deployment_gap()}"""
