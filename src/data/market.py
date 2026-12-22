@@ -108,6 +108,14 @@ class MarketDataProvider:
             # fallback is deterministic (delisted symbol, outage); retrying
             # the identical request cannot help. The all-NaN case is handled
             # in get_ohlcv after the dropna scrub, where it belongs.
+            if bars:
+                # When this answers alone (yfinance empty), nothing else
+                # checks its last bar. After a repair get_ohlcv re-marks.
+                expected = self._expected_newest(et_today())
+                if expected is not None and bars[-1].date < expected:
+                    self.stale_symbols.add(symbol)
+                else:
+                    self.stale_symbols.discard(symbol)
             return bars
         except Exception as e:  # noqa: BLE001
             logger.warning("fallback_bars failed for %s: %s", symbol, e)

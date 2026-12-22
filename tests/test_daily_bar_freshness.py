@@ -135,6 +135,22 @@ def test_hanging_fallback_cannot_eat_the_session():
     assert fb.call_count == 3          # 150s spent, budget 120s
 
 
+def test_fallback_only_series_is_checked_for_the_newest_bar_too():
+    """yfinance down (empty, timed out or all NaN): Alpaca answers alone, and
+    bars without the previous session must not pass as current."""
+    for frame in (pd.DataFrame(), None, _frame(nan_dates=SESSIONS)):
+        fb = MagicMock(return_value=_alpaca(SESSIONS[:-1]))
+        p = MarketDataProvider(fallback_bars=fb)
+        p.set_previous_session_fn(lambda: SESSIONS[-1])
+        assert len(_get(p, frame)) == 39
+        assert p.stale_symbols == {"AMT"}
+        assert fb.call_count == 1
+        # A current answer clears the mark.
+        fb.return_value = _alpaca()
+        _get(p, frame)
+        assert p.stale_symbols == set()
+
+
 # ---- broker side ---------------------------------------------------------
 
 def _broker():
