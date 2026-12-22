@@ -175,6 +175,19 @@ def test_weekly_review_performance_uses_official_closes(tmp_path, capsys):
     assert "Best day:  2026-10-20 +0.05%" in out
 
 
+def test_weekly_review_first_day_of_window_uses_official_close(tmp_path, capsys):
+    """The window's oldest row needs the close of the day before the window."""
+    module = _load_weekly_review_module()
+    db = Database(str(tmp_path / "w.db"))
+    db.initialize()
+    db.insert_daily_pnl("2026-10-19", 106_000.0, 10.0, 0.01, equity_close=106_000.0)
+    db.insert_daily_pnl("2026-10-20", 105_649.82, -350.18, -0.33, equity_close=106_055.33)
+    module.report_performance(db.conn, date(2026, 10, 20))
+    out = capsys.readouterr().out
+    assert "Days traded:     1" in out
+    assert "Winning days:    1   Losing days: 0" in out
+
+
 def test_weekly_review_fails_cleanly_on_missing_db(tmp_path):
     """Non-existent DB path → non-zero exit + useful stderr, not traceback."""
     bogus = tmp_path / "does_not_exist.db"

@@ -19,7 +19,8 @@ What it surfaces:
   - LLM cost: per-agent + per-session token breakdown
 
 Numbers come from SQLite, plus SPY closes from Yahoo for the outlook
-calibration — no pipeline imports, no broker API. Meant to be cheap to run + safe to re-run (read-only connection).
+calibration (withheld when the fetch fails) — no broker API. Meant to be
+cheap to run + safe to re-run (read-only connection).
 """
 
 from __future__ import annotations
@@ -120,12 +121,14 @@ def report_header(days: int, cutoff: date) -> None:
 
 def report_performance(conn: sqlite3.Connection, cutoff: date) -> None:
     _section("Performance")
-    rows = [dict(r) for r in conn.execute(
+    # Two extra weeks: the window's oldest row needs the close before it.
+    rows = annotate_official_returns([dict(r) for r in conn.execute(
         "SELECT * FROM daily_pnl WHERE date >= ? ORDER BY date DESC",
-        (cutoff.isoformat(),),
-    ).fetchall()]
+        ((cutoff - timedelta(days=14)).isoformat(),),
+    ).fetchall()])
+    rows = [r for r in rows if r["date"] >= cutoff.isoformat()]
     # Official close-to-close where known, else the stored evening mark.
-    for r in annotate_official_returns(rows):
+    for r in rows:
         r["daily_pnl"], r["daily_return_pct"] = official_day_pnl(r)
     rows.reverse()
     if not rows:
