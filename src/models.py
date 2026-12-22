@@ -1185,6 +1185,10 @@ class MissedOpportunitySnapshot(BaseModel):
     # signal — classic "price panicked, thesis didn't" value dip.
     value_entry_candidate: bool = False
 
+    # Date of the last daily bar behind move_pct (ISO). None in replay
+    # payloads frozen before 2026-12.
+    as_of: str | None = None
+
     @field_validator("symbol")
     @classmethod
     def _sym(cls, v: str) -> str:

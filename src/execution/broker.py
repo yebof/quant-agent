@@ -705,14 +705,19 @@ class AlpacaBroker:
                 break
         return out
 
-    def get_bars(self, symbol: str, lookback_days: int = 120) -> list:
+    def get_bars(self, symbol: str, lookback_days: int = 120, *,
+                 include_today: bool = False) -> list:
         """Fetch daily OHLCV bars from Alpaca as a list[OHLCV].
 
         Used by MarketDataProvider as a fallback when yfinance returns empty.
         Same shape as MarketDataProvider.get_ohlcv so the caller is oblivious
         to which source answered. Returns [] on any error.
+
+        `include_today=True` adds today's bar (call it after the close). The
+        request then ends 16 minutes ago: the free data plan rejects SIP
+        queries that reach into the last 15.
         """
-        from datetime import timedelta as _td
+        from datetime import datetime as _dt, timedelta as _td, timezone as _tz
         from src.models import OHLCV
         from src.util.time import et_today
 
@@ -727,6 +732,8 @@ class AlpacaBroker:
 
             end = et_today()
             start = end - _td(days=lookback_days)
+            if include_today:
+                end = _dt.now(_tz.utc) - _td(minutes=16)
             alpaca_symbol = _to_alpaca_symbol(symbol)
             req = StockBarsRequest(
                 symbol_or_symbols=alpaca_symbol,

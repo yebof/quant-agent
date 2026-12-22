@@ -1926,3 +1926,23 @@ def test_get_top_movers_drops_warrants_and_refills_to_n(mock_tc_cls, mock_screen
     assert [r["symbol"] for r in out] == ["BRK-B", "SFIX", "ABCD"]
     req = mock_screener.get_market_movers.call_args.args[0]
     assert req.top == 12
+
+
+def test_get_bars_include_today_ends_before_the_recent_sip_embargo():
+    """The free data plan refuses SIP requests that end within 15 minutes of
+    now ("subscription does not permit querying recent SIP data")."""
+    from datetime import datetime, timedelta, timezone
+    from types import SimpleNamespace
+    from src.util.time import et_today
+    broker = AlpacaBroker.__new__(AlpacaBroker)
+    broker._data_client = MagicMock()
+    broker._data_client.get_stock_bars.return_value = SimpleNamespace(data={})
+
+    broker.get_bars("SPY", 25)
+    req = broker._data_client.get_stock_bars.call_args.args[0]
+    assert req.end.date() == et_today() and req.end.hour == 0
+
+    broker.get_bars("SPY", 25, include_today=True)
+    req = broker._data_client.get_stock_bars.call_args.args[0]
+    age = datetime.now(timezone.utc) - req.end.replace(tzinfo=timezone.utc)
+    assert timedelta(minutes=15) < age < timedelta(minutes=20)

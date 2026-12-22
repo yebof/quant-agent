@@ -210,6 +210,9 @@ def _fmt_missed_opportunities(snapshots: list) -> str:
             "emit `missed_opportunities: []`)"
         )
     lines: list[str] = []
+    as_of = max((s.as_of for s in snapshots if s.as_of), default=None)
+    if as_of:
+        lines.append(f"Moves run through the {as_of} close unless a row says otherwise.")
     for s in snapshots:
         tags = ", ".join(s.theme_tags) if s.theme_tags else "—"
         ta_bit = (
@@ -274,7 +277,8 @@ def _fmt_missed_opportunities(snapshots: list) -> str:
         )
 
         row_parts = [
-            f"- **{s.symbol}** [{s.source}] {s.move_pct:+.1f}% over {s.window_days}d · {held_bit}",
+            f"- **{s.symbol}** [{s.source}] {s.move_pct:+.1f}% over {s.window_days}d · {held_bit}"
+            + (f" · bars only through {s.as_of}" if s.as_of and s.as_of != as_of else ""),
             f"    {ta_bit}",
             f"    {news_bit}",
             f"    {earn_bit}",

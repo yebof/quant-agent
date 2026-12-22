@@ -66,7 +66,7 @@ def _pipeline_with(
 
     # Market — per-symbol get_ohlcv.
     p.market = MagicMock()
-    def _ohlcv(symbol: str, lookback_days: int = 10):
+    def _ohlcv(symbol: str, lookback_days: int = 10, include_today: bool = False):
         closes = (market_closes_by_symbol or {}).get(symbol)
         if not closes:
             return []
@@ -1043,7 +1043,7 @@ def test_digest_drops_thin_liquidity_top_movers(_sec):
     # Override ohlcv to return bars with distinct volume profiles.
     # The digest uses the LAST `lookback_days + 1` bars for move%, so
     # put the rally at the end of the 25-bar trailing window.
-    def _ohlcv(symbol, lookback_days=25):
+    def _ohlcv(symbol, lookback_days=25, include_today=False):
         if symbol == "THIN":
             closes = [5.0] * 19 + [5.0, 5.2, 5.4, 5.5, 5.7, 6.25]  # +25% last 5 days
             return _ohlcv_with_volume(
@@ -1075,7 +1075,7 @@ def test_digest_never_drops_universe_symbols_for_liquidity(_sec):
     p = _pipeline_with(
         universe=["ILLIQUID_BUT_TRACKED"],
     )
-    def _ohlcv(symbol, lookback_days=25):
+    def _ohlcv(symbol, lookback_days=25, include_today=False):
         if symbol == "ILLIQUID_BUT_TRACKED":
             return _ohlcv_with_volume(
                 closes=[5, 5.2, 5.4, 5.5, 5.7, 5.9],  # +18% over window
@@ -1090,6 +1090,48 @@ def test_digest_never_drops_universe_symbols_for_liquidity(_sec):
     assert "ILLIQUID_BUT_TRACKED" in syms, (
         "universe symbols must bypass the liquidity filter"
     )
+
+
+@patch("src.execution.broker._get_sector", return_value="Technology")
+def test_digest_includes_todays_completed_session(_sec):
+    """12-17 evening: ORCL's rally that day (+24.0% over 5 sessions) was
+    missing from the table, which showed the previous close (+13.2%)."""
+    from datetime import datetime, timedelta
+    from src.trading_calendar import ET
+    p = _pipeline_with(universe=["ORCL"])
+    closes = [100, 101, 103, 106, 110, 113.2]
+
+    def _ohlcv(symbol, lookback_days=25, *, include_today=False):
+        return _mk_ohlcv([(symbol, c) for c in
+                          (closes + [125.24] if include_today else closes)])
+    p.market.get_ohlcv.side_effect = _ohlcv
+    p.broker.get_session_close.return_value = datetime.now(ET) - timedelta(hours=4)
+    out = p._build_missed_opportunities_digest(lookback_days=5)
+    assert out[0].move_pct == 24.0
+    assert out[0].as_of == "2026-04-20"
+
+    # A manual run before the close must not read a partial bar.
+    p.broker.get_session_close.return_value = datetime.now(ET) + timedelta(hours=1)
+    out = p._build_missed_opportunities_digest(lookback_days=5)
+    assert out[0].move_pct == 13.2 and out[0].as_of == "2026-04-19"
+
+
+def test_missed_ops_table_states_its_as_of_date():
+    from src.agents.evening_analyst import _fmt_missed_opportunities
+    from src.models import MissedOpportunitySnapshot
+
+    def snap(symbol, as_of):
+        return MissedOpportunitySnapshot(
+            symbol=symbol, move_pct=12.0, window_days=5, held_during_window=False,
+            had_ta_signal=False, had_news_signal=False, had_earnings_signal=False,
+            source="universe", as_of=as_of)
+    text = _fmt_missed_opportunities([snap("ORCL", "2026-12-17"), snap("GME", "2026-12-16")])
+    assert text.startswith("Moves run through the 2026-12-17 close")
+    orcl, gme = text.split("- **GME**")
+    assert "bars only through" not in orcl
+    assert "bars only through 2026-12-16" in gme
+    # replay payloads frozen before the field existed
+    assert "Moves run through" not in _fmt_missed_opportunities([snap("ORCL", None)])
 
 
 # ---------------------------------------------------------------------------

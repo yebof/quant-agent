@@ -5181,10 +5181,15 @@ class TradingPipeline:
         # metric computation. Need ≥ 25 bars for a 20-day average volume
         # calculation, so we pad to that even if lookback_days is tight.
         bars_pad = max(lookback_days + 3, 25)
+        # Evening runs after the close, so the session that just finished
+        # belongs in the window (get_ohlcv stops at yesterday by default).
+        include_today = self._session_closed_today()
         bars_cache: dict[str, list] = {}
         for sym in all_syms:
             try:
-                bars = self.market.get_ohlcv(sym, lookback_days=bars_pad)
+                bars = self.market.get_ohlcv(
+                    sym, lookback_days=bars_pad, include_today=include_today,
+                )
             except Exception:
                 continue
             if bars and len(bars) >= 2:
@@ -5318,6 +5323,7 @@ class TradingPipeline:
                 ps_ratio=ps_ratio,
                 valuation_signal=valuation_signal,  # type: ignore[arg-type]
                 value_entry_candidate=value_entry_candidate,
+                as_of=str(bars[-1].date),
             ))
 
         # Drop names we actually held during the window before sorting and

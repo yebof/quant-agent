@@ -194,3 +194,29 @@ def test_get_sector_performance(mock_download):
     # Each sector should show ~2% gain
     for sector, pct in perf.items():
         assert abs(pct - 2.0) < 0.01
+
+
+@patch("src.data.market.et_today", return_value=date(2026, 12, 17))
+@patch("src.data.market.yf.download")
+def test_get_ohlcv_include_today_extends_the_exclusive_end(mock_download, _today, mock_yf_data):
+    mock_download.return_value = mock_yf_data
+    provider = MarketDataProvider()
+    provider.get_ohlcv("SPY", 30)
+    assert mock_download.call_args.kwargs["end"] == "2026-12-17"      # completed bars only
+    provider.get_ohlcv("SPY", 30, include_today=True)
+    assert mock_download.call_args.kwargs["end"] == "2026-12-18"
+    assert mock_download.call_args.kwargs["start"] == "2026-11-17"
+
+
+@patch("src.data.market.yf.download")
+def test_get_ohlcv_fallback_gets_include_today(mock_download):
+    mock_download.return_value = pd.DataFrame()
+    calls = []
+
+    def _fallback(symbol, lookback_days, **kw):
+        calls.append(kw)
+        return []
+    provider = MarketDataProvider(fallback_bars=_fallback)
+    provider.get_ohlcv("SPY", 30)
+    provider.get_ohlcv("SPY", 30, include_today=True)
+    assert calls == [{}, {"include_today": True}]
