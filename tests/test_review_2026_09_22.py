@@ -572,7 +572,7 @@ def test_missed_ops_earnings_signal_regex_path_executes(tmp_path):
         },
     }
     out = p._missed_ops_earnings_signal()
-    assert "CCJ" in out and "bullish" in out["CCJ"].lower()
+    assert out["CCJ"]["sentiment"] == "bullish"
 
 
 # ---------------------------------------------------------------------------

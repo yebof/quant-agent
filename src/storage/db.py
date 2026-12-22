@@ -33,6 +33,39 @@ def _is_filled_trail_stop(row, action: str) -> bool:
         return False
 
 
+def annotate_official_returns(rows_desc: list[dict]) -> list[dict]:
+    """Add `close_pnl` / `close_return_pct` to daily_pnl rows (newest first).
+
+    daily_pnl / daily_return_pct are the 20:00 ET evening mark, which carries
+    after-hours moves (10-20: stored -0.33%, official +0.05%) and stays as
+    the audit record. The official figure is the difference between two
+    consecutive `equity_close` values. "Consecutive" is checked against the
+    row itself: total_value - daily_pnl is the prior official close Alpaca
+    reported that evening, so a missing trading day in between never
+    matches. None when either close is absent.
+    """
+    for row, prev in zip(rows_desc, [*rows_desc[1:], None]):
+        row["close_pnl"] = row["close_return_pct"] = None
+        close = row.get("equity_close")
+        prior = prev.get("equity_close") if prev else None
+        if not close or not prior or prior <= 0:
+            continue
+        baseline = (row.get("total_value") or 0) - (row.get("daily_pnl") or 0)
+        if abs(baseline - prior) > prior * 1e-4:
+            continue
+        row["close_pnl"] = close - prior
+        row["close_return_pct"] = (close / prior - 1) * 100
+    return rows_desc
+
+
+def official_day_pnl(row: dict) -> tuple[float | None, float | None]:
+    """(P&L $, return %) for one daily_pnl row: official close to close when
+    known, else the stored evening mark."""
+    if row.get("close_return_pct") is not None:
+        return row["close_pnl"], row["close_return_pct"]
+    return row.get("daily_pnl"), row.get("daily_return_pct")
+
+
 class Database:
     def __init__(self, db_path: str):
         self.db_path = db_path
@@ -1277,6 +1310,8 @@ class Database:
             return cursor.rowcount > 0
 
     def get_daily_pnl(self, limit: int = 30, before_date: str | None = None) -> list[dict]:
+        """daily_pnl rows, newest first, each with the official close-to-close
+        figures added (see annotate_official_returns / official_day_pnl)."""
         conditions = []
         params: list = []
         if before_date:
@@ -1286,9 +1321,10 @@ class Database:
         with self._lock:
             rows = self.conn.execute(
                 f"SELECT * FROM daily_pnl {where} ORDER BY date DESC LIMIT ?",
-                (*params, limit),
+                # One extra row: the oldest one needs its predecessor's close.
+                (*params, limit + 1),
             ).fetchall()
-        return [dict(row) for row in rows]
+        return annotate_official_returns([dict(row) for row in rows])[:limit]
 
     def save_insights(self, date: str, tomorrow_outlook: str, lessons: str,
                       suggested_actions: str, risk_rating: str,

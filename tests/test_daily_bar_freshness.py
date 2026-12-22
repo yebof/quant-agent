@@ -256,3 +256,22 @@ def test_stale_tech_alone_raises_the_rm_advisory():
     assert _is_data_degraded({"tech": "stale", "macro": "ok"})
     assert not _is_data_degraded({"tech": "ok", "macro": "failed"})
     assert _is_data_degraded({"news": "failed", "macro": "failed"})
+
+
+def test_evening_repair_covers_todays_bar_and_keeps_the_day_cache():
+    """include_today (evening table) and the freshness repair were written
+    separately: today's NaN row must be refilled WITH today's bar, and the
+    calendar cache must stay keyed on today."""
+    dates = SESSIONS + [TODAY]
+    fb = MagicMock(return_value=_alpaca(dates))
+    p = MarketDataProvider(fallback_bars=fb)
+    prev = MagicMock(return_value=SESSIONS[-1])
+    p.set_previous_session_fn(prev)
+    with patch("src.data.market.yf.download",
+               return_value=_frame(nan_dates=[TODAY], dates=dates)), \
+            patch("src.data.market.et_today", return_value=TODAY):
+        bars = p.get_ohlcv("AMT", 120, include_today=True)
+        p.get_ohlcv("AMT", 120)
+    assert bars[-1].date == TODAY
+    assert fb.call_args_list[0].kwargs == {"include_today": True}
+    assert prev.call_count == 1

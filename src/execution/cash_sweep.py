@@ -196,7 +196,8 @@ class CashSweeper:
         return mv if math.isfinite(mv) and mv > 0 else 0.0
 
     # SGOV's daily drift is ~0.01%; a drop this size on one day is the
-    # monthly ex-dividend gap (~0.3%), not a trading loss.
+    # monthly ex-dividend gap (~0.3%). Alpaca paper credited 1 of the 5
+    # distributions due by 2026-12, so it usually IS a NAV loss.
     _EX_DIV_DROP_PCT = -0.15
 
     def note(self, positions) -> str:
@@ -229,8 +230,9 @@ class CashSweeper:
         if pct <= self._EX_DIV_DROP_PCT:
             line += (
                 " — a drop this size on a T-bill ETF is its monthly ex-dividend "
-                "price gap; the distribution is paid in cash separately, so it is "
-                "not a trading loss"
+                "price gap, not a trading decision; this paper account has usually "
+                "NOT credited the distribution, so count it as a real NAV loss "
+                "unless a dividend credit appears"
             )
         return line + "."
 

@@ -110,6 +110,18 @@ python main.py --mode daily                          # P&L 历史 CSV → Telegr
 - **运维**：wrapper 先检查解释器可执行（否则推 Telegram + exit 127）；`QUANT_AGENT_NOTIFIER_SENTINEL` 哨兵——python 没来得及构造 notifier 就死（import 错误等）时由 wrapper 推一次（每 mode 每 ET 日限一次）。session 锁 owner 文件 5 字段 `MODE ET_DATE NOW_UNIX PID BOOT_ID`，过期条件：超龄 / PID 不在 / boot_id 变了。Telegram (5,20)s 超时、仅连接错误与 429/5xx 重试一次、日志里脱敏 bot token。pricing cache 每进程独立 tmp 文件，intra_check/daily 不刷新 pricing。agent 全量 prompt/输出 dump 降到 DEBUG（INFO 留长度+sha1[:12]，最终失败路径 WARNING 记输入长度）。checkpoints 14 天后清理；evening_replays **永不删除**，gzip 只在 `QUANT_AGENT_GZIP_EVENING_REPLAYS=1` 时开（论文脚本直接读 .json）。daily_pnl 自愈循环会补插 10 天内缺失的交易日行。依赖锁 `requirements.lock`（从生产 venv freeze），CI 用 Python 3.12 装锁文件；部署 `uv pip sync requirements.lock && uv pip install -e . --no-deps`
 - **备份**：`scripts/systemd/quant-agent-backup.{service,timer}`（Mon-Sat 23:30 ET，所有 session 窗口之外，系统 python + 纯 stdlib `src/backup.py`）：只读连接 SQLite backup API + integrity_check、rsync 不可再生的 data 子目录（不含原始 EDGAR html）、14 日 + 8 周轮转。目录 `QUANT_AGENT_BACKUP_DIR`（只写在 .env，脚本自己读；unit 故意不带 EnvironmentFile）。evening 推送在最新备份 >48h 时带 💾 BACKUP STALE
 
+### 2026-12-22 上线首周修复
+
+- **BUY 的退出条件不能再被截断**：`trades.reasoning` 的 BUY 行存成 `Invalid if: <条件> | <thesis>`（上限 1200 字符），读写都走 `src/util/entry_reasoning.py`。PM / evening / position_reviewer 单独一行完整显示；隔日持仓由 `db.get_symbol_last_buy` 取。条件没存下来的旧行显示 "not recorded"，不要让 LLM 编
+- **日线新鲜度**：`get_ohlcv` 发现最近一个交易日的 bar 是 NaN 或缺失时，整段换成 Alpaca 复权序列（不拼接）；仍缺的票超过阈值时 `data_status["tech"]="stale"`（只提示，不阻断）。`broker.get_bars` 默认**不复权**（要和成交价比），替代 yfinance 时必须 `adjusted=True`。`include_today=True` 只能在收盘后用
+- **evening 的方向打分用 SPY 不用 NAV**：账户大部分是现金，NAV 几乎不动，会让 neutral 白得分。拿不到 SPY 就不显示打分，不回落到 NAV
+- **`daily_pnl` 存的是 20:00 盘后值，不要改写**；官方收盘口径在读取时用相邻两天的 `equity_close` 算（`official_day_pnl`）
+- **SGOV/股票分红在 Alpaca paper 上大多不入账**（SGOV 5 次只到账 1 次），除息缺口按真实 NAV 损失看
+- **半日市**：`intra_check` 收盘后返回 `early_close`（日历查不到时熔断照常工作）；除息调止损改由 morning 做
+- **季度 digest** 从自然季第一天开始算，同一笔 BUY 只按最后一次评分计一次
+- **agent JSON 解析**只容忍两种损坏：字符串里的裸换行、跨行处漏掉的逗号（`base._loads_lenient`）。别扩大到猜结构
+- **tech effort 保持 medium**：12/17、12/18、12/21 用 high 重放，两档都是 386 个评级 1 个 buy
+
 ## 开发规范
 
 - Python 3.11+、依赖在 pyproject.toml

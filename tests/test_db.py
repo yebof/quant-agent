@@ -724,3 +724,63 @@ def test_backfill_equity_close_no_row_for_date(db):
     """[API-lag self-heal] Backfilling a date with no daily_pnl row is a
     no-op, not a crash (e.g. lookback window predates the account's history)."""
     assert db.backfill_equity_close("2020-01-01", 100_000.0) is False
+
+
+def test_get_daily_pnl_adds_official_close_to_close(tmp_path):
+    """12-17 was stored as +455.38 (8pm mark); official close to close is
+    +551.76. The stored audit values stay; readers get the official pair."""
+    from src.storage.db import official_day_pnl
+    db = Database(str(tmp_path / "c2c.db"))
+    db.initialize()
+    db.insert_daily_pnl("2026-12-16", 105_270.0, 199.07, 0.189, equity_close=105_261.54)
+    db.insert_daily_pnl("2026-12-17", 105_716.92, 455.38, 0.4326, equity_close=105_813.30)
+    db.insert_daily_pnl("2026-12-18", 105_766.59, -46.71, -0.0441)   # close not in yet
+    # 12-21 official close known, but its predecessor's is not
+    db.insert_daily_pnl("2026-12-21", 105_870.51, 111.22, 0.105, equity_close=105_874.21)
+    rows = {r["date"]: r for r in db.get_daily_pnl(limit=10)}
+    assert rows["2026-12-17"]["daily_pnl"] == 455.38
+    pnl, ret = official_day_pnl(rows["2026-12-17"])
+    assert round(pnl, 2) == 551.76 and round(ret, 3) == 0.524
+    assert official_day_pnl(rows["2026-12-18"]) == (-46.71, -0.0441)
+    assert official_day_pnl(rows["2026-12-21"]) == (111.22, 0.105)
+    # the oldest row of a limited read still sees its predecessor
+    assert len(db.get_daily_pnl(limit=3)) == 3
+    assert round(official_day_pnl(db.get_daily_pnl(limit=3)[-1])[0], 2) == 551.76
+    # plain dicts without the added keys keep working
+    assert official_day_pnl({"daily_pnl": 1.0, "daily_return_pct": 0.1}) == (1.0, 0.1)
+
+
+def test_official_close_to_close_skips_a_missing_trading_day(tmp_path):
+    """06-05 -> 06-11 in production: the evenings between never wrote a row,
+    so the two closes are not consecutive."""
+    from src.storage.db import official_day_pnl
+    db = Database(str(tmp_path / "gap.db"))
+    db.initialize()
+    db.insert_daily_pnl("2026-06-05", 100_000.0, 10.0, 0.01, equity_close=100_000.0)
+    db.insert_daily_pnl("2026-06-11", 99_500.0, 535.0, 0.54, equity_close=99_400.0)
+    assert official_day_pnl(db.get_daily_pnl(limit=5)[0]) == (535.0, 0.54)
+
+
+def test_history_readers_use_official_returns(tmp_path):
+    from datetime import date
+    from unittest.mock import MagicMock
+    from src.evolution.quarterly_digest import _period_performance
+    from src.pipeline import TradingPipeline
+    db = Database(str(tmp_path / "r.db"))
+    db.initialize()
+    db.insert_daily_pnl("2026-10-19", 106_000.0, 10.0, 0.01, equity_close=106_000.0)
+    # 10-20: stored -350.18 (after-hours), official +55.33
+    db.insert_daily_pnl("2026-10-20", 105_649.82, -350.18, -0.33, equity_close=106_055.33)
+    db.save_insights("2026-10-20", "watch CPI", "", "", "low")
+    p = TradingPipeline.__new__(TradingPipeline)
+    p.db = db
+    assert "2026-10-20: +0.05%" in p._build_weekly_narrative()
+    perf = _period_performance(db, None, date(2026, 10, 19), date(2026, 10, 20))
+    assert perf["losing_days"] == 0 and perf["winning_days"] == 2
+    assert perf["worst_day_pct"] == 0.01
+    p.market = MagicMock()
+    p.broker = MagicMock()
+    db.save_insights("2026-10-19", "x", "", "", "low", tomorrow_bias="bullish")
+    p.market.get_unadjusted_closes.return_value = [
+        (date(2026, 10, 19), 100.0), (date(2026, 10, 20), 101.0)]
+    assert p._build_recent_outlook_calibration()["samples"][0]["nav_return_pct"] == 0.05
