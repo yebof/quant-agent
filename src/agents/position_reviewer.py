@@ -28,6 +28,7 @@ from pathlib import Path
 from pydantic import ValidationError
 
 from src.agents.base import BaseAgent
+from src.agents.macro_analyst import as_of_suffix, render_vix_lines
 from src.models import (
     NewsIntelligenceReport, Position, PositionAction, PositionReview,
 )
@@ -256,7 +257,6 @@ class PositionReviewerAgent(BaseAgent):
         positions_text = "\n".join(positions_lines) if positions_lines else "No open positions."
 
         # Macro block — full regime, not just raw numbers.
-        vix = macro_summary.get("vix", {}) or {}
         hy = macro_summary.get("credit_spread", {}) or {}
         infl = macro_summary.get("inflation", {}) or {}
         if macro_analysis:
@@ -574,8 +574,8 @@ class PositionReviewerAgent(BaseAgent):
 
 ### Macro
 {macro_regime_line}
-- VIX: {_fmt_or_na(vix.get('current'))} (trend: {_fmt_or_na(vix.get('trend'))})
-- HY OAS: {_fmt_or_na(hy.get('current_bps'), 'bps')} (30d Δ: {_fmt_or_na(hy.get('change_30d_bps'), 'bps')})
+{render_vix_lines(macro_summary)}
+- HY OAS: {_fmt_or_na(hy.get('current_bps'), 'bps')}{as_of_suffix('credit_spread', hy, hy.get('current_bps'))} (30d Δ: {_fmt_or_na(hy.get('change_30d_bps'), 'bps')})
 - Core CPI YoY: {_fmt_or_na(infl.get('core_cpi_yoy'), '%')}
 
 {trajectory_section}

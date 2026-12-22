@@ -69,6 +69,42 @@ def freshness_label(key: str, d: dict | None) -> str:
     return f" (as of {as_of}, {bd} bd old — {tag})"
 
 
+def as_of_suffix(key: str, d: dict | None, value) -> str:
+    """`freshness_label` for prompts that quote a single value: evening and
+    the position reviewer. A value without date metadata (old frozen replay
+    inputs) is called undated, not a failed fetch."""
+    if value is not None and indicator_freshness(key, d) == "missing":
+        return " (as-of date unknown)"
+    return freshness_label(key, d)
+
+
+def _intraday_line(label: str, q, unit: str) -> str:
+    if not isinstance(q, dict) or q.get("last") is None:
+        return f"- {label}: unavailable today — rely on the FRED close above"
+    prior = q.get("prior_close")
+    prior_txt = f"; prior session last {prior}{unit}" if prior is not None else ""
+    when = q.get("as_of") or "time n/a"
+    if q.get("is_today") is False:
+        when += ", NOT today's session"
+    return f"- {label}: {q['last']}{unit} (5-min bar {when}{prior_txt})"
+
+
+def render_vix_lines(macro_summary: dict) -> str:
+    """The dated FRED close plus, when fetched, the same-day ^VIX print.
+    FRED lags a session, so an undated value reads as today's (2026-12-16:
+    evening called VIX "rising on an up day" from the previous close)."""
+    vix = macro_summary.get("vix") or {}
+    current = vix.get("current")
+    line = (f"- VIX: {'N/A' if current is None else current}"
+            f"{as_of_suffix('vix', vix, current)} — FRED close, "
+            f"trend up to that date: {vix.get('trend') or 'N/A'}")
+    if "intraday" in macro_summary:
+        snap = macro_summary["intraday"]
+        line += "\n" + _intraday_line(
+            "VIX last", snap.get("vix") if isinstance(snap, dict) else None, "")
+    return line
+
+
 class MacroAnalystAgent(BaseAgent):
     @property
     def name(self) -> str:
@@ -180,20 +216,10 @@ Walk through the 6-step reasoning chain, then emit the full JSON schema (includi
                   "close; context only, not a primary indicator")
         snap = snap if isinstance(snap, dict) else {}
 
-        def _line(label: str, q, unit: str) -> str:
-            if not isinstance(q, dict) or q.get("last") is None:
-                return f"- {label}: unavailable today — rely on the FRED close above"
-            prior = q.get("prior_close")
-            prior_txt = f"; prior session last {prior}{unit}" if prior is not None else ""
-            when = q.get("as_of") or "time n/a"
-            if q.get("is_today") is False:
-                when += ", NOT today's session"
-            return f"- {label}: {q['last']}{unit} (5-min bar {when}{prior_txt})"
-
         return "\n".join([
             header,
-            _line("VIX last", snap.get("vix"), ""),
-            _line("10-Year yield last (^TNX)", snap.get("us10y"), "%"),
+            _intraday_line("VIX last", snap.get("vix"), ""),
+            _intraday_line("10-Year yield last (^TNX)", snap.get("us10y"), "%"),
         ])
 
     def analyze(

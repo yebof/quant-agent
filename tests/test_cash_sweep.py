@@ -359,6 +359,7 @@ def test_position_review_hides_vehicle_and_parks_at_end(tmp_path):
     assert result["status"] == "reviewed"
     seen = p.position_reviewer.review.call_args.kwargs["positions"]
     assert [x.symbol for x in seen] == ["NVDA"], "reviewer must not see SGOV"
+    p.macro.get_macro_summary.assert_called_once_with(include_intraday=True)
     # bookend parked the idle cash: a SWEEP_BUY order rides in the result
     assert any(o.get("action") == "SWEEP_BUY" for o in result["orders"])
 

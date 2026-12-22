@@ -7331,7 +7331,7 @@ class TradingPipeline:
             session_earnings = []
 
         # 3. LLM position review — memory-heavy, 6-step CoT.
-        macro_summary = self.macro.get_macro_summary()
+        macro_summary = self.macro.get_macro_summary(include_intraday=True)
         review = None
         # Pre-LLM orders (take-profit + ex-div) feed into the same bucket.
         orders = list(auto_tp_orders) + list(exdiv_orders)
@@ -8021,7 +8021,7 @@ class TradingPipeline:
             evening_earnings = []
 
         # 3. LLM evening analysis — daily review and tomorrow outlook
-        macro_summary = self.macro.get_macro_summary()
+        macro_summary = self.macro.get_macro_summary(include_intraday=True)
         # Sweep churn (SWEEP_BUY/SWEEP_SELL) is cash parking, not a trading
         # decision — narrating it to the evening analyst would feed the
         # learning loops noise (review finding). Fetch extra rows so the

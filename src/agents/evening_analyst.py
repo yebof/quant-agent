@@ -22,6 +22,7 @@ from pathlib import Path
 from pydantic import ValidationError
 
 from src.agents.base import BaseAgent
+from src.agents.macro_analyst import render_vix_lines
 from src.models import (
     BuyGrade, EveningReport, MissedOpportunity, NewsIntelligenceReport,
     Position, SellGrade,
@@ -442,8 +443,6 @@ class EveningAnalystAgent(BaseAgent):
             for t in today_trades
         ) if today_trades else "No trades today."
 
-        vix = macro_summary.get("vix", {}) or {}
-
         # Recent SELL decisions to grade.
         if recent_sells:
             sells_lines = []
@@ -548,7 +547,7 @@ class EveningAnalystAgent(BaseAgent):
 {positions_text}
 
 ### Macro
-- VIX: {vix.get('current', 'N/A')} (trend: {vix.get('trend', 'N/A')})
+{render_vix_lines(macro_summary)}
 
 ## Recent SELL decisions to grade (last 2 days)
 {sells_section}

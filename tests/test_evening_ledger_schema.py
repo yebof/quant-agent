@@ -954,6 +954,7 @@ def test_run_evening_wires_stop_exits_reconciliation_and_tape_grades(monkeypatch
     )
     p.run_evening()
     p._sync_broker_stop_exits.assert_called_once()
+    p.macro.get_macro_summary.assert_called_once_with(include_intraday=True)
     kw = p.evening_analyst.analyze.call_args.kwargs
     assert kw["stop_exits"] == [{"symbol": "XLP"}]
     assert kw["pnl_reconciliation"].startswith("P&L reconciliation")
