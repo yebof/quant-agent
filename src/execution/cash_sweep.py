@@ -63,10 +63,14 @@ _BUY_LIMIT_PAD = 1.001
 _SELL_LIMIT_PAD = 0.999
 
 # Funding-sell convergence wait. The vehicles' marketable limits fill in
-# ≤11s historically, but one SGOV sell took 38s (2026-10-15) — past the
-# generic 15s wait — and the BUY phase then read cash without its proceeds,
-# so core_beta sold SPY to cover what SGOV was already paying for.
-FUNDING_SELL_WAIT_S = 45.0
+# ≤11s almost always, but 2 of 48 SGOV sells since July sat inside Alpaca's
+# paper order handling for 46s (2026-10-15) and 101s (2026-12-21) — past the
+# old waits, so the dependent BUY was skipped for the session. The wait
+# returns as soon as the order is terminal, so normal sessions don't pay for
+# the ceiling. Budget: a morning runs ~7-9 min; the worst case is three full
+# waits (T-bill + sleeve in ExecutionStage, T-bill again at the bookend)
+# ≈ 7 min, still inside the wrapper's 20-min kill.
+FUNDING_SELL_WAIT_S = 135.0
 _SETTLED_ORDER_STATES = frozenset({
     "filled", "canceled", "cancelled", "expired", "rejected",
     "done_for_day", "replaced", "stopped", "suspended",
@@ -296,7 +300,7 @@ class CashSweeper:
             logger.warning("cash sweep: insert_trade failed for SWEEP_SELL: %s", e)
 
         # Converge the funding sell BEFORE anything reads cash (audit 2026-12
-        # #32): wait up to 45s, then count only what actually filled. Then
+        # #32): wait up to FUNDING_SELL_WAIT_S, then count only what actually filled. Then
         # finalize protection bookkeeping (no-op for a stopless vehicle, but
         # keeps the SELL discipline uniform; already waited → wait=False).
         freed, pending = settle_funding_sell(
