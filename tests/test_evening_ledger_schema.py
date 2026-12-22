@@ -548,6 +548,11 @@ def test_cash_sweep_note_flags_ex_dividend_drop():
     assert note.startswith("Cash sweep (SGOV, rule-managed, counted as cash, NOT yours to trade)")
     assert "$81,935" in note and "today's P&L $-249.00 (-0.30%)" in note
     assert "ex-dividend" in note
+    # Alpaca paper credited 1 of 5 SGOV distributions: the drop is not
+    # "paid in cash separately", it is a NAV loss until a credit shows up.
+    assert "paid in cash separately" not in note and "not a trading loss" not in note
+    assert "not a trading decision" in note
+    assert "NOT credited" in note and "real NAV loss" in note
     flat = sgov.model_copy(update={"unrealized_intraday_pnl": 8.0})
     assert "ex-dividend" not in p.cash_sweeper.note([flat])
     assert "currently empty" in p.cash_sweeper.note([])
