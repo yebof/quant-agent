@@ -3991,6 +3991,15 @@ class TradingPipeline:
             return -band <= ret <= band
 
         import bisect
+        # Sessions our own ledger recorded but Yahoo returned no close for: a
+        # return across one of them spans more sessions than its label says.
+        missing_spy = sorted(
+            set(nav_by_date) - {d.isoformat() for d in spy_dates}
+        )
+
+        def _crosses_gap(start: date, end: date) -> bool:
+            return any(start.isoformat() < d < end.isoformat() for d in missing_spy)
+
         samples: list[dict] = []
         for pred_date, ins in dated:
             # tomorrow_bias written on evening D predicts the next session.
@@ -3998,14 +4007,16 @@ class TradingPipeline:
             i = bisect.bisect_right(spy_dates, pred_date)
             if i == 0 or spy_dates[i - 1] != pred_date or i >= len(spy_px):
                 continue
+            if _crosses_gap(pred_date, spy_dates[i]):
+                continue
             base = spy_px[i - 1]
             actual = (spy_px[i] / base - 1) * 100
             # 5-session forward return — the trend/direction metric. The
             # next-day return is NOISE in a trending tape. Withheld (None)
             # until the FULL 5-session window has resolved.
-            fwd5 = (
-                (spy_px[i + 4] / base - 1) * 100 if i + 4 < len(spy_px) else None
-            )
+            fwd5 = None
+            if i + 4 < len(spy_px) and not _crosses_gap(pred_date, spy_dates[i + 4]):
+                fwd5 = (spy_px[i + 4] / base - 1) * 100
             bias = (ins.get("tomorrow_bias") or "neutral").lower()
             conv = (ins.get("tomorrow_conviction") or "medium").lower()
             matched = _hit(bias, actual, self._OUTLOOK_BAND_1D)

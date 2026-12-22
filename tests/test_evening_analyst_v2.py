@@ -255,6 +255,31 @@ def test_outlook_calibration_withheld_without_spy():
     assert pipeline._build_recent_outlook_calibration(lookback=10)["n"] == 0
 
 
+def test_outlook_calibration_skips_a_session_missing_from_yahoo():
+    """Yahoo sometimes returns NaN for one session. 12-16's bar is missing
+    here, but the ledger proves it traded: 12-15's "next session" must not
+    be scored on the two-session move to 12-17."""
+    pipeline = TradingPipeline.__new__(TradingPipeline)
+    pipeline.db = MagicMock()
+    pipeline.db.get_recent_insights.return_value = [
+        {"date": d, "tomorrow_bias": "bullish", "tomorrow_conviction": "low"}
+        for d in ("2026-12-17", "2026-12-15", "2026-12-14")
+    ]
+    _set_spy(pipeline, "2026-12-14", {
+        "2026-12-15": 1.0, "2026-12-17": 4.0, "2026-12-18": 1.0,
+        "2026-12-21": 1.0, "2026-12-22": 1.0,
+    })
+    pipeline.db.get_daily_pnl.return_value = [
+        {"date": d, "daily_return_pct": 0.1}
+        for d in ("2026-12-18", "2026-12-17", "2026-12-16", "2026-12-15")
+    ]
+    samples = {s["date"]: s for s in
+               pipeline._build_recent_outlook_calibration()["samples"]}
+    assert set(samples) == {"2026-12-14", "2026-12-17"}
+    # the 5-session window from 12-14 crosses the gap too
+    assert samples["2026-12-14"]["fwd5_return_pct"] is None
+
+
 def test_outlook_calibration_ignores_todays_unfinished_session():
     from datetime import datetime, timedelta
     from src.trading_calendar import ET, et_today
