@@ -344,6 +344,48 @@ class AlpacaBroker:
             out.append((d, eq))
         return out
 
+    def get_session_close_equity(self, session_close) -> float | None:
+        """Equity at `session_close` (today's ET-aware regular-session close
+        from `get_session_close`, half days included), or None.
+
+        The 1D bar for today is stamped 20:00 ET, so it is never there when
+        evening asks at ~20:07. The 15Min market-hours series already has
+        today's points. It can differ from the official 1D value by a few
+        dollars (12-21: 105,877.65 vs 105,874.21), so callers must not store
+        it as equity_close. Only the point at the close, or the last one
+        before it within one bar, counts. Best-effort — never raises.
+        """
+        import math
+        from datetime import datetime, timedelta, timezone
+        from src.util.time import ET
+        now = datetime.now(timezone.utc)
+        if not isinstance(session_close, datetime) or now < session_close:
+            return None
+        try:
+            from alpaca.trading.requests import GetPortfolioHistoryRequest
+            req = GetPortfolioHistoryRequest(
+                timeframe="15Min", extended_hours=False,
+                start=session_close.astimezone(ET).replace(
+                    hour=0, minute=0, second=0, microsecond=0),
+                end=now,
+            )
+            history = self.client.get_portfolio_history(history_filter=req)
+            best: tuple[datetime, float] | None = None
+            for ts, eq in zip(getattr(history, "timestamp", None) or [],
+                              getattr(history, "equity", None) or []):
+                if eq is None:
+                    continue
+                at = datetime.fromtimestamp(int(ts), tz=timezone.utc)
+                if session_close - timedelta(minutes=15) <= at <= session_close:
+                    if best is None or at >= best[0]:
+                        best = (at, float(eq))
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("get_session_close_equity failed: %s", exc)
+            return None
+        if best is None or not math.isfinite(best[1]) or best[1] <= 0:
+            return None
+        return best[1]
+
     def get_full_portfolio_history(self) -> list[tuple[str, float]]:
         """All available 1D equity history from Alpaca portfolio_history.
 

@@ -1455,6 +1455,56 @@ def test_evening_backfill_one_bad_date_does_not_abort_the_rest():
     assert pipeline.db.backfill_equity_close.call_count == 2
 
 
+def _days_ago(n: int) -> str:
+    from datetime import timedelta
+    from src.trading_calendar import et_today
+    return str(et_today() - timedelta(days=n))
+
+
+def test_evening_uses_15min_close_when_daily_bar_missing():
+    """20:00 ET: no 1D bar for today. The 15Min close drives tonight's
+    headline and is given to the LLM as its own labelled number, but the
+    stored equity_close stays NULL so the official 1D value (105,874.21 vs
+    105,877.65 on 12-21) fills it the next evening."""
+    pipeline = _evening_pipeline_with_closes([(_days_ago(4), 10_000.0)])
+    pipeline.broker.is_trading_day.side_effect = (
+        lambda on_date=None: True if on_date is None else False)
+    pipeline.broker.get_session_close_equity.return_value = 10_050.0
+    out = pipeline.run_evening()
+    assert out["equity_close"] == 10_050.0
+    assert out["pnl_4pm"] == 50.0 and out["pnl_4pm_pct"] == 0.5
+    assert pipeline.db.save_evening_snapshot.call_args.kwargs["equity_close"] is None
+    # the 20:00 audit values are untouched
+    assert pipeline.db.save_evening_snapshot.call_args.kwargs["daily_pnl"] == 0.0
+    recon = pipeline.evening_analyst.analyze.call_args.kwargs["pnl_reconciliation"]
+    assert "close to close" in recon and "$+50.00 (+0.50%)" in recon
+
+
+def test_evening_15min_close_falls_back_when_absent_or_prior_close_is_stale():
+    pipeline = _evening_pipeline_with_closes([(_days_ago(4), 10_000.0)])
+    pipeline.broker.get_session_close_equity.return_value = None
+    out = pipeline.run_evening()
+    assert out["pnl_4pm"] is None and out["equity_close"] is None
+
+    # A trading day sits between the last official close and today → the
+    # difference would span two sessions.
+    pipeline = _evening_pipeline_with_closes([(_days_ago(4), 10_000.0)])
+    pipeline.broker.get_session_close_equity.return_value = 10_050.0
+    out = pipeline.run_evening()      # is_trading_day → True for every day
+    assert out["pnl_4pm"] is None and out["equity_close"] is None
+
+
+def test_evening_backfills_closes_before_reading_history():
+    """Yesterday's official close must be stored before the narrative and
+    the calibration read daily_pnl tonight."""
+    pipeline = _evening_pipeline_with_closes([("2026-01-02", 10_000.0)])
+    order = []
+    pipeline.db.backfill_equity_close.side_effect = lambda *a: order.append("backfill")
+    pipeline._build_weekly_narrative = lambda: order.append("narrative") or ""
+    pipeline.run_evening()
+    assert order == ["backfill", "narrative"]
+
+
 # ===========================================================================
 # PR #99: main.py crash-visibility net — early crashes (config load, missing
 # config file) must produce a FAILED Telegram push and still exit non-zero.

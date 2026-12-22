@@ -75,7 +75,7 @@ from src.pipeline_stages import (
     _entry_limit_pad,
 )
 from src.portfolio_constructor import ConstructorConfig, PortfolioConstructor
-from src.storage.db import Database
+from src.storage.db import Database, official_day_pnl
 from src.models import (
     NewsIntelligenceReport,
     PortfolioDecision,
@@ -2893,7 +2893,7 @@ class TradingPipeline:
             if len(summary) > 220:
                 summary = summary[:217] + "..."
             pnl = pnl_by_date.get(d) or {}
-            ret = pnl.get("daily_return_pct")
+            _, ret = official_day_pnl(pnl)
             ret_str = f"{ret:+.2f}%" if isinstance(ret, (int, float)) else "n/a"
             risk = row.get("risk_rating", "?")
             lines.append(f"- {d}: {ret_str} ({risk}) — {summary}")
@@ -3881,7 +3881,7 @@ class TradingPipeline:
         except Exception as e:
             logger.warning("outlook_calibration: daily_pnl fetch failed: %s", e)
             pnl_rows = []
-        nav_by_date = {r["date"]: r.get("daily_return_pct") for r in (pnl_rows or [])}
+        nav_by_date = {r["date"]: official_day_pnl(r)[1] for r in (pnl_rows or [])}
 
         def _hit(bias: str, ret: float, band: float) -> bool:
             if bias == "bullish":
@@ -7915,6 +7915,27 @@ class TradingPipeline:
             "run_id": run_id,
         }
 
+    def _session_close_equity_today(self) -> float | None:
+        """Equity at today's regular-session close (15Min history), or None."""
+        try:
+            value = self.broker.get_session_close_equity(self.broker.get_session_close())
+        except Exception as e:  # noqa: BLE001 — must not cost the close backfill
+            logger.warning("session-close equity lookup failed: %s", e)
+            return None
+        return value if isinstance(value, float) else None
+
+    def _no_session_between(self, prev_date: str, today_str: str) -> bool:
+        """True when no trading day lies strictly between the two dates, so
+        their closes are consecutive. Unknown calendar → False."""
+        from datetime import timedelta as _td
+        day, end = date.fromisoformat(prev_date), date.fromisoformat(today_str)
+        if not 0 < (end - day).days <= 7:
+            return False
+        while (day := day + _td(days=1)) < end:
+            if day.weekday() < 5 and self.broker.is_trading_day(on_date=day) is not False:
+                return False
+        return True
+
     def run_evening(self) -> dict:
         ctx = RunContext.start("evening")
         run_id = ctx.run_id
@@ -7982,6 +8003,121 @@ class TradingPipeline:
         self._reconcile_fills()
         self._sync_broker_stop_exits()  # audit 2026-12 #13
 
+        # True close-to-close ("4pm-to-4pm") P&L. account.last_equity is the
+        # PRIOR day's close (stale at the 20:00 ET evening run), and
+        # total_value here is the 8pm after-hours value — neither gives today's
+        # official 4pm close. Alpaca portfolio_history (extended_hours=False)
+        # does, except that today's 1D point is stamped 20:00 ET and is never
+        # there yet at ~20:07 — then the 15Min series supplies today's close.
+        # We report the clean close-to-close P&L when available; on any gap
+        # we fall back to the real-time diff. Runs before the LLM inputs are
+        # built so tonight's history readers see the backfilled closes.
+        #
+        # official_close (1D value only) is what gets STORED. The 15Min value
+        # differs by a few dollars and backfill only fills NULLs, so storing
+        # it would lock the unofficial figure in.
+        equity_close = None
+        official_close = None
+        pnl_4pm = None
+        pnl_4pm_pct = None
+        try:
+            closes = self.broker.get_recent_daily_closes(lookback_days=10)
+            if closes and closes[-1][0] == today_str:
+                equity_close = official_close = closes[-1][1]
+                prev_close = closes[-2][1] if len(closes) >= 2 else None
+                # Guard > 0: a negative prior close (corrupted data / underwater
+                # account) would flip the sign of the return %; leave pnl_4pm
+                # None so the headline falls back to the real-time path.
+                if prev_close and prev_close > 0:
+                    pnl_4pm = equity_close - prev_close
+                    pnl_4pm_pct = pnl_4pm / prev_close * 100
+            elif closes:
+                prev_date, prev_close = closes[-1]
+                close_now = self._session_close_equity_today()
+                if (
+                    close_now is not None and prev_close > 0
+                    and self._no_session_between(prev_date, today_str)
+                ):
+                    equity_close = close_now
+                    pnl_4pm = equity_close - prev_close
+                    pnl_4pm_pct = pnl_4pm / prev_close * 100
+                else:
+                    logger.info(
+                        "4pm snapshot: portfolio_history latest date %s != today %s "
+                        "(API lag?) — evening uses the real-time P&L fallback",
+                        prev_date, today_str,
+                    )
+            # Self-heal: when portfolio_history is a day behind at the
+            # 20:00 ET evening run (the "API lag?" branch above), that
+            # evening's equity_close landed NULL — but by a LATER evening
+            # the API has caught up on those dates, which are still inside
+            # this lookback window. Backfill any still-NULL rows now.
+            # today_str is excluded because today's row is owned by the
+            # branches above + save_evening_snapshot below: when today's
+            # bar is present the first branch already uses it as the
+            # official close, and when it's absent there is nothing to
+            # backfill yet.
+            prev_point: tuple[str, float] | None = None
+            for d, close_val in closes:
+                prior, prev_point = prev_point, (d, close_val)
+                if d >= today_str:
+                    continue
+                # Mirror the `prev_close > 0` guard above: Alpaca
+                # portfolio_history can emit 0.0 (pre-funding / account
+                # reset) or non-finite points, and a backfilled value is
+                # permanent (the fill targets NULL-only rows, so a bad
+                # write can never be corrected by a later run) — never
+                # freeze a corrupt equity in. NaN must be caught here
+                # anyway: sqlite binds it as NULL, which would make
+                # backfill report success while storing nothing.
+                if not (math.isfinite(close_val) and close_val > 0):
+                    logger.warning(
+                        "equity_close backfill skipped for %s: suspect "
+                        "equity value %r", d, close_val,
+                    )
+                    continue
+                try:
+                    if self.db.backfill_equity_close(d, close_val):
+                        logger.info(
+                            "equity_close backfilled for %s = %.2f (API lag self-heal)",
+                            d, close_val,
+                        )
+                except Exception as exc:
+                    logger.warning("equity_close backfill failed for %s: %s", d, exc)
+                # Missing-row self-heal (2026-12-13 audit #37): a trading day
+                # whose evening crashed before its write (06-08..06-10) left
+                # no daily_pnl row at all, and nothing ever filled it —
+                # _compute_recent_performance's rows[5]/rows[20] windows
+                # silently stretch by a day per gap. portfolio_history only
+                # has points for trading days; daily_pnl is computed from
+                # the consecutive closes (both validated like above).
+                # INSERT OR IGNORE never touches an existing row.
+                if prior is None:
+                    continue
+                prev_d, prev_val = prior
+                if not (math.isfinite(prev_val) and prev_val > 0):
+                    continue
+                try:
+                    if date.fromisoformat(d).weekday() >= 5:
+                        continue
+                    day_pnl = close_val - prev_val
+                    if self.db.insert_missing_daily_pnl(
+                        date=d,
+                        total_value=close_val,
+                        daily_pnl=day_pnl,
+                        daily_return_pct=day_pnl / prev_val * 100,
+                        equity_close=close_val,
+                    ):
+                        logger.warning(
+                            "daily_pnl row was MISSING for %s — backfilled from "
+                            "portfolio_history (close %.2f, prev %s %.2f)",
+                            d, close_val, prev_d, prev_val,
+                        )
+                except Exception as exc:
+                    logger.warning("daily_pnl gap backfill failed for %s: %s", d, exc)
+        except Exception as e:
+            logger.warning("4pm snapshot fetch failed: %s — using real-time P&L", e)
+
         # Phase 4 #5: daily_pnl write is deferred to the atomic
         # save_evening_snapshot() below, along with insights. Doing both in
         # one transaction means a crash between them doesn't leave next
@@ -8026,6 +8162,15 @@ class TradingPipeline:
         pnl_reconciliation = self._build_pnl_reconciliation(
             ctx.positions, daily_pnl, stop_exits,
         )
+        # The reconciliation runs on the live broker difference, so the clean
+        # figure is a separate labelled line, not a replacement.
+        if pnl_4pm is not None:
+            pnl_reconciliation = "\n- ".join(filter(None, (
+                pnl_reconciliation,
+                "Regular-session P&L, close to close (no after-hours "
+                f"moves): ${pnl_4pm:+,.2f} ({pnl_4pm_pct:+.2f}%). The Daily P&L "
+                "above is the evening mark and includes after-hours moves.",
+            )))
         # Feed yesterday's insights back so evening can grade its own prior outlook
         # against today's reality — enables calibration over time.
         prior_outlook = self.db.get_latest_insights(before_date=today_str)
@@ -8161,104 +8306,6 @@ class TradingPipeline:
             cache_read_tokens=getattr(ev_result, "cache_read_tokens", None),
         )
 
-        # True close-to-close ("4pm-to-4pm") P&L. account.last_equity is the
-        # PRIOR day's close (stale at the 20:00 ET evening run), and
-        # total_value here is the 8pm after-hours value — neither gives today's
-        # official 4pm close. Alpaca portfolio_history (extended_hours=False)
-        # does: its latest 1D point is today's regular-session close. We report
-        # the clean close-to-close P&L when available and store today's close
-        # for the audit trail; on any gap we fall back to the real-time diff.
-        equity_close = None
-        pnl_4pm = None
-        pnl_4pm_pct = None
-        try:
-            closes = self.broker.get_recent_daily_closes(lookback_days=10)
-            if closes and closes[-1][0] == today_str:
-                equity_close = closes[-1][1]
-                prev_close = closes[-2][1] if len(closes) >= 2 else None
-                # Guard > 0: a negative prior close (corrupted data / underwater
-                # account) would flip the sign of the return %; leave pnl_4pm
-                # None so the headline falls back to the real-time path.
-                if prev_close and prev_close > 0:
-                    pnl_4pm = equity_close - prev_close
-                    pnl_4pm_pct = pnl_4pm / prev_close * 100
-            elif closes:
-                logger.info(
-                    "4pm snapshot: portfolio_history latest date %s != today %s "
-                    "(API lag?) — evening uses the real-time P&L fallback",
-                    closes[-1][0], today_str,
-                )
-            # Self-heal: when portfolio_history is a day behind at the
-            # 20:00 ET evening run (the "API lag?" branch above), that
-            # evening's equity_close landed NULL — but by a LATER evening
-            # the API has caught up on those dates, which are still inside
-            # this lookback window. Backfill any still-NULL rows now.
-            # today_str is excluded because today's row is owned by the
-            # branches above + save_evening_snapshot below: when today's
-            # bar is present the first branch already uses it as the
-            # official close, and when it's absent there is nothing to
-            # backfill yet.
-            prev_point: tuple[str, float] | None = None
-            for d, close_val in closes:
-                prior, prev_point = prev_point, (d, close_val)
-                if d >= today_str:
-                    continue
-                # Mirror the `prev_close > 0` guard above: Alpaca
-                # portfolio_history can emit 0.0 (pre-funding / account
-                # reset) or non-finite points, and a backfilled value is
-                # permanent (the fill targets NULL-only rows, so a bad
-                # write can never be corrected by a later run) — never
-                # freeze a corrupt equity in. NaN must be caught here
-                # anyway: sqlite binds it as NULL, which would make
-                # backfill report success while storing nothing.
-                if not (math.isfinite(close_val) and close_val > 0):
-                    logger.warning(
-                        "equity_close backfill skipped for %s: suspect "
-                        "equity value %r", d, close_val,
-                    )
-                    continue
-                try:
-                    if self.db.backfill_equity_close(d, close_val):
-                        logger.info(
-                            "equity_close backfilled for %s = %.2f (API lag self-heal)",
-                            d, close_val,
-                        )
-                except Exception as exc:
-                    logger.warning("equity_close backfill failed for %s: %s", d, exc)
-                # Missing-row self-heal (2026-12-13 audit #37): a trading day
-                # whose evening crashed before its write (06-08..06-10) left
-                # no daily_pnl row at all, and nothing ever filled it —
-                # _compute_recent_performance's rows[5]/rows[20] windows
-                # silently stretch by a day per gap. portfolio_history only
-                # has points for trading days; daily_pnl is computed from
-                # the consecutive closes (both validated like above).
-                # INSERT OR IGNORE never touches an existing row.
-                if prior is None:
-                    continue
-                prev_d, prev_val = prior
-                if not (math.isfinite(prev_val) and prev_val > 0):
-                    continue
-                try:
-                    if date.fromisoformat(d).weekday() >= 5:
-                        continue
-                    day_pnl = close_val - prev_val
-                    if self.db.insert_missing_daily_pnl(
-                        date=d,
-                        total_value=close_val,
-                        daily_pnl=day_pnl,
-                        daily_return_pct=day_pnl / prev_val * 100,
-                        equity_close=close_val,
-                    ):
-                        logger.warning(
-                            "daily_pnl row was MISSING for %s — backfilled from "
-                            "portfolio_history (close %.2f, prev %s %.2f)",
-                            d, close_val, prev_d, prev_val,
-                        )
-                except Exception as exc:
-                    logger.warning("daily_pnl gap backfill failed for %s: %s", d, exc)
-        except Exception as e:
-            logger.warning("4pm snapshot fetch failed: %s — using real-time P&L", e)
-
         # Save daily_pnl + insights atomically (Phase 4 #5). If the LLM
         # failed (analysis is None), still record the P&L number so the
         # audit trail is complete — just with empty insights fields.
@@ -8285,7 +8332,7 @@ class TradingPipeline:
                 date=today_str,
                 total_value=total_value, daily_pnl=daily_pnl,
                 daily_return_pct=daily_return_pct,
-                equity_close=equity_close,
+                equity_close=official_close,
                 tomorrow_outlook=analysis.tomorrow_outlook,
                 lessons=analysis.lessons,
                 suggested_actions=analysis.suggested_actions,
@@ -8310,7 +8357,7 @@ class TradingPipeline:
                 total_value=total_value,
                 daily_pnl=daily_pnl,
                 daily_return_pct=daily_return_pct,
-                equity_close=equity_close,
+                equity_close=official_close,
             )
 
         # Housekeeping: drop agent_logs older than 2 years (full_response bloats the DB

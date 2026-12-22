@@ -163,6 +163,18 @@ def test_weekly_review_calibration_scores_spy(tmp_path, monkeypatch, capsys):
     assert "SPY -1.27%" in out and "neutral 0/1" in out
 
 
+def test_weekly_review_performance_uses_official_closes(tmp_path, capsys):
+    module = _load_weekly_review_module()
+    db = Database(str(tmp_path / "p.db"))
+    db.initialize()
+    db.insert_daily_pnl("2026-10-19", 106_000.0, 10.0, 0.01, equity_close=106_000.0)
+    db.insert_daily_pnl("2026-10-20", 105_649.82, -350.18, -0.33, equity_close=106_055.33)
+    module.report_performance(db.conn, date(2026, 10, 1))
+    out = capsys.readouterr().out
+    assert "Winning days:    2   Losing days: 0" in out
+    assert "Best day:  2026-10-20 +0.05%" in out
+
+
 def test_weekly_review_fails_cleanly_on_missing_db(tmp_path):
     """Non-existent DB path → non-zero exit + useful stderr, not traceback."""
     bogus = tmp_path / "does_not_exist.db"

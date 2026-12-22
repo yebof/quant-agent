@@ -40,6 +40,7 @@ from src.agents.base import (
     load_logged_json,
     load_logged_tech_analyses,
 )
+from src.storage.db import official_day_pnl
 
 if TYPE_CHECKING:
     from src.data.market import MarketDataProvider
@@ -341,13 +342,13 @@ def _period_performance(
                 max_dd = dd
     max_drawdown_pct = round(max_dd, 2)
 
-    winning_days = sum(1 for r in window if float(r.get("daily_pnl") or 0) > 0)
-    losing_days = sum(1 for r in window if float(r.get("daily_pnl") or 0) < 0)
+    # Official close-to-close where both closes are known, else the stored
+    # evening mark (which includes after-hours moves).
+    day_pnls = [official_day_pnl(r) for r in window]
+    winning_days = sum(1 for pnl, _ in day_pnls if float(pnl or 0) > 0)
+    losing_days = sum(1 for pnl, _ in day_pnls if float(pnl or 0) < 0)
 
-    returns = [
-        float(r.get("daily_return_pct") or 0) for r in window
-        if r.get("daily_return_pct") is not None
-    ]
+    returns = [float(ret) for _, ret in day_pnls if ret is not None]
     best = round(max(returns), 2) if returns else None
     worst = round(min(returns), 2) if returns else None
 
