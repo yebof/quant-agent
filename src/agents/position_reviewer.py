@@ -31,6 +31,7 @@ from src.agents.base import BaseAgent
 from src.models import (
     NewsIntelligenceReport, Position, PositionAction, PositionReview,
 )
+from src.util.entry_reasoning import exit_condition_line, split_entry_reasoning
 
 logger = logging.getLogger(__name__)
 
@@ -194,16 +195,25 @@ class PositionReviewerAgent(BaseAgent):
                 lines.append(
                     f"  Reference target: ${tp:.2f} (soft — you manage exit)"
                 )
-            entry_reasoning = (ctx.get("reasoning") or "").strip()
-            if entry_reasoning:
-                lines.append(f"  Entry thesis: {entry_reasoning[:220]}")
+            # trade_context holds today's BUYs only; for older holdings the
+            # pipeline passes the last BUY row's text in position_facts.
+            entry_date = pf.get("entry_date")
+            entry_reasoning = ctx.get("reasoning")
+            bought = ""
+            if not entry_reasoning:
+                entry_reasoning = pf.get("entry_reasoning")
+                bought = f" (bought {entry_date})" if entry_date else ""
+            invalid_if, thesis = split_entry_reasoning(entry_reasoning)
+            if thesis or invalid_if:
+                lines.append(f"  Entry thesis{bought}: {thesis[:220]}")
+                lines.append("  " + exit_condition_line(invalid_if, entry_date))
             else:
                 # audit round 2 #4: make the absence explicit — a missing
                 # thesis line must read as "data unavailable", not "this
                 # position has no thesis / no thesis_invalid_if condition".
                 lines.append(
-                    "  Entry thesis: (unavailable — position opened before "
-                    "today; judge integrity via Metrics, tech trail, and "
+                    "  Entry thesis: (unavailable — no BUY record for this "
+                    "position; judge integrity via Metrics, tech trail, and "
                     "memory sections, do not invent one)"
                 )
             metric_bits: list[str] = []

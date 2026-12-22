@@ -27,6 +27,7 @@ import logging
 from dataclasses import dataclass
 
 from src.models import Position, TargetPosition, TechAnalysisResult, TradeDecision
+from src.util.entry_reasoning import build_entry_reasoning
 
 logger = logging.getLogger(__name__)
 
@@ -398,11 +399,10 @@ class PortfolioConstructor:
         if allocation_pct <= 0:
             return None
 
-        reasoning = target.thesis
-        if target.thesis_invalid_if:
-            reasoning += f" (invalid if: {target.thesis_invalid_if})"
-        if target.catalyst:
-            reasoning += f" (catalyst: {target.catalyst})"
+        # Condition first: appended last, it was what the length cap cut off.
+        reasoning = build_entry_reasoning(
+            target.thesis, target.thesis_invalid_if, target.catalyst,
+        )
 
         # audit 2026-12 #11: R/R at the price this BUY will actually be
         # executed at (live market + the entry pad ExecutionStage adds), not
@@ -433,7 +433,7 @@ class PortfolioConstructor:
             entry_price=entry_price,
             stop_loss=stop_loss,   # already rounded + validated above
             take_profit=take_profit,
-            reasoning=reasoning[:500],
+            reasoning=reasoning,
             rr_executable=rr_executable,
             rr_ta=rr_ta,
         )

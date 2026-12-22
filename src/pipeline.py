@@ -76,6 +76,7 @@ from src.pipeline_stages import (
 )
 from src.portfolio_constructor import ConstructorConfig, PortfolioConstructor
 from src.storage.db import Database
+from src.util.entry_reasoning import split_entry_reasoning
 from src.models import (
     NewsIntelligenceReport,
     PortfolioDecision,
@@ -2862,10 +2863,13 @@ class TradingPipeline:
                 logger.warning("position_history: tech history failed for %s: %s", sym, e)
                 tech_history = []
 
+            invalid_if, thesis = split_entry_reasoning(
+                entry.get("reasoning") if entry else None)
             out[sym] = {
                 "entry_date": entry_date_str,
                 "entry_price": entry.get("price") if entry else None,
-                "entry_reasoning": (entry.get("reasoning") or "")[:280] if entry else "",
+                "entry_reasoning": thesis[:280],
+                "entry_invalid_if": invalid_if,
                 "days_held": days_held,
                 "tech_history": tech_history,
             }
@@ -4626,6 +4630,7 @@ class TradingPipeline:
             # Entry context
             entry_date: str | None = None
             entry_reasoning = ""
+            entry_invalid_if: str | None = None
             days_held: int | None = None
             try:
                 buy_row = self.db.get_symbol_last_buy(sym)
@@ -4641,7 +4646,8 @@ class TradingPipeline:
                         days_held = max(0, (et_today() - entry_d).days)
                     except (ValueError, TypeError):
                         days_held = None
-                entry_reasoning = (buy_row.get("reasoning") or "")[:300]
+                entry_invalid_if, thesis = split_entry_reasoning(buy_row.get("reasoning"))
+                entry_reasoning = thesis[:300]
 
             # P&L% (defensive — avg_entry could be zero for fresh positions)
             pnl_pct = None
@@ -4706,6 +4712,7 @@ class TradingPipeline:
                 "symbol": sym,
                 "entry_date": entry_date,
                 "entry_reasoning": entry_reasoning,
+                "entry_invalid_if": entry_invalid_if,
                 "days_held": days_held,
                 "entry_price": p.avg_entry,
                 "current_price": p.current_price,
@@ -7003,6 +7010,7 @@ class TradingPipeline:
 
             # days_held — from BUY timestamp; fall back to None.
             days_held = None
+            entry_date = None
             buy_ts = (buy or {}).get("timestamp")
             if buy_ts:
                 try:
@@ -7010,6 +7018,7 @@ class TradingPipeline:
                     from datetime import datetime as _dt
                     dt = _dt.fromisoformat(buy_ts.replace("Z", "+00:00")) if "T" in buy_ts \
                         else _dt.strptime(buy_ts, "%Y-%m-%d %H:%M:%S")
+                    entry_date = to_et(dt).date().isoformat()
                     days_held = (et_today() - to_et(dt).date()).days
                     days_held = max(0, days_held)
                 except Exception:
@@ -7068,6 +7077,10 @@ class TradingPipeline:
                 "target_breach_flag": target_breach_flag,
                 "atr_pct": atr_pct,
                 "stop_distance_atrs": stop_distance_atrs,
+                # Thesis text only, for holdings bought before today. The stop
+                # above stays the live broker stop, never this row's.
+                "entry_date": entry_date,
+                "entry_reasoning": (buy or {}).get("reasoning"),
             }
         return facts
 

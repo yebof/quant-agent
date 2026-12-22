@@ -26,6 +26,7 @@ from src.models import (
     BuyGrade, EveningReport, MissedOpportunity, NewsIntelligenceReport,
     Position, SellGrade,
 )
+from src.util.entry_reasoning import exit_condition_line, split_entry_reasoning
 
 logger = logging.getLogger(__name__)
 
@@ -98,6 +99,10 @@ def _fmt_thesis_health(context: dict) -> str:
         days = c.get("days_held")
         days_str = f"{days}d held" if days is not None else "n/a"
         entry_reason = (c.get("entry_reasoning") or "(no thesis captured)")[:220]
+        exit_line = ""
+        if c.get("entry_reasoning") and "entry_invalid_if" in c:
+            exit_line = "  " + exit_condition_line(
+                c["entry_invalid_if"], c.get("entry_date")) + "\n"
 
         tech = c.get("tech_trajectory") or []
         tech_str = " → ".join(tech) if tech else "no tech history in window"
@@ -181,6 +186,7 @@ def _fmt_thesis_health(context: dict) -> str:
         lines.append(
             f"### {sym} (entry ${entry_px:.2f} → ${cur_px:.2f} {pnl_str}, {days_str}, sector {c.get('sector') or '?'})\n"
             f"  Entry thesis: {entry_reason}\n"
+            f"{exit_line}"
             f"  Tech trajectory (newest → oldest): {tech_str}\n"
             f"  News (8w): {news_str}\n"
             f"  Earnings: {earnings_str}\n"
@@ -465,7 +471,8 @@ class EveningAnalystAgent(BaseAgent):
                 buy_price = b.get("buy_price", 0.0) or 0.0
                 curr = b.get("current_price", 0.0) or 0.0
                 pct = b.get("pct_move_since_buy", 0.0) or 0.0
-                reason = (b.get("reasoning") or "").strip()[:140]
+                # The thesis, not the exit condition stored in front of it.
+                reason = split_entry_reasoning(b.get("reasoning"))[1][:140]
                 # Python-injected SPY benchmark over the same window. Lets the
                 # LLM classify a "wrong" BUY as alpha-destruction vs systemic
                 # without us telling it which. Sign: market_relative =

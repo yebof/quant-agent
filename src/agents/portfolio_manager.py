@@ -12,6 +12,7 @@ from src.models import (
 )
 from src.risk.rules import _gross_multiplier
 from src.trading_calendar import et_today
+from src.util.entry_reasoning import exit_condition_line
 
 logger = logging.getLogger(__name__)
 
@@ -313,6 +314,9 @@ class PortfolioManagerAgent(BaseAgent):
                 if reasoning:
                     label += f' — "{reasoning}"'
                 lines.append(f"  Bought: {label}")
+                if reasoning and "entry_invalid_if" in hist:
+                    lines.append("  " + exit_condition_line(
+                        hist["entry_invalid_if"], entry_date))
             tech_hist = hist.get("tech_history") or []
             if tech_hist:
                 trail = " → ".join(
