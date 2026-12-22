@@ -8605,7 +8605,7 @@ class TradingPipeline:
         *,
         force: bool = False,
         period_end=None,
-        lookback_days: int = 90,
+        lookback_days: int | None = None,
         evolution_root: str = "data/evolution",
         prompts_dir: str | Path | None = None,
     ) -> dict:

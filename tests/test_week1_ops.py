@@ -347,3 +347,84 @@ def test_corrigibility_uses_stored_counts_when_the_db_lost_that_quarter():
         _digest_db(Q4_ROWS), None, period_end=Q4_END, prev_digest=_stored_q3(),
     )["corrigibility_trend"]
     assert "greed_top_chasing: 2→0" in trend["loss_causes_improved"]
+
+
+@pytest.mark.parametrize("period_end,start,span", [
+    (date(2026, 12, 31), "2026-10-01", 91),
+    (date(2026, 9, 30), "2026-07-01", 91),
+    (date(2026, 3, 31), "2026-01-01", 89),
+])
+def test_digest_defaults_to_the_calendar_quarter(period_end, start, span):
+    db = _digest_db()
+    d = build_quarterly_digest(db, None, period_end=period_end)
+    assert (d["period_start"], d["lookback_days"]) == (start, span)
+    db.compute_trade_calibration.assert_called_once_with(lookback_days=span)
+
+
+def test_digest_lookback_days_stays_an_explicit_override():
+    d = build_quarterly_digest(_digest_db(), None, period_end=Q4_END, lookback_days=30)
+    assert (d["period_start"], d["lookback_days"]) == ("2026-12-01", 30)
+
+
+def _pnl(day, total, close=None, pnl=0.0):
+    return {"date": day, "total_value": total, "equity_close": close,
+            "daily_pnl": pnl, "daily_return_pct": 0.0}
+
+
+Q4_PNL = [
+    _pnl("2026-09-30", 105_429.16, 105_336.36),
+    _pnl("2026-10-01", 105_153.43, 105_077.65),
+    _pnl("2026-10-02", 105_372.22, 105_285.85),
+    _pnl("2026-12-21", 105_870.51, 105_874.00),
+]
+SPY_CLOSES = [(date(2026, 9, 29), 760.0), (date(2026, 9, 30), 762.63),
+              (date(2026, 10, 2), 769.64), (date(2026, 12, 21), 731.48)]
+
+
+def _spy_market(closes=SPY_CLOSES):
+    m = MagicMock()
+    m.get_unadjusted_closes.side_effect = (
+        lambda sym, start, end: [c for c in closes if start <= c[0] <= end])
+    return m
+
+
+def test_period_performance_is_measured_from_the_prior_quarter_close():
+    perf = build_quarterly_digest(
+        _digest_db(pnl=Q4_PNL), _spy_market(), period_end=Q4_END)["period_performance"]
+    assert perf["n_days"] == 3                           # baseline day not counted
+    assert perf["total_return_pct"] == 0.51              # equity_close at both ends
+    assert perf["spy_return_pct"] == -4.08
+    assert perf["alpha_vs_spy_pct"] == 4.59
+    assert perf["max_drawdown_pct"] == -0.25             # peak starts at 09-30
+
+
+def test_period_performance_never_mixes_nav_fields_across_the_two_ends():
+    """On 12-31 itself the last row has no equity_close yet."""
+    pnl = Q4_PNL[:-1] + [_pnl("2026-12-31", 105_870.51)]
+    perf = build_quarterly_digest(
+        _digest_db(pnl=pnl), None, period_end=Q4_END)["period_performance"]
+    assert perf["total_return_pct"] == round((105_870.51 / 105_429.16 - 1) * 100, 2)
+
+
+def test_period_performance_without_a_prior_row_starts_both_series_in_window():
+    perf = build_quarterly_digest(
+        _digest_db(pnl=Q4_PNL[2:]), _spy_market(), period_end=Q4_END)["period_performance"]
+    assert perf["total_return_pct"] == 0.56              # 10-02 → 12-21
+    assert perf["spy_return_pct"] == -4.96               # same span
+
+
+def test_meta_run_uses_the_calendar_quarter(monkeypatch, tmp_path):
+    seen = {}
+
+    def _fake(db, market, **kw):
+        seen.update(kw)
+        raise RuntimeError("stop here")
+
+    monkeypatch.setattr("src.evolution.quarterly_digest.build_quarterly_digest", _fake)
+    monkeypatch.delenv("EVOLUTION_APPLY_SAVED", raising=False)
+    p = TradingPipeline.__new__(TradingPipeline)
+    p.db = p.market = MagicMock()
+    with pytest.raises(RuntimeError, match="stop here"):
+        p.run_quarterly_meta_reflection(
+            force=True, period_end=Q4_END, evolution_root=str(tmp_path))
+    assert seen["lookback_days"] is None
