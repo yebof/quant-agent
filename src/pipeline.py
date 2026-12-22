@@ -2356,6 +2356,18 @@ class TradingPipeline:
             logger.warning("Trading-day check raised; reporting UNKNOWN: %s", exc)
             return None
 
+    def _session_close_or_none(self):
+        """Today's regular-session close (aware ET datetime), or None when the
+        calendar lookup fails or returns anything unusable. Callers must treat
+        None as "unknown — carry on", never as "closed"."""
+        from datetime import datetime as _dt
+        try:
+            close = self.broker.get_session_close()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("session close lookup failed: %s", exc)
+            return None
+        return close if isinstance(close, _dt) and close.tzinfo else None
+
     @staticmethod
     def _calendar_unavailable_result(run_id: str, session: str, **extra) -> dict:
         """Retryable result for a session whose trading-day gate could not
@@ -7781,6 +7793,17 @@ class TradingPipeline:
         except Exception as exc:  # noqa: BLE001
             logger.warning("intra coverage reconcile failed (non-fatal): %s", exc)
         self._reconcile_orphan_pending_submits()  # audit F4
+
+        # Early-close days (12-24 shuts at 13:00): the ticks to 16:00 would
+        # judge after-hours marks and could only cancel stops and submit sells
+        # that cannot fill. Protection upkeep above still runs. An unknown
+        # close (None) must never disarm the breaker.
+        session_close = self._session_close_or_none()
+        if session_close is not None and et_now() >= session_close:
+            logger.info("Intra check: session already closed at %s ET — breaker "
+                        "stands down", session_close.strftime("%H:%M"))
+            return {"status": "early_close", "run_id": run_id,
+                    "session_close_et": session_close.isoformat()}
 
         try:
             account = self.broker.get_account()
