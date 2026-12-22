@@ -487,3 +487,39 @@ def test_worst_case_session_wait_fits_the_kill(make, fill):
     _session(p, buys=[_buy_ko(15.0)])
     assert p.broker.now <= 3 * FUNDING_SELL_WAIT_S + 60
     assert 11.1 * 60 + p.broker.now < 1200
+
+
+def test_reviewer_never_sees_vehicle_rows_after_an_emergency_sale(make):
+    """A breach tick sells the vehicles too; when a single name's -1% limit
+    missed and the tape recovered, the next review listed "EMERGENCY_SELL
+    SGOV" among the system actions and in "Symbols sold earlier today"."""
+    from src.agents.position_reviewer import PositionReviewerAgent
+    p = make(positions={"KO": 50})
+    p.broker.is_trading_day = lambda *a: True
+    p.broker.get_session_close = lambda *a: None
+    for sym in ("SGOV", "BOXX", "SPY", "NEE"):
+        p.db.insert_trade(symbol=sym, action="EMERGENCY_SELL", qty=1, price=100.0,
+                          reasoning="breach", run_id="r", broker_order_id=f"b-{sym}",
+                          fill_status="filled")
+    for name in ("macro", "position_reviewer"):
+        setattr(p, name, MagicMock())
+    p.macro.get_macro_summary.return_value = {}
+    for name, value in (
+        ("_drain_pending_protection_restores", None), ("_reconcile_stop_coverage", []),
+        ("_reconcile_orphan_pending_submits", None), ("_sync_broker_stop_exits", None),
+        ("_reconcile_fills", None), ("_handle_ex_dividends", []), ("_run_news_update", None),
+        ("_load_earnings_analyses", (None, [])), ("_build_position_facts", {}),
+        ("_build_weekly_narrative", ""), ("_build_macro_trajectory", ""),
+        ("_build_active_state_changes", ""),
+    ):
+        setattr(p, name, MagicMock(return_value=value))
+    p.position_reviewer.review.side_effect = RuntimeError("stop here")
+    with pytest.raises(RuntimeError, match="stop here"):
+        p.run_position_review("close")
+    kwargs = p.position_reviewer.review.call_args.kwargs
+    prompt = PositionReviewerAgent.build_user_message(MagicMock(), **{
+        **kwargs, "macro_analysis": None})
+    assert "EMERGENCY_SELL NEE" in prompt                  # real names still shown
+    assert kwargs["already_trimmed_today"] == {"NEE"}
+    rows = [l for l in prompt.splitlines() if "EMERGENCY_SELL" in l or "sold earlier" in l]
+    assert not [l for l in rows if any(v in l for v in ("SGOV", "BOXX", "SPY"))]

@@ -7605,9 +7605,14 @@ class TradingPipeline:
             # reconcile here is cheap (1 broker call per pending row) and
             # closes that gap. Codex r11 P2.
             self._reconcile_fills()
-            morning_trades = self.db.get_trades(
-                limit=50, today_only=True, executed_only=True,
-            )
+            # Vehicle rows out: a breaker tick sells the vehicles as
+            # EMERGENCY_SELL, which the prompt lists by symbol.
+            vehicles = self._vehicle_symbols()
+            morning_trades = [
+                t for t in self.db.get_trades(
+                    limit=50, today_only=True, executed_only=True,
+                ) if t.get("symbol") not in vehicles
+            ]
 
             # Reuse morning's macro_analysis from macro_store so the
             # reviewer sees the same regime the PM committed to today.
@@ -7642,7 +7647,7 @@ class TradingPipeline:
             trade_grade_summary = self._build_trade_grade_summary(lookback_days=14)
             # Same-day trim discipline — feeds the prompt + the executor.
             # See _symbols_already_trimmed_today for the AMZN-2026-05-04 origin.
-            already_trimmed_today = self._symbols_already_trimmed_today()
+            already_trimmed_today = self._symbols_already_trimmed_today() - vehicles
 
             yesterday_insights = self.db.get_latest_insights(before_date=session_date_key())
             recent_performance = self._compute_recent_performance(last_equity)
