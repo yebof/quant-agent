@@ -58,17 +58,27 @@ def _is_sourced(value) -> bool:
         and "UNSOURCED" not in v.upper()
 
 
-def _earnings_truncated(analysis: dict) -> bool:
-    """True when the filing read was degraded by truncation."""
-    dq = str(analysis.get("data_quality") or "").lower()
-    if "truncat" in dq or "effectively unread" in dq:
-        return True
+def _earnings_read_state(analysis: dict) -> str:
+    """How much of the filing the analyst could read: OK / PARTIAL / UNREAD.
+
+    From the structured fields only. The free-text data_quality mentions
+    truncation for every filing, because the extractor caps each section.
+    """
     rev = analysis.get("revenue") or {}
     prof = analysis.get("profitability") or {}
-    fields = [rev.get("total"), rev.get("yoy_growth"),
-              prof.get("gross_margin"), prof.get("operating_margin"),
-              prof.get("eps")]
-    return any("UNSOURCED:truncated" in str(f) for f in fields if f is not None)
+
+    def _missing(value) -> bool:
+        v = str(value or "").strip()
+        return not v or v.upper().startswith("[UNSOURCED")
+
+    no_rev, no_eps = _missing(rev.get("total")), _missing(prof.get("eps"))
+    dq = str(analysis.get("data_quality") or "").lower()
+    if (no_rev and no_eps) or "effectively unread" in dq:
+        return "UNREAD"
+    if no_rev or no_eps or (_missing(prof.get("gross_margin"))
+                            and _missing(prof.get("operating_margin"))):
+        return "PARTIAL"
+    return "OK"
 
 
 def _filing_age_days(filing_date, as_of: date) -> int | None:
@@ -170,7 +180,7 @@ def _fmt_earnings_compact(ea: dict, analysis: dict) -> str:
     thesis = _cap(impl.get("key_thesis"), EARNINGS_COMPACT_THESIS_CAP)
     if thesis:
         parts.append(thesis)
-    parts.append(f"data: {'TRUNCATED' if _earnings_truncated(analysis) else 'OK'}")
+    parts.append(f"data: {_earnings_read_state(analysis)}")
     return " | ".join(parts)
 
 

@@ -182,10 +182,14 @@ Read the Earnings Analyst's output for each symbol with filings. The
 full read (metrics, guidance, strategy, risks, data quality) is shown
 for names you hold and names Tech rates buy/strong_buy/sell/strong_sell
 today. Every other cached filing is one condensed line
-(sentiment/conviction, sourced revenue, thesis, data-quality flag
-`OK`/`TRUNCATED`), plus its guidance when the filing is ≤ 10 days old —
-enough to check for a red flag, not a reason on its own to open a
-position.
+(sentiment/conviction, sourced revenue, thesis, `data:` flag), plus its
+guidance when the filing is ≤ 10 days old — enough to check for a red
+flag, not a reason on its own to open a position. The `data:` flag:
+- `OK` — the headline numbers were read. Use the read at face value.
+- `PARTIAL` — revenue, EPS or both margins are missing. Rely only on the
+  numbers shown.
+- `UNREAD` — neither revenue nor EPS was read. The rating is a
+  placeholder, not a neutral read: treat the fundamentals as unknown.
 
 - Are filing metrics (revenue, margins) strong or weak?
 - Is management guidance optimistic or cautious?
@@ -613,7 +617,7 @@ Semantics of `target_weight_pct`:
   "reasoning_chain": {
     "macro_filter": "Risk-on regime, VIX falling. Macro favors cyclicals and tech. Underweight defensives. Yesterday's outlook aligns with today's macro.",
     "news_check": "NARRATIVE: AI supercycle + Fed easing intact. STATE CHANGES: [HIGH] Iran ceasefire day 5 → bearish energy. [MED] Tariff round on tech → bearish semis. STOCK: NVDA [HIGH] bullish $15B contract. JPM [HIGH] bullish earnings beat.",
-    "earnings_check": "AAPL strong Services, strategy consistent. JPM strong, strategy aligned with rate env. NVDA filing truncated — discount signal. ORCL AI pivot unproven — size down.",
+    "earnings_check": "AAPL strong Services, strategy consistent. JPM strong, strategy aligned with rate env. NVDA filing UNREAD — fundamentals unknown. ORCL AI pivot unproven — size down.",
     "signal_conflicts": "NVDA: macro=risk-on, news=MIXED (HIGH contract offsets MED tariff), earnings=discounted, tech=buy. Conflict: tariff news vs tech-bullish — 3/4 aligned. Resolution: take it at the flat 5% (conviction is go/no-go, not size). AAPL: macro=neutral, news=bearish tariff, earnings=ok but hardware-exposed, tech=neutral. Conflict: thesis weakening. Resolution: close (target 0).",
     "sizing_logic": "Flat entries: JPM 4/4 aligned → 5% (new). NVDA 3/4 with material news risk → take at 5% (conflict resolved in signal_conflicts). ORCL strategic risk → skip. XLI already held at 4% and +6% above entry with Tech still buy → hold it (adds are disabled; the winner keeps its size).",
     "portfolio_balance": "After targets: Tech 32%, Financials 15%, Industrials 10%. No sector > 40%. Trimming AAPL (thesis weakened). No correlation stacking.",

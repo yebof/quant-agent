@@ -130,6 +130,18 @@ def _apply_scale_all_buys(decisions, verdict) -> tuple[list, float]:
     return scaled, scale
 
 
+# Share of the universe lacking the newest daily bar at which the tech input
+# as a whole counts as stale. One halted or renamed ticker must not trip it.
+_STALE_BARS_SHARE = 0.25
+
+
+def _is_data_degraded(data_status: dict[str, str]) -> bool:
+    """Whether RM gets the (non-blocking) data_degraded advisory: two bad
+    sources, or stale daily bars alone, since every rating rests on them."""
+    degraded = [v for v in data_status.values() if v not in ("ok", "empty")]
+    return len(degraded) >= 2 or data_status.get("tech") == "stale"
+
+
 class MorningResearchStage:
     """Parallel data + LLM fan-out at morning open.
 
@@ -181,6 +193,21 @@ class MorningResearchStage:
         self._has_actionable_signal = has_actionable_signal_fn
         self._run_news_update = run_news_update_fn
         self._load_earnings_analyses = load_earnings_analyses_fn
+
+    def _bars_are_stale(self, ctx: RunContext) -> bool:
+        """True when a large share of the universe still lacks the previous
+        session's bar after the Alpaca repair (or has no bars at all)."""
+        universe = set(self.config.trading.universe)
+        stale = getattr(self.market, "stale_symbols", None)
+        stale = stale if isinstance(stale, set) else set()
+        lacking = (stale & universe) | (universe - set(ctx.symbols_bars))
+        if not universe or len(lacking) < _STALE_BARS_SHARE * len(universe):
+            return False
+        logger.error(
+            "Daily bars STALE: %d/%d symbols lack the previous session's bar "
+            "(e.g. %s)", len(lacking), len(universe), ", ".join(sorted(lacking)[:10]),
+        )
+        return True
 
     def run(self, ctx: RunContext) -> RunContext:
         logger.info("=== Stage: MorningResearch ===")
@@ -343,6 +370,8 @@ class MorningResearchStage:
             analyses_map, ta_result = tech_future.result()
             analyses = list(analyses_map.values())
             data_status["tech"] = "ok" if analyses else "empty"
+            if analyses and self._bars_are_stale(ctx):
+                data_status["tech"] = "stale"
             if ta_result:
                 self.db.insert_agent_log(
                     agent_name="tech_analyst", run_id=ctx.run_id,
@@ -709,7 +738,7 @@ class RiskStage:
             )
 
         degraded = [k for k, v in data_status.items() if v not in ("ok", "empty")]
-        if len(degraded) >= 2:
+        if _is_data_degraded(data_status):
             from src.risk.rules import RiskViolation as _RV
             rule_violations.append(_RV(
                 rule="data_degraded",

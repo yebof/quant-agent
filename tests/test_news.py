@@ -962,3 +962,59 @@ def test_alpaca_news_parses_real_sdk_newsset():
     assert item.title == "Nvidia delays 10-Q filing"
     assert item.published.tzinfo is not None
     assert item.source == "Alpaca/benzinga"
+
+
+# ---- lookback across market holidays -------------------------------------
+
+def _lookback_pipeline(prev_session):
+    from unittest.mock import MagicMock
+    from src.pipeline import TradingPipeline
+    p = TradingPipeline.__new__(TradingPipeline)
+    p.broker = MagicMock()
+    if isinstance(prev_session, Exception):
+        p.broker.previous_trading_day.side_effect = prev_session
+    else:
+        p.broker.previous_trading_day.return_value = prev_session
+    return p
+
+
+def _effective_lookback(p, now):
+    provider = NewsDataProvider(feeds={}, lookback_hours=24)
+    with _patch("src.data.news.et_now", return_value=now), \
+            _patch("src.pipeline.et_now", return_value=now):
+        provider.fetch_news(min_lookback_hours=p._news_gap_hours())
+    return provider.last_lookback_hours
+
+
+def _et(*args):
+    from src.trading_calendar import ET
+    return datetime(*args, tzinfo=ET)
+
+
+@pytest.mark.parametrize("now,prev,expected", [
+    # Mon after Christmas (Fri closed): last run Thu 12-24 20:00, 85.5h ago.
+    (_et(2026, 12, 28, 9, 30), (2026, 12, 24), 87),
+    # Tue after MLK day: 24h used to miss 61.5h.
+    (_et(2027, 1, 19, 9, 30), (2027, 1, 15), 87),
+    (_et(2026, 12, 21, 9, 30), (2026, 12, 18), 72),    # normal Monday keeps 72h
+    (_et(2026, 12, 22, 9, 30), (2026, 12, 21), 24),    # normal Tuesday keeps 24h
+    # Clocks went back on 11-01: elapsed hours, not wall-clock hours.
+    (_et(2026, 11, 3, 9, 30), (2026, 10, 30), 88),
+    (_et(2026, 12, 28, 9, 30), (2026, 12, 18), 120),   # capped
+])
+def test_news_lookback_covers_the_gap_since_the_last_evening_run(now, prev, expected):
+    from datetime import date
+    assert _effective_lookback(_lookback_pipeline(date(*prev)), now) == expected
+
+
+@pytest.mark.parametrize("prev", [None, RuntimeError("calendar down")])
+def test_news_lookback_keeps_default_when_calendar_is_unavailable(prev):
+    p = _lookback_pipeline(prev)
+    assert _effective_lookback(p, _et(2027, 1, 19, 9, 30)) == 24
+    assert _effective_lookback(p, _et(2026, 12, 28, 9, 30)) == 72
+
+
+def test_explicit_override_beats_the_gap_floor():
+    provider = NewsDataProvider(feeds={}, lookback_hours=24)
+    provider.fetch_news(lookback_hours_override=6, min_lookback_hours=87)
+    assert provider.last_lookback_hours == 6

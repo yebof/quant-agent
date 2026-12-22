@@ -5,6 +5,7 @@ import re
 import time
 import uuid
 from datetime import date
+from functools import partial
 from pathlib import Path
 from src.trading_calendar import ET, et_now, et_today, session_date_key
 
@@ -96,6 +97,9 @@ logger = logging.getLogger(__name__)
 # restores coverage from the broker's CURRENT position rather than
 # querying a SELL order that may not exist.
 _WAL_SELL_SENTINEL = "__WAL_PENDING__"
+
+# Tech pre-filter: a 5-session move this large is always worth a rating.
+_PREFILTER_MOVE_5D = 0.08
 
 HARD_BLOCK_RULES = {
     "max_daily_loss_pct",
@@ -376,7 +380,10 @@ class TradingPipeline:
         # Wire the broker as yfinance's fallback so a yfinance outage doesn't
         # blackout the technical analyst. Alpaca's daily bars cover the same
         # universe we trade on, so fallback coverage is effectively 100%.
-        self.market.set_fallback_bars(self.broker.get_bars)
+        # Adjusted, because yfinance's bars are: raw ones would put a split or
+        # dividend step into the moving averages and ATR.
+        self.market.set_fallback_bars(partial(self.broker.get_bars, adjusted=True))
+        self.market.set_previous_session_fn(self.broker.previous_trading_day)
         self.db = Database(config.storage.db_path)
         self.db.initialize()
         # Deterministic Target → Orders translator. Phase 2 of the architecture:
@@ -835,10 +842,16 @@ class TradingPipeline:
             last_close = bars[-1].close
             band_width = indicators.bb_upper - indicators.bb_lower
             if band_width > 0:
-                if abs(last_close - indicators.bb_upper) / band_width < 0.1:
+                # One-sided: a close beyond the band is a stronger signal than
+                # one near it. abs() used to drop breakouts (MRVL 2026-12-18).
+                if last_close >= indicators.bb_upper - 0.1 * band_width:
                     return True
-                if abs(last_close - indicators.bb_lower) / band_width < 0.1:
+                if last_close <= indicators.bb_lower + 0.1 * band_width:
                     return True
+        if bars and len(bars) >= 6 and bars[-6].close > 0:
+            move_5d = bars[-1].close / bars[-6].close - 1
+            if abs(move_5d) >= _PREFILTER_MOVE_5D:
+                return True
         if indicators.macd_hist is not None:
             if indicators.atr_14 and indicators.atr_14 > 0:
                 if abs(indicators.macd_hist) < 0.2 * indicators.atr_14:
@@ -5863,6 +5876,23 @@ class TradingPipeline:
                 continue
         return out
 
+    def _news_gap_hours(self) -> int | None:
+        """Hours since the previous session's 20:00 ET evening news run, plus
+        one, capped at 120. None when the calendar is unavailable (the news
+        provider then keeps its 24h / Monday 72h default)."""
+        from datetime import datetime, time as _time
+        try:
+            prev = self.broker.previous_trading_day()
+            if not isinstance(prev, date):
+                return None
+            last_run = datetime.combine(prev, _time(20, 0), tzinfo=ET)
+            # timestamp(): elapsed time, not wall-clock time, across a DST change.
+            hours = (et_now().timestamp() - last_run.timestamp()) / 3600
+            return min(math.ceil(hours + 1), 120)
+        except Exception as e:  # noqa: BLE001 — optional refinement
+            logger.warning("news gap lookup failed, using default lookback: %s", e)
+            return None
+
     def _run_news_update(self, run_id: str, session: str = "morning") -> "NewsIntelligenceReport | None":
         """Fetch news, run intelligence analysis, save report. Session-aware.
 
@@ -5874,7 +5904,8 @@ class TradingPipeline:
         each session's output is individually recoverable for audit / debug.
         """
         try:
-            news_items = self.news_provider.fetch_news()
+            news_items = self.news_provider.fetch_news(
+                min_lookback_hours=self._news_gap_hours())
             news_text = self.news_provider.format_for_prompt(news_items)
             stock_mentions = self.news_provider.tag_symbol_mentions(
                 news_items, self.config.trading.universe)
@@ -5909,6 +5940,9 @@ class TradingPipeline:
                 previous_narrative=previous_narrative,
                 session=session,
                 prior_session_report=prior_session_report,
+                # 72h on Mondays, more after a holiday: the prompt header
+                # must state the window the headlines really cover.
+                lookback_hours=self.news_provider.last_lookback_hours,
             )
             if intel_report:
                 report_dict = intel_report.model_dump()
