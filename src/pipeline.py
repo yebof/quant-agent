@@ -4246,7 +4246,9 @@ class TradingPipeline:
             })
         if not exits:
             return None
-        # Live prices — one broker call per distinct symbol, capped.
+        # Live prices — one broker call per distinct symbol, capped. The rows
+        # come from three queries, so order them: the newest exits keep a quote.
+        exits.sort(key=lambda e: e["date"], reverse=True)
         prices: dict[str, float] = {}
         for sym in list(dict.fromkeys(e["symbol"] for e in exits))[:max_symbols]:
             try:

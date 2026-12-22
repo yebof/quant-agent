@@ -233,3 +233,17 @@ def test_post_exit_reality_with_only_broker_stops_renders_without_tilt(tmp_path)
     assert "Broker stop fills (rule exits, not SELL decisions): 1" in msg
     assert f"MA (broker stop, rule exit) exited {_sql_ts(6)[:10]}" in msg
     assert "Over HALF" not in msg
+
+
+def test_post_exit_reality_symbol_cap_keeps_the_newest_exits(tmp_path):
+    """Broker stops are read after the trades rows; the quote cap must not
+    drop yesterday's stop in favour of a two-week-old SELL."""
+    p = _real_db_pipeline(tmp_path)
+    for i, sym in enumerate(("AAA", "BBB", "CCC")):
+        _ledger_exit(p, sym, "SELL", f"o{i}", 10, 10)
+    p.db.insert_broker_stop_exit(
+        broker_order_id="b1", symbol="MA", qty=7, fill_price=100.0,
+        filled_at=_sql_ts(4), order_type="stop_limit")
+    r = p._build_post_exit_reality(max_symbols=2)
+    assert r["broker_stops"]["n"] == 1
+    assert r["n"] == 1
