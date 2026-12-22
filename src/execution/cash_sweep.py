@@ -67,9 +67,10 @@ _SELL_LIMIT_PAD = 0.999
 # paper order handling for 46s (2026-10-15) and 101s (2026-12-21) — past the
 # old waits, so the dependent BUY was skipped for the session. The wait
 # returns as soon as the order is terminal, so normal sessions don't pay for
-# the ceiling. Budget: a morning runs ~7-9 min; the worst case is three full
-# waits (T-bill + sleeve in ExecutionStage, T-bill again at the bookend)
-# ≈ 7 min, still inside the wrapper's 20-min kill.
+# the ceiling. Budget: a morning usually runs 7-10 min (slowest since
+# 2026-10-19: 11.1); the worst case adds three full waits (T-bill + sleeve in
+# ExecutionStage, T-bill again at the bookend) = 6.75 min → ~18 min. The
+# wrapper kills at 20, so do not raise this further.
 FUNDING_SELL_WAIT_S = 135.0
 _SETTLED_ORDER_STATES = frozenset({
     "filled", "canceled", "cancelled", "expired", "rejected",
@@ -300,9 +301,10 @@ class CashSweeper:
             logger.warning("cash sweep: insert_trade failed for SWEEP_SELL: %s", e)
 
         # Converge the funding sell BEFORE anything reads cash (audit 2026-12
-        # #32): wait up to FUNDING_SELL_WAIT_S, then count only what actually filled. Then
-        # finalize protection bookkeeping (no-op for a stopless vehicle, but
-        # keeps the SELL discipline uniform; already waited → wait=False).
+        # #32): wait up to FUNDING_SELL_WAIT_S, then count only what actually
+        # filled. Then finalize protection bookkeeping (no-op for a stopless
+        # vehicle, but keeps the SELL discipline uniform; already waited →
+        # wait=False).
         freed, pending = settle_funding_sell(
             self._pipeline, order_id=order.get("id"), symbol=parked.symbol,
             qty=qty, est_price=price, limit_price=sell_limit,
