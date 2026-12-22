@@ -568,9 +568,8 @@ def test_core_beta_note_includes_intraday_pnl():
 
 def test_pnl_reconciliation_sums_positions_and_todays_exits(tmp_path):
     db = _db(tmp_path)
-    # an exit today (vs prior close 100 → +2/sh × 10) and a BUY (ignored)
+    # an exit today (vs prior close 100 → +2/sh × 10)
     _add_trade(db, "NEE", "SELL", 10, 102.0, _today_utc(10), oid="s1")
-    _add_trade(db, "MA", "BUY", 1, 600.0, _today_utc(10), oid="b1")
     p = _bare_pipeline(db)
     yday = et_today() - timedelta(days=1)
     p.broker.get_bars.return_value = [_bar(yday - timedelta(days=1), 99.0),
@@ -584,6 +583,127 @@ def test_pnl_reconciliation_sums_positions_and_todays_exits(tmp_path):
     # held −121 + realized +20 = −101; residual −22.45
     assert "$-121.00" in line and "$+20.00" in line and "$-101.00" in line
     assert "residual $-22.45 (post-close marks / dividends / fees)" in line
+
+
+def _dec21(tmp_path):
+    """12-21: 24 SPY held, 12 more bought @ 730.7167 (prior close 727.39,
+    last 731.48); 89 SGOV sold @ 100.29. Broker intraday = 36 x 4.09."""
+    db = _db(tmp_path)
+    _add_trade(db, "SPY", "CORE_BETA_BUY", 12, 731.44, _today_utc(13), oid="c1",
+               fill_qty=12, fill_price=730.716667)
+    p = _bare_pipeline(db)
+    yday = et_today() - timedelta(days=1)
+    closes = {"SPY": 727.39, "SGOV": 100.29, "MA": 600.0, "NEE": 70.0}
+    p.broker.get_bars.side_effect = lambda sym, lookback_days=10: (
+        [_bar(yday, closes[sym])] if sym in closes else [])
+    spy = Position(symbol="SPY", qty=36, avg_entry=710, current_price=731.48,
+                   market_value=26_333.28, unrealized_pnl=773.0,
+                   unrealized_intraday_pnl=147.24, sector="Broad")
+    sgov = Position(symbol="SGOV", qty=780, avg_entry=100.3, current_price=100.295,
+                    market_value=78_230.1, unrealized_pnl=-4.0,
+                    unrealized_intraday_pnl=3.90, sector="Unknown")
+    return db, p, [spy, sgov]
+
+
+def test_pnl_reconciliation_nets_out_same_day_buys(tmp_path):
+    _, p, positions = _dec21(tmp_path)
+    line = p._build_pnl_reconciliation(positions, 111.22, [])
+    # 24 x 4.09 + 12 x (731.48 - 730.716667) + 3.90 = 111.22 → nothing left over
+    assert "$+111.22" in line and "$+151.14" not in line
+    assert "residual $+0.00" in line or "residual $-0.00" in line
+
+
+def test_pnl_reconciliation_same_day_round_trip(tmp_path):
+    """Bought 10 NEE @ 71, sold them @ 72 (prior close 70): made $10, not the
+    $20 the exit alone shows against the prior close."""
+    db, p, _ = _dec21(tmp_path)
+    db.conn.execute("DELETE FROM trades")
+    _add_trade(db, "NEE", "BUY", 10, 71.0, _today_utc(10), oid="b", fill_qty=10, fill_price=71.0)
+    _add_trade(db, "NEE", "SELL", 10, 72.0, _today_utc(12), oid="s", fill_qty=10, fill_price=72.0)
+    line = p._build_pnl_reconciliation([], 10.0, [])
+    assert "residual $+0.00" in line
+
+
+def test_pnl_reconciliation_counts_unpriced_buys(tmp_path):
+    db, p, positions = _dec21(tmp_path)
+    p.broker.get_bars.side_effect = None
+    p.broker.get_bars.return_value = []
+    line = p._build_pnl_reconciliation(positions, 111.22, [])
+    assert "1 buy(s) had no prior close" in line
+
+
+def test_positions_today_pnl_excludes_move_before_todays_buy(tmp_path):
+    db, p, positions = _dec21(tmp_path)
+    _add_trade(db, "MA", "BUY", 7, 610.0, _today_utc(10), oid="b", fill_qty=7, fill_price=612.0)
+    ma = Position(symbol="MA", qty=7, avg_entry=612, current_price=615,
+                  market_value=4305.0, unrealized_pnl=21.0,
+                  unrealized_intraday_pnl=105.0, sector="Financial Services")
+    out = {x.symbol: x for x in p._net_out_todays_buys([*positions, ma])}
+    assert out["SPY"].unrealized_intraday_pnl == pytest.approx(107.32, abs=0.01)
+    assert out["MA"].unrealized_intraday_pnl == pytest.approx(21.0)
+    assert out["SGOV"].unrealized_intraday_pnl == 3.90
+    assert positions[0].unrealized_intraday_pnl == 147.24      # broker truth untouched
+    # bought 10, only 4 still held → only those 4 are corrected
+    _add_trade(db, "NEE", "BUY", 10, 71.0, _today_utc(10), oid="n", fill_qty=10, fill_price=71.0)
+    nee = ma.model_copy(update={"symbol": "NEE", "qty": 4, "unrealized_intraday_pnl": 8.0})
+    assert p._net_out_todays_buys([nee])[0].unrealized_intraday_pnl == 4.0
+
+
+def test_rule_managed_fills_line(tmp_path):
+    db, p, _ = _dec21(tmp_path)
+    assert p._rule_managed_fills_line("SPY") == (
+        " Today the rules bought 12 sh @ $730.72 (rule-driven, not a decision to grade).")
+    assert p._rule_managed_fills_line("SGOV") == ""
+    # sweep churn is netted into one figure
+    _add_trade(db, "SGOV", "SWEEP_SELL", 89, 100.3, _today_utc(9), oid="w1",
+               fill_qty=89, fill_price=100.29)
+    _add_trade(db, "SGOV", "SWEEP_BUY", 20, 100.3, _today_utc(15), oid="w2",
+               fill_qty=20, fill_price=100.31)
+    assert "sold 69 sh net" in p._rule_managed_fills_line("SGOV")
+
+
+def test_run_evening_tells_llm_what_the_rules_traded(tmp_path):
+    """12-21: the prompt said 'No trades today.' while the sleeve had grown
+    by half, and the evening raised a false data-discrepancy flag."""
+    from src.agents.base import AgentResult
+    from src.config import CashSweepConfig, CoreBetaConfig
+    from src.execution.cash_sweep import CashSweeper
+    from src.execution.core_beta import CoreBetaSleeve
+    db, p, positions = _dec21(tmp_path)
+    p.core_beta_sleeve = CoreBetaSleeve(pipeline=p)
+    p.cash_sweeper = CashSweeper(pipeline=p)
+    p.config.core_beta = CoreBetaConfig(enabled=True)
+    p.config.cash_sweep = CashSweepConfig(enabled=True, symbol="SGOV")
+    p.config.llm.evening_analyst_model = "m"
+    p.macro = MagicMock()
+    p.macro.get_macro_summary.return_value = {}
+    p.evening_analyst = MagicMock()
+    p.evening_analyst.analyze.return_value = (
+        None, AgentResult(raw_text="", tokens_used=0, model="m", user_message=""))
+    for name in ("_drain_pending_protection_restores", "_reconcile_orphan_pending_submits",
+                 "_reconcile_stop_coverage", "_sync_broker_stop_exits",
+                 "_persist_evening_replay_inputs", "_maybe_run_quarterly_meta"):
+        setattr(p, name, MagicMock(return_value=None))
+    p._run_news_update = MagicMock(return_value=None)
+    p._load_earnings_analyses = MagicMock(return_value=([], []))
+    # The 12-share fill is only written to the ledger by evening's own
+    # reconcile pass, so the notes must be built after it.
+    db.conn.execute("UPDATE trades SET fill_status='submitted', fill_price=NULL, fill_qty=NULL")
+    db.conn.commit()
+
+    def _fills():
+        db.conn.execute("UPDATE trades SET fill_status='filled', fill_qty=12, fill_price=730.716667")
+        db.conn.commit()
+    p._reconcile_fills = _fills
+    p.broker.get_account.return_value = {"portfolio_value": 105_870.51, "last_equity": 105_759.29}
+    p.broker.get_positions.return_value = positions
+    p.broker.get_recent_daily_closes.return_value = []
+    p.run_evening()
+    kw = p.evening_analyst.analyze.call_args.kwargs
+    assert "Today the rules bought 12 sh @ $730.72" in kw["core_beta_note"]
+    assert "today's P&L $+107.3" in kw["core_beta_note"]
+    assert "Today the rules" not in kw["sweep_note"]
+    assert kw["today_trades"] == [] and kw["recent_buys"] == []
 
 
 def test_pnl_reconciliation_counts_unpriced_exits(tmp_path):

@@ -2645,14 +2645,105 @@ class TradingPipeline:
             return None
         return px if px > 0 else None
 
+    _BUY_ACTIONS = frozenset(("BUY", "SWEEP_BUY", "CORE_BETA_BUY"))
+
+    def _todays_buy_overstatement(self) -> tuple[dict[str, tuple[float, float]], int]:
+        """How much the broker's intraday P&L overstates today's buys.
+
+        Alpaca measures EVERY share held from the prior close, including
+        shares bought today at another price (12-21: 12 SPY @ 730.72 counted
+        from 727.39, +$39.92 that was never earned). Returns
+        ({symbol: (qty bought, Σ qty × (fill − prior close))}, n unpriced).
+        Only broker-confirmed fills count; the rest are "unpriced".
+        """
+        out: dict[str, tuple[float, float]] = {}
+        unpriced = 0
+        closes: dict[str, float | None] = {}
+        for t in self.db.get_trades(
+            limit=200, today_only=True, executed_only=True, by_fill_time=True,
+        ):
+            if (t.get("action") or "") not in self._BUY_ACTIONS:
+                continue
+            sym = t.get("symbol") or ""
+            qty, px = float(t.get("fill_qty") or 0), float(t.get("fill_price") or 0)
+            if sym not in closes:
+                closes[sym] = self._prior_close(sym) if len(closes) < 12 else None
+            ref = closes[sym]
+            if qty <= 0 or px <= 0 or ref is None:
+                unpriced += 1
+                continue
+            q0, amt0 = out.get(sym, (0.0, 0.0))
+            out[sym] = (q0 + qty, amt0 + qty * (px - ref))
+        return out, unpriced
+
+    def _net_out_todays_buys(self, positions):
+        """Copies of `positions` whose today's P&L starts at the fill price
+        for shares bought today. Evening's display only — ctx.positions keeps
+        broker truth. Best-effort: the input list on failure."""
+        try:
+            over, _ = self._todays_buy_overstatement()
+            out = []
+            for pos in positions or []:
+                qty, amount = over.get(pos.symbol, (0.0, 0.0))
+                if qty > 0 and amount:
+                    amount *= min(1.0, max(0.0, float(pos.qty)) / qty)
+                    pos = pos.model_copy(update={
+                        "unrealized_intraday_pnl": pos.unrealized_intraday_pnl - amount,
+                    })
+                out.append(pos)
+            return out
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("evening: same-day buy P&L adjustment failed: %s", exc)
+            return positions
+
+    def _rule_managed_fills_line(self, symbol: str | None) -> str:
+        """What the rules traded today in one sleeve, for that sleeve's
+        rule-managed note in the EVENING prompt only. These rows stay out of
+        today_trades, grading and calibration; without this line the sleeve
+        changed size with "No trades today." beside it. "" when none."""
+        if not symbol:
+            return ""
+        try:
+            bought = sold = spent = got = 0.0
+            for t in self.db.get_trades(
+                symbol=symbol, limit=50, today_only=True, executed_only=True,
+                by_fill_time=True,
+            ):
+                action = t.get("action") or ""
+                t = self._actualize_trade_row(t)
+                qty, px = float(t.get("qty") or 0), float(t.get("price") or 0)
+                if qty <= 0 or action == "HOLD":
+                    continue
+                if action in self._BUY_ACTIONS:
+                    bought, spent = bought + qty, spent + qty * px
+                else:
+                    sold, got = sold + qty, got + qty * px
+            if not bought and not sold:
+                return ""
+            net = bought - sold
+            verb = "bought" if net > 0 else "sold"
+            if not bought or not sold:
+                avg = (spent + got) / (bought + sold)
+                what = f"{verb} {self._format_qty(abs(net))} sh @ ${avg:,.2f}"
+            elif abs(net) < 1e-6:
+                what = f"bought and sold {self._format_qty(bought)} sh (net 0)"
+            else:
+                what = (f"{verb} {self._format_qty(abs(net))} sh net "
+                        f"(~${abs(spent - got):,.0f})")
+            return f" Today the rules {what} (rule-driven, not a decision to grade)."
+        except Exception as exc:  # noqa: BLE001 — a note never fails evening
+            logger.warning("evening: rule-managed fills line failed: %s", exc)
+            return ""
+
     def _build_pnl_reconciliation(
         self, all_positions, daily_pnl: float, stop_exits: list[dict] | None = None,
     ) -> str:
         """Deterministic attribution line for evening (audit 2026-12 #24).
 
         Σ broker intraday P&L over EVERY position (sleeves included — SGOV is
-        ~80% of NAV) + P&L realized today on exits measured against the prior
-        close, vs the NAV-level daily P&L. The residual is labelled rather
+        ~80% of NAV), less the pre-purchase move on shares bought today, +
+        P&L realized today on exits measured against the prior close, vs the
+        NAV-level daily P&L. The residual is labelled rather
         than explained away: post-close marks, dividends and fees are not
         observable here. "" when nothing could be computed.
         """
@@ -2663,6 +2754,10 @@ class TradingPipeline:
                     held += float(getattr(p, "unrealized_intraday_pnl", 0.0) or 0.0)
                 except (TypeError, ValueError):
                     continue
+            # Applied even when the shares were sold again today: the exit
+            # below is measured from the prior close too, so the terms net.
+            over, unpriced_buys = self._todays_buy_overstatement()
+            held -= sum(amount for _, amount in over.values())
             exits: list[tuple[str, float, float]] = []
             for t in self.db.get_trades(
                 limit=200, today_only=True, executed_only=True, by_fill_time=True,
@@ -2701,6 +2796,11 @@ class TradingPipeline:
             if unpriced:
                 line += (
                     f"; {unpriced} exit(s) had no prior close and sit in the residual"
+                )
+            if unpriced_buys:
+                line += (
+                    f"; {unpriced_buys} buy(s) had no prior close or fill price, so "
+                    "their move before the purchase is still counted"
                 )
             return line + "."
         except Exception as exc:  # noqa: BLE001
@@ -7980,6 +8080,16 @@ class TradingPipeline:
         ctx.last_equity = last_equity
         ctx.daily_pnl = daily_pnl
 
+        # Sweep submitted orders before building the evening prompt so
+        # canceled/expired orders do not get narrated as real trades, and
+        # partial terminal fills are reflected in the trade list — and so the
+        # rule-managed notes below see today's sleeve fills.
+        self._reconcile_fills()
+        self._sync_broker_stop_exits()  # audit 2026-12 #13
+
+        # Today's P&L per position from the fill price for shares bought today.
+        positions = self._net_out_todays_buys(positions)
+
         # LLM view: hide the cash-sweep vehicle from evening's position
         # narratives (facts / thesis-health / missed-ops held-set) — parked
         # T-bills have no thesis to review. ctx keeps broker truth.
@@ -7988,6 +8098,7 @@ class TradingPipeline:
         if sweeper is not None:
             try:
                 sweep_note = sweeper.note(positions)
+                sweep_note += self._rule_managed_fills_line(sweeper.symbol)
             except Exception as e:  # noqa: BLE001 — a note never fails evening
                 logger.warning("evening: sweep note failed: %s", e)
             positions, _parked = sweeper.split_positions(positions)
@@ -7995,13 +8106,8 @@ class TradingPipeline:
         core = self._core_beta()
         if core is not None:
             core_beta_note = core.note(positions, total_value)
+            core_beta_note += self._rule_managed_fills_line(core.symbol)
             positions, _core_pos = core.split_positions(positions)
-
-        # Sweep submitted orders before building the evening prompt so
-        # canceled/expired orders do not get narrated as real trades, and
-        # partial terminal fills are reflected in the trade list.
-        self._reconcile_fills()
-        self._sync_broker_stop_exits()  # audit 2026-12 #13
 
         # True close-to-close ("4pm-to-4pm") P&L. account.last_equity is the
         # PRIOR day's close (stale at the 20:00 ET evening run), and
