@@ -1,13 +1,15 @@
 """Week-1 follow-up fixes, ops group (2026-12-22)."""
 from __future__ import annotations
 
-from datetime import datetime
+import json
+from datetime import date, datetime
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
 
 from src.config import CashSweepConfig, CoreBetaConfig
+from src.evolution.quarterly_digest import build_quarterly_digest
 from src.execution.cash_sweep import CashSweeper
 from src.execution.core_beta import CoreBetaSleeve
 from src.models import PortfolioDecision, Position, ReasoningChain, TradeDecision
@@ -248,3 +250,100 @@ def test_half_day_no_data_morning_still_shifts_stops(monkeypatch):
     r = p.run_morning()
     assert r["status"] == "no_data"
     assert [o["action"] for o in r["orders"]] == ["TRAIL_STOP"]
+
+
+# ---------------------------------------------------------------------------
+# (4) quarterly digest
+# ---------------------------------------------------------------------------
+
+def _digest_db(insights=(), pnl=()):
+    db = MagicMock()
+    db.get_recent_insights.return_value = sorted(
+        insights, key=lambda r: r["date"], reverse=True)
+    db.get_daily_pnl.return_value = sorted(
+        pnl, key=lambda r: r["date"], reverse=True)
+    db.get_recent_agent_outputs.return_value = []
+    db.compute_trade_calibration.return_value = {}
+    return db
+
+
+def _grades(day, *grades):
+    return {"date": day, "buy_grades_json": json.dumps([
+        {"symbol": s, "buy_date": bd, "grade": g, "loss_root_cause": cause,
+         "pct_move_since_buy": pct, "market_relative_move_pct": rel}
+        for s, bd, g, cause, pct, rel in grades])}
+
+
+# The real Q4-to-date rows: one JNJ buy re-graded on four evenings, one MA buy.
+Q4_ROWS = [
+    _grades("2026-11-17", ("JNJ", "2026-11-16", "wrong", "greed_top_chasing", -3.53, -2.63)),
+    _grades("2026-11-18", ("JNJ", "2026-11-16", "wrong", "greed_top_chasing", -5.61, -4.42)),
+    _grades("2026-11-19", ("JNJ", "2026-11-16", "wrong", "greed_top_chasing", -7.51, -4.09)),
+    _grades("2026-11-20", ("JNJ", "2026-11-16", "wrong", "systemic_drawdown", -6.23, -0.01)),
+    _grades("2026-12-15", ("MA", "2026-12-10", "wrong", "macro_warning_ignored", -4.85, -2.85)),
+]
+Q3_ROWS = [
+    _grades("2026-07-30", ("SQQQ", "2026-07-29", "wrong", "macro_warning_ignored", -5.52, None)),
+    _grades("2026-07-31", ("SQQQ", "2026-07-29", "wrong", "macro_warning_ignored", -5.37, None)),
+    _grades("2026-08-03", ("SQQQ", "2026-07-29", "wrong", "macro_warning_ignored", -11.25, None)),
+    _grades("2026-09-01", ("CCJ", "2026-08-28", "wrong", "greed_top_chasing", -8.53, None)),
+    _grades("2026-09-02", ("CCJ", "2026-08-28", "wrong", "greed_top_chasing", -8.38, None)),
+]
+Q4_END = date(2026, 12, 31)
+
+
+def test_loss_patterns_count_each_buy_once_with_its_latest_grade():
+    lp = build_quarterly_digest(_digest_db(Q4_ROWS), None, period_end=Q4_END)["loss_patterns"]
+    assert lp["total_wrong_buys"] == 2
+    assert lp["alpha_destruction_pct"] == -2.86
+    assert "greed_top_chasing" not in lp["by_cause"]
+    assert lp["by_cause"]["systemic_drawdown"]["symbols"] == ["JNJ"]
+
+
+def test_loss_patterns_drop_a_buy_later_regraded_as_fine():
+    rows = [
+        _grades("2026-11-17", ("KO", "2026-11-16", "wrong", "timing_mistake", -3.0, -2.0)),
+        _grades("2026-11-19", ("KO", "2026-11-16", "correct", None, 2.0, 1.0)),
+    ]
+    lp = build_quarterly_digest(_digest_db(rows), None, period_end=Q4_END)["loss_patterns"]
+    assert lp["total_wrong_buys"] == 0 and lp["by_cause"] == {}
+
+
+def test_loss_patterns_keep_two_buys_of_one_symbol_apart():
+    rows = [
+        _grades("2026-11-17", ("KO", "2026-11-16", "wrong", "timing_mistake", -3.0, -2.0)),
+        _grades("2026-12-02", ("KO", "2026-12-01", "wrong", "timing_mistake", -4.0, -1.0)),
+        # undated rows: one evening's repeat of the same symbol is one buy
+        _grades("2026-12-03", ("PEP", None, "wrong", "timing_mistake", -1.0, -1.0)),
+        _grades("2026-12-04", ("PEP", None, "wrong", "timing_mistake", -2.0, -2.0)),
+    ]
+    lp = build_quarterly_digest(_digest_db(rows), None, period_end=Q4_END)["loss_patterns"]
+    assert lp["total_wrong_buys"] == 3
+    assert lp["alpha_destruction_pct"] == -5.0
+
+
+def _stored_q3():
+    return {"period": "2026-Q3", "period_start": "2026-07-02", "period_end": "2026-09-30",
+            "loss_patterns": {"by_cause": {"macro_warning_ignored": {"count": 3},
+                                           "greed_top_chasing": {"count": 2}},
+                              "total_wrong_buys": 5},
+            "missed_themes": {"by_theme": {"nuclear": {"occurrences": 3}}}}
+
+
+def test_corrigibility_recounts_the_previous_quarter_the_same_way():
+    prev = _stored_q3()
+    trend = build_quarterly_digest(
+        _digest_db(Q4_ROWS + Q3_ROWS), None, period_end=Q4_END, prev_digest=prev,
+    )["corrigibility_trend"]
+    assert trend["loss_causes_improved"] == ["greed_top_chasing: 1→0"]
+    assert trend["loss_causes_stable"] == ["macro_warning_ignored: 1"]
+    assert trend["loss_causes_worsened"] == ["systemic_drawdown: 0→1"]
+    assert trend["themes_resolved"] == ["nuclear"]      # rest of prev still used
+    assert prev == _stored_q3()                          # caller's dict untouched
+
+
+def test_corrigibility_uses_stored_counts_when_the_db_lost_that_quarter():
+    trend = build_quarterly_digest(
+        _digest_db(Q4_ROWS), None, period_end=Q4_END, prev_digest=_stored_q3(),
+    )["corrigibility_trend"]
+    assert "greed_top_chasing: 2→0" in trend["loss_causes_improved"]

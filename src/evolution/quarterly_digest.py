@@ -173,7 +173,9 @@ def build_quarterly_digest(
     )
 
     if prev_digest:
-        digest["corrigibility_trend"] = _corrigibility_trend(digest, prev_digest)
+        digest["corrigibility_trend"] = _corrigibility_trend(
+            digest, _with_recounted_loss_patterns(db, prev_digest),
+        )
 
     return digest
 
@@ -520,6 +522,10 @@ def _loss_patterns_aggregated(
 ) -> dict:
     """Aggregate `buy_grades` with grade='wrong' by `loss_root_cause`.
 
+    Each buy counts ONCE, with its latest grade in the window: evening
+    regrades every buy daily for ~5 days, so counting rows turned 2 wrong
+    buys into 5. A buy later regraded as fine drops out.
+
     Output shape:
       {
         "by_cause": {
@@ -548,13 +554,11 @@ def _loss_patterns_aggregated(
                                                 # not "20% alpha destruction".
       }
     """
-    rows = _insights_in_window(db, period_start, period_end)
-
-    by_cause: dict[str, dict] = {}
-    total_wrong = 0
-    alpha_destruction_sum = 0.0
-    alpha_destruction_n = 0
-
+    # Oldest → newest, so the last write per (symbol, buy_date) is the latest
+    # grade. A grade without a buy_date falls back to symbol-only.
+    rows = sorted(_insights_in_window(db, period_start, period_end),
+                  key=lambda r: r.get("date") or "")
+    latest: dict[tuple, dict] = {}
     for row in rows:
         raw = row.get("buy_grades_json")
         if not raw:
@@ -568,35 +572,44 @@ def _loss_patterns_aggregated(
         for g in items:
             if not isinstance(g, dict):
                 continue
-            if g.get("grade") != "wrong":
-                continue
-            cause = (g.get("loss_root_cause") or "").strip()
-            if not cause:
-                continue
-            total_wrong += 1
-            bucket = by_cause.setdefault(cause, {
-                "count": 0,
-                "symbols": [],
-                "losses": [],         # raw pct_move_since_buy
-                "rel_losses": [],     # market_relative_move_pct
-                "example_warnings": [],
-            })
-            bucket["count"] += 1
             sym = (g.get("symbol") or "").strip().upper()
-            if sym:
-                bucket["symbols"].append(sym)
-            move = g.get("pct_move_since_buy")
-            if isinstance(move, (int, float)):
-                bucket["losses"].append(float(move))
-            rel = g.get("market_relative_move_pct")
-            if isinstance(rel, (int, float)):
-                bucket["rel_losses"].append(float(rel))
-                alpha_destruction_sum += float(rel)
-                alpha_destruction_n += 1
-            if cause == "macro_warning_ignored":
-                ref = (g.get("missed_warning_ref") or "").strip()
-                if ref and len(bucket["example_warnings"]) < 3:
-                    bucket["example_warnings"].append(ref[:160])
+            latest[(sym, str(g.get("buy_date") or "")[:10])] = g
+
+    by_cause: dict[str, dict] = {}
+    total_wrong = 0
+    alpha_destruction_sum = 0.0
+    alpha_destruction_n = 0
+
+    for g in latest.values():
+        if g.get("grade") != "wrong":
+            continue
+        cause = (g.get("loss_root_cause") or "").strip()
+        if not cause:
+            continue
+        total_wrong += 1
+        bucket = by_cause.setdefault(cause, {
+            "count": 0,
+            "symbols": [],
+            "losses": [],         # raw pct_move_since_buy
+            "rel_losses": [],     # market_relative_move_pct
+            "example_warnings": [],
+        })
+        bucket["count"] += 1
+        sym = (g.get("symbol") or "").strip().upper()
+        if sym:
+            bucket["symbols"].append(sym)
+        move = g.get("pct_move_since_buy")
+        if isinstance(move, (int, float)):
+            bucket["losses"].append(float(move))
+        rel = g.get("market_relative_move_pct")
+        if isinstance(rel, (int, float)):
+            bucket["rel_losses"].append(float(rel))
+            alpha_destruction_sum += float(rel)
+            alpha_destruction_n += 1
+        if cause == "macro_warning_ignored":
+            ref = (g.get("missed_warning_ref") or "").strip()
+            if ref and len(bucket["example_warnings"]) < 3:
+                bucket["example_warnings"].append(ref[:160])
 
     by_cause_out: dict[str, dict] = {}
     for cause, b in by_cause.items():
@@ -1080,6 +1093,23 @@ def _count_rm_signals(
 # ---------------------------------------------------------------------------
 # Section: corrigibility_trend (requires prev_digest)
 # ---------------------------------------------------------------------------
+
+def _with_recounted_loss_patterns(db: "Database", prev: dict) -> dict:
+    """`prev` with loss_patterns recounted from the DB over its own window.
+
+    Digests stored before 2026-12 counted each wrong buy once per evening, so
+    comparing them with today's per-buy counts would show false improvement.
+    The stored file is a published record and is never rewritten. Falls back
+    to the stored counts when the window is missing or the DB has no rows."""
+    try:
+        start = date.fromisoformat(prev["period_start"])
+        end = date.fromisoformat(prev["period_end"])
+    except (KeyError, TypeError, ValueError):
+        return prev
+    if not _insights_in_window(db, start, end):
+        return prev
+    return {**prev, "loss_patterns": _loss_patterns_aggregated(db, start, end)}
+
 
 def _corrigibility_trend(digest: dict, prev: dict) -> dict:
     """Compare current vs previous quarter on loss patterns + missed themes.
