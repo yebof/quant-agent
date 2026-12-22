@@ -41,6 +41,8 @@ llm:
   # Opus 5.5 thinking (can't be disabled) was over half of its ~120k output
   # tokens per morning while 97-100% of its ratings come back neutral
   # (2026-12 audit; tech was ~42% of all LLM spend).
+  # Replayed 2026-12-17/18/21 at `high` on 12-22: 1 buy in 386 ratings at
+  # either level, so effort does not explain the near-zero buy count.
   tech_analyst_effort: medium
   # Meta-reflector runs once per quarter (--mode meta). Dense digest input
   # + structured QuarterlyMetaReflection output; Opus 5.5, gpt-6-astra failover.
