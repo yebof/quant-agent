@@ -264,7 +264,7 @@ def format_session_result(
     status = str(result.get("status", "unknown"))
 
     # === Per-mode noise policy ===
-    if mode == "intra_check" and status in ("ok", "market_holiday"):
+    if mode == "intra_check" and status in ("ok", "market_holiday", "early_close"):
         return None  # silent — would otherwise be 14 pings/day
     if mode in ("earnings_preprocess", "earnings_catchup") and status in (
         "market_holiday", "nothing_new", "fetch_error",

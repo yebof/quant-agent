@@ -116,7 +116,7 @@ State changes captured earlier:
 
         # Previous macro narrative section (evolves slowly across days)
         if previous_narrative:
-            narrative_section = f"""## Previous Macro Narrative (update if needed; copy still-current tracker values verbatim — never write "Unchanged"; drop resolved situations; ≤ ~25 tracker entries)
+            narrative_section = f"""## Previous Macro Narrative (update if needed; copy still-current tracker values verbatim — never write "Unchanged"; rewrite any that give an instruction or imply a holding; drop resolved situations; ≤ ~25 tracker entries)
 
 ```json
 {json.dumps(previous_narrative, indent=2)}

@@ -444,7 +444,30 @@ class TradingPipeline:
                     orders.append(sweep_order)
             except Exception as e:  # noqa: BLE001
                 logger.warning("cash sweep: park_excess failed (non-fatal): %s", e)
+        if context == "morning":
+            orders.extend(self._half_day_ex_dividends(ctx.run_id))
         return orders
+
+    def _half_day_ex_dividends(self, run_id: str) -> list[dict]:
+        """Ex-dividend stop shift for early-close days, run by the morning.
+
+        The shift normally runs at midday/close, but on a half day (13:00
+        close) both of those return early_close, so an ex-date on the next
+        session would go unadjusted. Runs at the END of the morning, on fresh
+        broker positions, so names bought today are covered too. No-op on
+        full days and when the close is unknown. Never fails the morning."""
+        close = self._session_close_or_none()
+        if close is None or close.astimezone(ET).hour >= 16:
+            return []
+        vehicles = {getattr(v, "symbol", None)
+                    for v in (self._sweeper(), self._core_beta()) if v is not None}
+        try:
+            positions = [p for p in self.broker.get_positions()
+                         if p.symbol not in vehicles]
+            return list(self._handle_ex_dividends(positions, run_id))
+        except Exception as e:  # noqa: BLE001
+            logger.warning("half-day ex-div adjustment failed (non-fatal): %s", e)
+            return []
 
     def _rebalance_core_beta(self, ctx: RunContext, *, context: str) -> list[dict]:
         """Bookend hook: move the core beta sleeve toward its regime target.
@@ -2356,6 +2379,18 @@ class TradingPipeline:
             logger.warning("Trading-day check raised; reporting UNKNOWN: %s", exc)
             return None
 
+    def _session_close_or_none(self):
+        """Today's regular-session close (aware ET datetime), or None when the
+        calendar lookup fails or returns anything unusable. Callers must treat
+        None as "unknown — carry on", never as "closed"."""
+        from datetime import datetime as _dt
+        try:
+            close = self.broker.get_session_close()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("session close lookup failed: %s", exc)
+            return None
+        return close if isinstance(close, _dt) and close.tzinfo else None
+
     @staticmethod
     def _calendar_unavailable_result(run_id: str, session: str, **extra) -> dict:
         """Retryable result for a session whose trading-day gate could not
@@ -2942,7 +2977,8 @@ class TradingPipeline:
         On ex-div day, the stock's open drops by approximately the dividend
         per share — a mechanical move, not a thesis break. A tight stop set
         against normal price action can trigger for no real reason and kick
-        us out of a winner. This runs at midday the day BEFORE ex-div and
+        us out of a winner. This runs at midday the day BEFORE ex-div (at the
+        end of morning on half days, when midday/close are skipped) and
         lowers each relevant position's stop by the dividend amount so the
         mechanical gap doesn't touch it.
 
@@ -5726,8 +5762,10 @@ class TradingPipeline:
                 return None
             return round((current_equity - start_value) / start_value * 100, 2)
 
-        # rows are ordered newest-first (DESC); rows[N] = N trading days ago.
-        # rows[0] is today, so "5 trading days ago" is rows[5], not rows[4].
+        # rows are newest-first. Every caller runs before the evening writes
+        # today's row and passes `last_equity` (the PRIOR close), so rows[0] is
+        # the same session as `current_equity` and rows[5] is exactly five
+        # sessions earlier. Shifting to rows[4] would make this a 4-day return.
         rolling_5d = _pct_change(5)
         rolling_20d = _pct_change(20)
 
@@ -6850,7 +6888,11 @@ class TradingPipeline:
                     # dead-man probe doesn't read "research rows, no PM row"
                     # as a killed morning.
                     _dc.write_status("morning", "no_data")
-                    return {"status": "no_data", "orders": [], "run_id": run_id}
+                    return {
+                        "status": "no_data",
+                        "orders": self._half_day_ex_dividends(run_id),
+                        "run_id": run_id,
+                    }
 
                 # Phase 4 #1: decision stage — memory layers + PM + Constructor.
                 self._decision_stage(ctx)
@@ -7782,6 +7824,17 @@ class TradingPipeline:
             logger.warning("intra coverage reconcile failed (non-fatal): %s", exc)
         self._reconcile_orphan_pending_submits()  # audit F4
 
+        # Early-close days (12-24 shuts at 13:00): the ticks to 16:00 would
+        # judge after-hours marks and could only cancel stops and submit sells
+        # that cannot fill. Protection upkeep above still runs. An unknown
+        # close (None) must never disarm the breaker.
+        session_close = self._session_close_or_none()
+        if session_close is not None and et_now() >= session_close:
+            logger.info("Intra check: session already closed at %s ET — breaker "
+                        "stands down", session_close.strftime("%H:%M"))
+            return {"status": "early_close", "run_id": run_id,
+                    "session_close_et": session_close.isoformat()}
+
         try:
             account = self.broker.get_account()
             positions = self.broker.get_positions()
@@ -8554,7 +8607,7 @@ class TradingPipeline:
         *,
         force: bool = False,
         period_end=None,
-        lookback_days: int = 90,
+        lookback_days: int | None = None,
         evolution_root: str = "data/evolution",
         prompts_dir: str | Path | None = None,
     ) -> dict:

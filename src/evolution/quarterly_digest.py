@@ -118,11 +118,14 @@ def build_quarterly_digest(
     market: "MarketDataProvider" | None,
     *,
     period_end: date,
-    lookback_days: int = 90,
+    lookback_days: int | None = None,
     prev_digest: dict | None = None,
     prompts_dir: Path | str | None = None,
 ) -> dict:
     """Compute the full digest for the quarter ending on `period_end`.
+
+    The window starts on the first day of `period_end`'s calendar quarter;
+    pass `lookback_days` to use a fixed number of days instead.
 
     `market` is optional — used only for SPY benchmark in period_performance.
     When None or when SPY fetch fails, alpha and benchmark fields are None
@@ -140,9 +143,13 @@ def build_quarterly_digest(
     Returns a plain dict (JSON-serializable). Caller persists it via
     `persist_digest` so the next quarter can read it for corrigibility.
     """
-    from src.trading_calendar import quarter_label
+    from src.trading_calendar import quarter_label, quarter_of
 
-    period_start = period_end - timedelta(days=lookback_days)
+    if lookback_days is None:
+        period_start = date(period_end.year, 3 * quarter_of(period_end) - 2, 1)
+        lookback_days = (period_end - period_start).days
+    else:
+        period_start = period_end - timedelta(days=lookback_days)
     period = quarter_label(period_end)
 
     digest: dict[str, Any] = {
@@ -173,7 +180,9 @@ def build_quarterly_digest(
     )
 
     if prev_digest:
-        digest["corrigibility_trend"] = _corrigibility_trend(digest, prev_digest)
+        digest["corrigibility_trend"] = _corrigibility_trend(
+            digest, _with_recounted_loss_patterns(db, prev_digest),
+        )
 
     return digest
 
@@ -234,6 +243,10 @@ def load_previous_digest(
 # Section: period_performance
 # ---------------------------------------------------------------------------
 
+# How far before period_start the NAV / SPY baseline close may be.
+_BASELINE_LOOKBACK_DAYS = 7
+
+
 def _period_performance(
     db: "Database",
     market: "MarketDataProvider" | None,
@@ -242,8 +255,10 @@ def _period_performance(
 ) -> dict:
     """Total return, alpha vs SPY, max drawdown, # losing days / # winning days.
 
-    Reads daily_pnl rows in [period_start, period_end]. SPY return is the
-    PRICE return from market.get_unadjusted_closes("SPY") over the same span
+    Reads daily_pnl rows in [period_start, period_end], measured from the last
+    close BEFORE period_start so quarters join up (falls back to the first
+    in-window row when there is none within a week). SPY return is the PRICE
+    return from market.get_unadjusted_closes("SPY") over the same span
     (falls back to the adjusted market.get_ohlcv closes, labelled in
     `spy_benchmark`). Alpha = our return − SPY return over the period. All
     fields None when data is missing.
@@ -256,6 +271,9 @@ def _period_performance(
     start_str = period_start.isoformat()
     window = [r for r in rows if (r.get("date") or "") >= start_str]
     window.sort(key=lambda r: r.get("date", ""))  # oldest → newest
+    fetch_start = period_start - timedelta(days=_BASELINE_LOOKBACK_DAYS)
+    prior = [r for r in rows
+             if fetch_start.isoformat() <= (r.get("date") or "") < start_str]
 
     if not window:
         return {
@@ -271,8 +289,17 @@ def _period_performance(
             "worst_day_pct": None,
         }
 
-    start_value = float(window[0].get("total_value") or 0)
-    end_value = float(window[-1].get("total_value") or 0)
+    baseline = max(prior, key=lambda r: r["date"]) if prior else window[0]
+    # Same NAV field at both ends: the 16:00 equity_close when both have it
+    # (total_value is the 20:00 after-hours mark), else total_value.
+    use_close = bool(baseline.get("equity_close") and window[-1].get("equity_close"))
+
+    def _nav(row: dict) -> float:
+        value = row.get("equity_close") if use_close else None
+        return float(value or row.get("total_value") or 0)
+
+    start_value = _nav(baseline)
+    end_value = _nav(window[-1])
     total_return_pct = (
         round((end_value / start_value - 1) * 100, 2)
         if start_value > 0 else None
@@ -282,6 +309,14 @@ def _period_performance(
     # price-only — Alpaca paper credited 1 of ~15 dividends owed — so the
     # benchmark uses raw closes from a reporting-only fetch. get_ohlcv's
     # adjusted (total-return) closes stay the fallback, labelled as such.
+    # Measured from the last close on or before the NAV baseline's date.
+    baseline_date = str(baseline["date"])[:10]
+
+    def _spy_return(closes: list[tuple]) -> float | None:
+        before = [c for d, c in closes if str(d)[:10] <= baseline_date]
+        start = float(before[-1] if before else closes[0][1])
+        return round((float(closes[-1][1]) / start - 1) * 100, 2) if start > 0 else None
+
     spy_return_pct: float | None = None
     spy_benchmark: str | None = None
     if market is not None:
@@ -289,37 +324,33 @@ def _period_performance(
         fetch_raw = getattr(market, "get_unadjusted_closes", None)
         if callable(fetch_raw):
             try:
-                raw = fetch_raw("SPY", period_start, period_end)
+                raw = fetch_raw("SPY", fetch_start, period_end)
             except Exception as exc:  # noqa: BLE001
                 logger.warning("period_performance: unadjusted SPY fetch failed: %s", exc)
                 raw = []
         if isinstance(raw, list) and len(raw) >= 2:
             try:
-                sc_start = float(raw[0][1])
-                sc_end = float(raw[-1][1])
-                if sc_start > 0:
-                    spy_return_pct = round((sc_end / sc_start - 1) * 100, 2)
+                spy_return_pct = _spy_return(raw)
+                if spy_return_pct is not None:
                     spy_benchmark = "price_return"
             except (TypeError, ValueError, IndexError):
                 spy_return_pct = None
     if market is not None and spy_return_pct is None:
         try:
-            bars = market.get_ohlcv("SPY", lookback_days=max((period_end - period_start).days + 5, 10))
+            bars = market.get_ohlcv("SPY", lookback_days=max((period_end - fetch_start).days + 5, 10))
         except Exception as exc:
             logger.warning("period_performance: SPY fetch failed: %s", exc)
             bars = []
         if bars and len(bars) >= 2:
-            # Match bars to [period_start, period_end] window.
+            # Match bars to the [fetch_start, period_end] window.
             in_window = [
                 b for b in bars
-                if period_start <= getattr(b, "date", period_start) <= period_end
+                if fetch_start <= getattr(b, "date", period_start) <= period_end
             ]
             if len(in_window) >= 2:
                 try:
-                    sc_start = float(in_window[0].close)
-                    sc_end = float(in_window[-1].close)
-                    if sc_start > 0:
-                        spy_return_pct = round((sc_end / sc_start - 1) * 100, 2)
+                    spy_return_pct = _spy_return([(b.date, b.close) for b in in_window])
+                    if spy_return_pct is not None:
                         spy_benchmark = "total_return_fallback"
                 except (AttributeError, TypeError, ValueError):
                     pass
@@ -328,11 +359,11 @@ def _period_performance(
     if total_return_pct is not None and spy_return_pct is not None:
         alpha = round(total_return_pct - spy_return_pct, 2)
 
-    # Max drawdown on equity curve.
+    # Max drawdown on equity curve, peak starting at the baseline.
     peak = start_value
     max_dd = 0.0
     for r in window:
-        v = float(r.get("total_value") or 0)
+        v = _nav(r)
         if v > peak:
             peak = v
         if peak > 0:
@@ -374,7 +405,7 @@ def _period_performance(
 def _calibration_by_size(db: "Database", lookback_days: int) -> dict:
     """Wrapper around db.compute_trade_calibration — realized win rate /
     avg return on closed BUY→SELL trades, bucketed by entry $ size.
-    Extending lookback to full quarter (90d default)."""
+    Extending lookback to the full digest window."""
     try:
         return db.compute_trade_calibration(lookback_days=lookback_days) or {}
     except Exception as exc:
@@ -520,6 +551,10 @@ def _loss_patterns_aggregated(
 ) -> dict:
     """Aggregate `buy_grades` with grade='wrong' by `loss_root_cause`.
 
+    Each buy counts ONCE, with its latest grade in the window: evening
+    regrades every buy daily for ~5 days, so counting rows turned 2 wrong
+    buys into 5. A buy later regraded as fine drops out.
+
     Output shape:
       {
         "by_cause": {
@@ -548,13 +583,11 @@ def _loss_patterns_aggregated(
                                                 # not "20% alpha destruction".
       }
     """
-    rows = _insights_in_window(db, period_start, period_end)
-
-    by_cause: dict[str, dict] = {}
-    total_wrong = 0
-    alpha_destruction_sum = 0.0
-    alpha_destruction_n = 0
-
+    # Oldest → newest, so the last write per (symbol, buy_date) is the latest
+    # grade. A grade without a buy_date falls back to symbol-only.
+    rows = sorted(_insights_in_window(db, period_start, period_end),
+                  key=lambda r: r.get("date") or "")
+    latest: dict[tuple, dict] = {}
     for row in rows:
         raw = row.get("buy_grades_json")
         if not raw:
@@ -568,35 +601,44 @@ def _loss_patterns_aggregated(
         for g in items:
             if not isinstance(g, dict):
                 continue
-            if g.get("grade") != "wrong":
-                continue
-            cause = (g.get("loss_root_cause") or "").strip()
-            if not cause:
-                continue
-            total_wrong += 1
-            bucket = by_cause.setdefault(cause, {
-                "count": 0,
-                "symbols": [],
-                "losses": [],         # raw pct_move_since_buy
-                "rel_losses": [],     # market_relative_move_pct
-                "example_warnings": [],
-            })
-            bucket["count"] += 1
             sym = (g.get("symbol") or "").strip().upper()
-            if sym:
-                bucket["symbols"].append(sym)
-            move = g.get("pct_move_since_buy")
-            if isinstance(move, (int, float)):
-                bucket["losses"].append(float(move))
-            rel = g.get("market_relative_move_pct")
-            if isinstance(rel, (int, float)):
-                bucket["rel_losses"].append(float(rel))
-                alpha_destruction_sum += float(rel)
-                alpha_destruction_n += 1
-            if cause == "macro_warning_ignored":
-                ref = (g.get("missed_warning_ref") or "").strip()
-                if ref and len(bucket["example_warnings"]) < 3:
-                    bucket["example_warnings"].append(ref[:160])
+            latest[(sym, str(g.get("buy_date") or "")[:10])] = g
+
+    by_cause: dict[str, dict] = {}
+    total_wrong = 0
+    alpha_destruction_sum = 0.0
+    alpha_destruction_n = 0
+
+    for g in latest.values():
+        if g.get("grade") != "wrong":
+            continue
+        cause = (g.get("loss_root_cause") or "").strip()
+        if not cause:
+            continue
+        total_wrong += 1
+        bucket = by_cause.setdefault(cause, {
+            "count": 0,
+            "symbols": [],
+            "losses": [],         # raw pct_move_since_buy
+            "rel_losses": [],     # market_relative_move_pct
+            "example_warnings": [],
+        })
+        bucket["count"] += 1
+        sym = (g.get("symbol") or "").strip().upper()
+        if sym:
+            bucket["symbols"].append(sym)
+        move = g.get("pct_move_since_buy")
+        if isinstance(move, (int, float)):
+            bucket["losses"].append(float(move))
+        rel = g.get("market_relative_move_pct")
+        if isinstance(rel, (int, float)):
+            bucket["rel_losses"].append(float(rel))
+            alpha_destruction_sum += float(rel)
+            alpha_destruction_n += 1
+        if cause == "macro_warning_ignored":
+            ref = (g.get("missed_warning_ref") or "").strip()
+            if ref and len(bucket["example_warnings"]) < 3:
+                bucket["example_warnings"].append(ref[:160])
 
     by_cause_out: dict[str, dict] = {}
     for cause, b in by_cause.items():
@@ -1080,6 +1122,23 @@ def _count_rm_signals(
 # ---------------------------------------------------------------------------
 # Section: corrigibility_trend (requires prev_digest)
 # ---------------------------------------------------------------------------
+
+def _with_recounted_loss_patterns(db: "Database", prev: dict) -> dict:
+    """`prev` with loss_patterns recounted from the DB over its own window.
+
+    Digests stored before 2026-12 counted each wrong buy once per evening, so
+    comparing them with today's per-buy counts would show false improvement.
+    The stored file is a published record and is never rewritten. Falls back
+    to the stored counts when the window is missing or the DB has no rows."""
+    try:
+        start = date.fromisoformat(prev["period_start"])
+        end = date.fromisoformat(prev["period_end"])
+    except (KeyError, TypeError, ValueError):
+        return prev
+    if not _insights_in_window(db, start, end):
+        return prev
+    return {**prev, "loss_patterns": _loss_patterns_aggregated(db, start, end)}
+
 
 def _corrigibility_trend(digest: dict, prev: dict) -> dict:
     """Compare current vs previous quarter on loss patterns + missed themes.

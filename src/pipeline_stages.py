@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import logging
 import threading
+import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from typing import TYPE_CHECKING
@@ -67,6 +68,8 @@ _DEFAULT_ENTRY_LIMIT_PAD = 0.0025
 # 1.5 because the RM may go under 1.5 for a named catalyst, which code can't
 # judge; nothing below 1.2 is a trade anyone approved on purpose.
 _MIN_EXECUTABLE_RR = 1.2
+# A funding wait longer than this makes `price_map` too old to price BUYs off.
+_FUNDING_WAIT_STALE_PRICE_S = 15.0
 
 
 def _entry_limit_pad(pipeline) -> float:
@@ -1013,6 +1016,7 @@ class ExecutionStage:
         # `available_cash`. Waits for the fill and refreshes ctx.
         # isinstance guard: stage tests stub `pipeline` with MagicMock.
         if buy_decisions:
+            funding_started = time.monotonic()
             from src.execution.cash_sweep import CashSweeper
             sweeper = getattr(pipeline, "_sweeper", None)
             sweeper = sweeper() if callable(sweeper) else None
@@ -1063,6 +1067,15 @@ class ExecutionStage:
                     positions = ctx.positions
                     cash = ctx.cash
                     total_value = ctx.total_value
+            # price_map was read before the funding wait. After a slow fill
+            # (up to minutes) a limit priced off it may miss, so re-quote.
+            if time.monotonic() - funding_started > _FUNDING_WAIT_STALE_PRICE_S:
+                for d in buy_decisions:
+                    if d.symbol not in price_map:
+                        continue   # the BUY loop fetches a live quote anyway
+                    live_price = pipeline.broker.get_latest_price(d.symbol)
+                    if live_price and live_price > 0:
+                        price_map[d.symbol] = live_price
 
         available_cash = cash
         pending_entry_stops: list[dict] = []

@@ -520,7 +520,9 @@ def test_risk_manager_trade_line_shows_executable_vs_ta_rr():
 # ---------------------------------------------------------------------------
 
 from src.config import CashSweepConfig, CoreBetaConfig, RiskConfig  # noqa: E402
-from src.execution.cash_sweep import CashSweeper, settle_funding_sell  # noqa: E402
+from src.execution.cash_sweep import (  # noqa: E402
+    FUNDING_SELL_WAIT_S, CashSweeper, settle_funding_sell,
+)
 from src.execution.core_beta import CoreBetaSleeve  # noqa: E402
 
 SGOV = Position(symbol="SGOV", qty=200, avg_entry=100.5, current_price=100.6,
@@ -568,7 +570,7 @@ def test_settle_funding_sell_counts_actual_fill():
     freed, pending = settle_funding_sell(p, order_id="o", symbol="SGOV", qty=50,
                                          est_price=100.6, limit_price=100.5, context="t")
     assert freed == pytest.approx(50 * 100.54) and pending == 0.0
-    p.broker.wait_for_order_terminal.assert_called_once_with("o", timeout_seconds=45.0)
+    p.broker.wait_for_order_terminal.assert_called_once_with("o", timeout_seconds=FUNDING_SELL_WAIT_S)
 
 
 def test_sweep_fund_buys_non_terminal_reports_pending_not_freed():
@@ -584,7 +586,7 @@ def test_sweep_fund_buys_non_terminal_reports_pending_not_freed():
     limit = p._submit_protected_sell.call_args.kwargs["limit_price"]
     assert freed == 0.0
     assert p.cash_sweeper.last_funding_pending == pytest.approx(qty * limit)
-    p.broker.wait_for_order_terminal.assert_called_once_with("sell-1", timeout_seconds=45.0)
+    p.broker.wait_for_order_terminal.assert_called_once_with("sell-1", timeout_seconds=FUNDING_SELL_WAIT_S)
     assert p._finalize_pending_protections.call_args.kwargs["wait"] is False
     assert ctx.cash == 1_000.0          # broker truth, no invented cash
 
@@ -621,7 +623,7 @@ def test_core_fund_buys_sells_only_the_remaining_shortfall_from_actual_fill():
     # need = 15,000 + 150 − 1,000 − 5,000 = 9,150 → ceil(9150/520) = 18 sh
     assert p._submit_protected_sell.call_args.kwargs["qty"] == 18
     assert freed == pytest.approx(18 * 519.0)
-    p.broker.wait_for_order_terminal.assert_called_once_with("s1", timeout_seconds=45.0)
+    p.broker.wait_for_order_terminal.assert_called_once_with("s1", timeout_seconds=FUNDING_SELL_WAIT_S)
 
 
 def test_execution_stage_hands_unconverged_sweep_proceeds_to_core_beta():

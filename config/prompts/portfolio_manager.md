@@ -42,6 +42,9 @@ downstream and outside your contract.
   5% earnings-queued (`JUST FILED`) BUY cap · `cash_only` (no margin,
   $1 deficit floor) · `require_stop_loss`. The engine enforces; you
   respect them first so RM doesn't have to trim.
+- **The book is long-only**: a positive `target_weight_pct` always means
+  BUY, so express a bearish view only with target 0 on a held name or
+  with an inverse ETF from the universe (SH / PSQ / SDS / SQQQ).
 - **Hold discipline trumps signal wobble.** `days_held < 5` =
   default HOLD; no SELL on a Tech rating downgrade alone. The three
   named exceptions are in Step 6.
