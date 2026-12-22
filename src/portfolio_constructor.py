@@ -269,6 +269,17 @@ class PortfolioConstructor:
                 "wash trade", target.symbol, current_pct, target_pct,
             )
             return None
+        # Long-only: a positive target can only become a BUY, so a new name
+        # Tech rates sell is a bearish view written as a long (PM "short" on
+        # DE, 2026-10-09). Held names keep their normal trim/close/hold path.
+        if (current_pct < self.cfg.new_position_floor_pct
+                and analysis is not None
+                and analysis.rating in ("sell", "strong_sell")):
+            logger.warning(
+                "Constructor: BUY %s dropped — Tech rates it %s and the book is "
+                "long-only (target %.1f%%)", target.symbol, analysis.rating, target_pct,
+            )
+            return None
         # Resolve entry price — prefer live market, fall back to TA's call,
         # last-resort reject.
         entry_price = 0.0

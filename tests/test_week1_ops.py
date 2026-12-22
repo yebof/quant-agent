@@ -13,10 +13,14 @@ from src.config import CashSweepConfig, CoreBetaConfig
 from src.evolution.quarterly_digest import build_quarterly_digest
 from src.execution.cash_sweep import CashSweeper
 from src.execution.core_beta import CoreBetaSleeve
-from src.models import PortfolioDecision, Position, ReasoningChain, TradeDecision
+from src.models import (
+    PortfolioDecision, Position, ReasoningChain, TargetPosition, TechAnalysisResult,
+    TechReasoningChain, TradeDecision,
+)
 from src.pipeline import TradingPipeline
 from src.pipeline_context import RunContext
 from src.pipeline_stages import ExecutionStage
+from src.portfolio_constructor import ConstructorConfig, PortfolioConstructor
 from src.trading_calendar import ET
 
 
@@ -477,3 +481,52 @@ def test_news_user_message_does_not_ask_to_copy_position_advice():
     header = next(l for l in msg.splitlines() if "Previous Macro Narrative" in l)
     assert "verbatim" in header
     assert "rewrite any that give an instruction or imply a holding" in header
+
+
+# ---------------------------------------------------------------------------
+# (7) long-only: no new BUY of a name Tech rates sell
+# ---------------------------------------------------------------------------
+
+def _construct(rating, *, held_pct=0.0, target_pct=5.0, adds_enabled=False):
+    # A sell carries its stop above entry; with price already above that stop
+    # and no target, neither the stop check nor "setup spent" catches the BUY.
+    bearish = rating in ("sell", "strong_sell")
+    analysis = TechAnalysisResult(
+        symbol="DE", rating=rating, conviction="high",
+        entry_price=90.0 if bearish else 100.0, stop_loss=95.0,
+        reference_target=None if bearish else 115.0, reasoning="r",
+        reasoning_chain=TechReasoningChain(trend="t", momentum="m", volatility="v",
+                                           volume="v", support_resistance="s"))
+    positions = [] if not held_pct else [Position(
+        symbol="DE", qty=held_pct * 10, avg_entry=100, current_price=100,
+        market_value=held_pct * 1_000, unrealized_pnl=0, sector="Industrials")]
+    return PortfolioConstructor(ConstructorConfig(adds_enabled=adds_enabled)).construct_orders(
+        targets=[TargetPosition(symbol="DE", target_weight_pct=target_pct,
+                                conviction="high", thesis="Open a flat short")],
+        positions=positions, analyses=[analysis], total_value=100_000,
+        price_map={"DE": 100.0})
+
+
+@pytest.mark.parametrize("rating", ["sell", "strong_sell"])
+def test_constructor_drops_new_buy_of_a_tech_sell_name(rating, caplog):
+    """2026-10-09: PM wrote 'Open a flat short' on DE as a +5% target."""
+    assert _construct(rating) == []
+    assert any("long-only" in r.getMessage() for r in caplog.records)
+
+
+@pytest.mark.parametrize("rating", ["buy", "neutral"])
+def test_constructor_still_opens_other_ratings(rating):
+    assert [d.action for d in _construct(rating)] == ["BUY"]
+
+
+def test_tech_sell_guard_leaves_held_names_alone():
+    assert [d.action for d in _construct("sell", held_pct=5.0, target_pct=2.0)] == ["SELL"]
+    assert [d.action for d in _construct("sell", held_pct=5.0, target_pct=0.0)] == ["SELL"]
+    assert [d.action for d in _construct("sell", held_pct=5.0, target_pct=8.0,
+                                         adds_enabled=True)] == ["BUY"]
+
+
+def test_pm_prompt_says_the_book_is_long_only():
+    text = " ".join((PROMPTS / "portfolio_manager.md").read_text().split())
+    assert "The book is long-only" in text
+    assert "a positive `target_weight_pct` always means BUY" in text
