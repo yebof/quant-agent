@@ -296,6 +296,11 @@ def _fmt_outlook_calibration(calib: dict) -> str:
     about its own track record. Empty samples = first N days (not enough
     data yet), emit a friendly note.
     """
+    if calib.get("spy_unavailable"):
+        return (
+            "(withheld tonight — SPY closes unavailable, so your calls cannot be "
+            "scored; do not infer a hit rate from the book's own returns)"
+        )
     samples = calib.get("samples") or []
     n = calib.get("n", 0)
     if not samples or n < 3:
@@ -306,6 +311,9 @@ def _fmt_outlook_calibration(calib: dict) -> str:
     def _pct(v):
         return f"{v:.0f}%" if isinstance(v, (int, float)) else "n/a"
     header = (
+        "Benchmark: SPY price return after each call (hit bands ±0.5% next "
+        "session, ±1.5% over 5 sessions). NAV is shown for information only — "
+        "the book is mostly T-bills and says nothing about market direction.\n"
         f"NEXT-DAY hit rate (NOISE — not a directional verdict): "
         f"{_pct(calib.get('overall_hit_rate_pct'))} over {n} sessions. "
         f"By bias — bullish: {_pct(calib.get('bullish_hit_rate_pct'))}, "
@@ -320,13 +328,21 @@ def _fmt_outlook_calibration(calib: dict) -> str:
         f"A low next-day but decent 5-session trend rate = direction is right, "
         f"daily timing is noise — keep participating, don't default neutral."
     )
+    def _extra(s):
+        bits = ""
+        if isinstance(s.get("fwd5_return_pct"), (int, float)):
+            bits += f", 5 sessions {s['fwd5_return_pct']:+.2f}%"
+        if isinstance(s.get("nav_return_pct"), (int, float)):
+            bits += f" (NAV {s['nav_return_pct']:+.2f}%, info only)"
+        return bits
     tail_rows = samples[:6]
     row_lines = []
     for s in tail_rows:
         mark = "✓" if s["matched"] else "✗"
         row_lines.append(
             f"  {mark} {s['date']}: predicted {s['predicted_bias']} "
-            f"({s['predicted_conviction']}) → actual {s['actual_return_pct']:+.2f}%"
+            f"({s['predicted_conviction']}) → SPY next session "
+            f"{s['actual_return_pct']:+.2f}%{_extra(s)}"
         )
     return header + "\nRecent pairs (newest first):\n" + "\n".join(row_lines)
 

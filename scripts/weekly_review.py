@@ -145,11 +145,27 @@ def report_performance(conn: sqlite3.Connection, cutoff: date) -> None:
     ))
 
 
+def _spy_closes(start: date) -> list[tuple[date, float]]:
+    """Raw SPY closes from `start` through the last completed session; []
+    when Yahoo is unavailable (the scorecard is then withheld)."""
+    try:
+        root = str(Path(__file__).resolve().parent.parent)
+        if root not in sys.path:
+            sys.path.insert(0, root)
+        from src.data.market import MarketDataProvider
+        now = datetime.now(ET)
+        end = now.date() if now.hour >= 16 else now.date() - timedelta(days=1)
+        return MarketDataProvider().get_unadjusted_closes("SPY", start, end)
+    except Exception as exc:  # noqa: BLE001 — a report never fails on data
+        print(f"SPY closes unavailable: {exc}", file=sys.stderr)
+        return []
+
+
 def report_outlook_calibration(conn: sqlite3.Connection, cutoff: date) -> None:
-    """Pair each evening's `tomorrow_bias` with the next trading day's
-    `daily_return_pct`. Replicates `_build_recent_outlook_calibration`
-    so the report matches what evening itself sees."""
-    _section("Evening outlook calibration (own bias vs actual next day)")
+    """Pair each evening's `tomorrow_bias` with SPY's next-session price
+    return. Replicates `_build_recent_outlook_calibration` so the report
+    matches what evening itself sees."""
+    _section("Evening outlook calibration (own bias vs SPY next session)")
 
     insights = conn.execute(
         "SELECT date, tomorrow_bias, tomorrow_conviction "
@@ -160,13 +176,13 @@ def report_outlook_calibration(conn: sqlite3.Connection, cutoff: date) -> None:
         print(_indent("(no insights in window)"))
         return
 
-    pnl_rows = conn.execute(
-        "SELECT date, daily_return_pct FROM daily_pnl WHERE date >= ? ORDER BY date",
-        (cutoff.isoformat(),),
-    ).fetchall()
-    pnl_by_date = {r["date"]: r["daily_return_pct"] for r in pnl_rows}
+    spy = _spy_closes(date.fromisoformat(insights[0]["date"]))
+    if len(spy) < 2:
+        print(_indent("(SPY closes unavailable — hit rates withheld)"))
+        return
+    spy_dates = [d for d, _ in spy]
 
-    NEUTRAL_BAND = 0.3
+    NEUTRAL_BAND = 0.5
 
     def _match(bias: str, actual: float) -> bool:
         if bias == "bullish":
@@ -178,14 +194,10 @@ def report_outlook_calibration(conn: sqlite3.Connection, cutoff: date) -> None:
     samples: list[dict] = []
     for ins in insights:
         pred = date.fromisoformat(ins["date"])
-        actual = None
-        for delta in (1, 2, 3, 4):
-            cand = (pred + timedelta(days=delta)).isoformat()
-            if cand in pnl_by_date:
-                actual = pnl_by_date[cand]
-                break
-        if actual is None:
+        if pred not in spy_dates or spy_dates.index(pred) + 1 >= len(spy):
             continue
+        i = spy_dates.index(pred)
+        actual = (spy[i + 1][1] / spy[i][1] - 1) * 100
         samples.append({
             "date": ins["date"],
             "bias": (ins["tomorrow_bias"] or "neutral").lower(),
@@ -216,7 +228,7 @@ def report_outlook_calibration(conn: sqlite3.Connection, cutoff: date) -> None:
         mark = "✓" if s["matched"] else "✗"
         print(_indent(
             f"{mark} {s['date']}: predicted {s['bias']} ({s['conv']}) "
-            f"→ actual {s['actual']:+.2f}%",
+            f"→ SPY {s['actual']:+.2f}%",
             n=4,
         ))
 

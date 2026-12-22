@@ -1274,11 +1274,22 @@ def test_main_exits_zero_on_terminal_status(monkeypatch):
 
 # === 2026-06-07 reflection P4c: trend (5-session) calibration metric ===
 
+def _set_spy_flat(pipeline, days, pct):
+    """SPY closes for `days`, each session after the first up `pct` percent."""
+    from datetime import date
+    pipeline.market = MagicMock()
+    pipeline.market.get_unadjusted_closes.return_value = [
+        (date.fromisoformat(d), 100.0 * (1 + pct / 100) ** i) for i, d in enumerate(days)
+    ]
+    pipeline.broker = MagicMock()
+    pipeline.db.get_daily_pnl.return_value = []
+
+
 def test_outlook_calibration_adds_5session_trend_metric():
     """next-day hit rate is NOISE in a trend; the new 5-session forward
     (trend) hit rate is the directional scorecard. Scenario: bullish calls
-    where every NEXT day is +0.2% (< 0.3 band → next-day MISS) but the
-    5-session cumulative is +1.0% (> 0.75 band → trend MATCH). The fix must
+    where every NEXT day is +0.4% (< 0.5 band → next-day MISS) but the
+    5-session return is +2.0% (> 1.5 band → trend MATCH). The fix must
     score next-day=0% but trend=100% so evening stops concluding 'too
     bullish → default neutral'."""
     pipeline = TradingPipeline.__new__(TradingPipeline)
@@ -1289,26 +1300,24 @@ def test_outlook_calibration_adds_5session_trend_metric():
         {"date": "2026-04-14", "tomorrow_bias": "bullish", "tomorrow_conviction": "high"},
         {"date": "2026-04-13", "tomorrow_bias": "bullish", "tomorrow_conviction": "high"},
     ])
-    # trading days, each +0.2% (flat-positive: next-day miss, 5d sum positive)
+    # trading days, each +0.4% (flat-positive: next-day miss, 5d positive)
     days = ["2026-04-14", "2026-04-15", "2026-04-16", "2026-04-17",
             "2026-04-20", "2026-04-21", "2026-04-22", "2026-04-23"]
-    pipeline.db.get_daily_pnl = MagicMock(return_value=[
-        {"date": d, "daily_return_pct": 0.2} for d in days
-    ])
+    _set_spy_flat(pipeline, ["2026-04-13", *days], 0.4)
 
     calib = pipeline._build_recent_outlook_calibration(lookback=10)
 
     assert calib["n"] == 3
-    # next-day: every +0.2 < 0.3 band → all miss
+    # next-day: every +0.4 < 0.5 band → all miss
     assert calib["bullish_hit_rate_pct"] == 0.0
-    # 5-session: cumulative 5×0.2 = 1.0 > 0.75 band → all match
+    # 5-session: compounded +2.02% > 1.5 band → all match
     assert calib["bullish_trend_hit_rate_pct"] == 100.0
     assert calib["overall_trend_hit_rate_pct"] == 100.0
     # samples carry both metrics
     s = calib["samples"][0]
     assert s["matched"] is False
     assert s["trend_matched"] is True
-    assert abs(s["fwd5_return_pct"] - 1.0) < 1e-9
+    assert s["fwd5_return_pct"] == 2.02
 
 
 def test_outlook_calibration_trend_none_when_no_forward_window():
@@ -1320,9 +1329,7 @@ def test_outlook_calibration_trend_none_when_no_forward_window():
         {"date": "2026-04-15", "tomorrow_bias": "bullish", "tomorrow_conviction": "high"},
     ])
     # only ONE forward day exists (next-day resolves; 5-session can't)
-    pipeline.db.get_daily_pnl = MagicMock(return_value=[
-        {"date": "2026-04-16", "daily_return_pct": 0.5},
-    ])
+    _set_spy_flat(pipeline, ["2026-04-15", "2026-04-16"], 0.6)
     calib = pipeline._build_recent_outlook_calibration(lookback=10)
     assert calib["n"] == 1
     assert calib["samples"][0]["trend_matched"] is None

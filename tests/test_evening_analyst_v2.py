@@ -192,7 +192,50 @@ def test_recent_buys_dedupes_multiple_buys_on_same_symbol():
 # _build_recent_outlook_calibration math
 # ---------------------------------------------------------------------------
 
-def test_outlook_calibration_matches_bullish_with_positive_day():
+def _set_spy(pipeline, start: str, returns: dict[str, float]):
+    """Wire pipeline.market so SPY closes start at 100 on `start` and then
+    move by returns[date] percent on each listed session."""
+    from datetime import date
+    closes = [(date.fromisoformat(start), 100.0)]
+    for d, r in sorted(returns.items()):
+        closes.append((date.fromisoformat(d), closes[-1][1] * (1 + r / 100)))
+    pipeline.market = MagicMock()
+    pipeline.market.get_unadjusted_closes.return_value = closes
+    pipeline.broker = MagicMock()
+    pipeline.db.get_daily_pnl.return_value = []
+
+
+def test_outlook_calibration_scores_spy_not_nav():
+    """2026-12-14: neutral call, SPY -1.27%, the ~84%-cash book -0.23%. The
+    old scorer graded the book and called it a hit."""
+    pipeline = TradingPipeline.__new__(TradingPipeline)
+    pipeline.db = MagicMock()
+    pipeline.db.get_recent_insights.return_value = [
+        {"date": "2026-12-14", "tomorrow_bias": "neutral", "tomorrow_conviction": "low"},
+        {"date": "2026-12-07", "tomorrow_bias": "bearish", "tomorrow_conviction": "low"},
+    ]
+    _set_spy(pipeline, "2026-12-07", {
+        "2026-12-08": -0.6, "2026-12-09": -0.7, "2026-12-10": -0.7,
+        "2026-12-11": -0.7, "2026-12-14": -0.6, "2026-12-15": -1.27,
+    })
+    pipeline.db.get_daily_pnl.return_value = [
+        {"date": "2026-12-15", "daily_return_pct": -0.23},
+        {"date": "2026-12-08", "daily_return_pct": -0.10},
+    ]
+    calib = pipeline._build_recent_outlook_calibration(lookback=10)
+    neutral, bearish = calib["samples"]
+    assert neutral["matched"] is False
+    assert neutral["actual_return_pct"] == -1.27
+    assert neutral["nav_return_pct"] == -0.23        # informational only
+    assert bearish["matched"] is True
+    # compounded 5-session SPY return, not a sum of NAV returns
+    assert bearish["fwd5_return_pct"] == pytest.approx(-3.26, abs=0.01)
+    assert bearish["trend_matched"] is True
+    assert calib["bearish_trend_hit_rate_pct"] == 100.0
+
+
+def test_outlook_calibration_withheld_without_spy():
+    """No SPY closes -> empty scorecard, never a silent fall back to NAV."""
     pipeline = TradingPipeline.__new__(TradingPipeline)
     pipeline.db = MagicMock()
     pipeline.db.get_recent_insights.return_value = [
@@ -201,6 +244,43 @@ def test_outlook_calibration_matches_bullish_with_positive_day():
     pipeline.db.get_daily_pnl.return_value = [
         {"date": "2026-04-15", "daily_return_pct": 1.2},
     ]
+    pipeline.market = MagicMock()
+    pipeline.market.get_unadjusted_closes.return_value = []
+    calib = pipeline._build_recent_outlook_calibration(lookback=10)
+    assert calib["n"] == 0 and calib["samples"] == []
+    from src.agents.evening_analyst import _fmt_outlook_calibration
+    assert "withheld" in _fmt_outlook_calibration(calib)
+    assert "insufficient history" not in _fmt_outlook_calibration(calib)
+    pipeline.market.get_unadjusted_closes.side_effect = RuntimeError("yahoo down")
+    assert pipeline._build_recent_outlook_calibration(lookback=10)["n"] == 0
+
+
+def test_outlook_calibration_ignores_todays_unfinished_session():
+    from datetime import datetime, timedelta
+    from src.trading_calendar import ET, et_today
+    today = et_today()
+    yday = today - timedelta(days=1)
+    pipeline = TradingPipeline.__new__(TradingPipeline)
+    pipeline.db = MagicMock()
+    pipeline.db.get_recent_insights.return_value = [
+        {"date": str(yday), "tomorrow_bias": "bullish", "tomorrow_conviction": "high"},
+    ]
+    _set_spy(pipeline, str(yday), {str(today): 1.0})
+    pipeline.broker.get_session_close.return_value = datetime.now(ET) + timedelta(hours=1)
+    assert pipeline._build_recent_outlook_calibration()["n"] == 0
+    pipeline.broker.get_session_close.return_value = datetime.now(ET) - timedelta(hours=1)
+    assert pipeline._build_recent_outlook_calibration()["n"] == 1
+
+
+def test_outlook_calibration_matches_bullish_with_positive_day():
+    pipeline = TradingPipeline.__new__(TradingPipeline)
+    pipeline.db = MagicMock()
+    pipeline.db.get_recent_insights.return_value = [
+        {"date": "2026-04-14", "tomorrow_bias": "bullish", "tomorrow_conviction": "high"},
+    ]
+    _set_spy(pipeline, "2026-04-14", {
+        "2026-04-15": 1.2,
+    })
     calib = pipeline._build_recent_outlook_calibration(lookback=10)
     assert calib["n"] == 1
     assert calib["samples"][0]["matched"] is True
@@ -214,10 +294,10 @@ def test_outlook_calibration_marks_wrong_bias_as_miss():
         {"date": "2026-04-14", "tomorrow_bias": "bullish", "tomorrow_conviction": "high"},
         {"date": "2026-04-15", "tomorrow_bias": "bearish", "tomorrow_conviction": "medium"},
     ]
-    pipeline.db.get_daily_pnl.return_value = [
-        {"date": "2026-04-15", "daily_return_pct": -2.0},  # bullish called, down -2% → miss
-        {"date": "2026-04-16", "daily_return_pct": +1.5},  # bearish called, up +1.5% → miss
-    ]
+    _set_spy(pipeline, "2026-04-14", {
+        "2026-04-15": -2.0,  # bullish called, down -2% → miss
+        "2026-04-16": 1.5,  # bearish called, up +1.5% → miss
+    })
     calib = pipeline._build_recent_outlook_calibration(lookback=10)
     assert calib["n"] == 2
     assert all(not s["matched"] for s in calib["samples"])
@@ -227,17 +307,17 @@ def test_outlook_calibration_marks_wrong_bias_as_miss():
 
 
 def test_outlook_calibration_neutral_band():
-    """neutral bias matches when actual is within ±0.3%."""
+    """neutral bias matches when actual is within ±0.5%."""
     pipeline = TradingPipeline.__new__(TradingPipeline)
     pipeline.db = MagicMock()
     pipeline.db.get_recent_insights.return_value = [
         {"date": "2026-04-14", "tomorrow_bias": "neutral", "tomorrow_conviction": "low"},
         {"date": "2026-04-15", "tomorrow_bias": "neutral", "tomorrow_conviction": "low"},
     ]
-    pipeline.db.get_daily_pnl.return_value = [
-        {"date": "2026-04-15", "daily_return_pct": 0.15},  # within band → hit
-        {"date": "2026-04-16", "daily_return_pct": 0.8},   # outside band → miss
-    ]
+    _set_spy(pipeline, "2026-04-14", {
+        "2026-04-15": 0.15,  # within band → hit
+        "2026-04-16": 0.8,   # outside band → miss
+    })
     calib = pipeline._build_recent_outlook_calibration(lookback=10)
     # 1 of 2 neutral calls matched
     assert calib["neutral_hit_rate_pct"] == 50.0
@@ -255,7 +335,7 @@ def test_outlook_calibration_empty_when_no_history():
 
 def test_outlook_calibration_bullish_below_neutral_band_is_a_miss():
     """Edge case: bullish bias on a day that returned +0.1% (positive but
-    inside the ±0.3% neutral band) must NOT count as matched — bullish
+    inside the ±0.5% neutral band) must NOT count as matched — bullish
     means clearly up, not "barely positive". Without this guard, the
     bullish hit-rate would be inflated by flat-day flukes."""
     pipeline = TradingPipeline.__new__(TradingPipeline)
@@ -263,9 +343,9 @@ def test_outlook_calibration_bullish_below_neutral_band_is_a_miss():
     pipeline.db.get_recent_insights.return_value = [
         {"date": "2026-04-14", "tomorrow_bias": "bullish", "tomorrow_conviction": "medium"},
     ]
-    pipeline.db.get_daily_pnl.return_value = [
-        {"date": "2026-04-15", "daily_return_pct": 0.1},  # inside ±0.3 band
-    ]
+    _set_spy(pipeline, "2026-04-14", {
+        "2026-04-15": 0.1,  # inside ±0.5 band
+    })
     calib = pipeline._build_recent_outlook_calibration(lookback=10)
     assert calib["n"] == 1
     assert calib["samples"][0]["matched"] is False
@@ -274,22 +354,21 @@ def test_outlook_calibration_bullish_below_neutral_band_is_a_miss():
 
 def test_outlook_calibration_pairs_friday_prediction_with_monday_actual():
     """Friday evening's tomorrow_bias predicts Monday's session (weekend
-    intervenes). Pairing logic must walk forward up to +4 days to find
-    the next daily_pnl row, not silently drop the sample."""
+    intervenes). Pairing logic must use the next SPY session (Monday),
+    not silently drop the sample."""
     pipeline = TradingPipeline.__new__(TradingPipeline)
     pipeline.db = MagicMock()
     pipeline.db.get_recent_insights.return_value = [
         # Friday evening
         {"date": "2026-04-17", "tomorrow_bias": "bullish", "tomorrow_conviction": "high"},
     ]
-    pipeline.db.get_daily_pnl.return_value = [
-        # No Saturday / Sunday rows — next trading day is Monday.
-        {"date": "2026-04-20", "daily_return_pct": 0.9},
-    ]
+    _set_spy(pipeline, "2026-04-17", {
+        "2026-04-20": 0.9,
+    })
     calib = pipeline._build_recent_outlook_calibration(lookback=10)
     assert calib["n"] == 1, (
-        "Friday prediction must pair with Monday actual via the +1..+4d "
-        "forward walk; got no samples"
+        "Friday prediction must pair with Monday's SPY session; "
+        "got no samples"
     )
     assert calib["samples"][0]["matched"] is True
 
@@ -309,7 +388,7 @@ def test_outlook_calibration_respects_lookback_limit():
         for day in range(1, 13)
     ]
     pipeline.db.get_recent_insights.return_value = insights
-    pipeline.db.get_daily_pnl.return_value = pnls
+    _set_spy(pipeline, "2026-04-01", {r["date"]: r["daily_return_pct"] for r in pnls})
     calib = pipeline._build_recent_outlook_calibration(lookback=5)
     assert calib["n"] == 5
     assert len(calib["samples"]) == 5
@@ -324,14 +403,12 @@ def test_outlook_calibration_stratifies_by_conviction():
         {"date": "2026-04-12", "tomorrow_bias": "bullish", "tomorrow_conviction": "low"},
         {"date": "2026-04-13", "tomorrow_bias": "bullish", "tomorrow_conviction": "low"},
     ]
-    pipeline.db.get_daily_pnl.return_value = [
-        # high-conviction bullish: one hit, one miss → 50%
-        {"date": "2026-04-11", "daily_return_pct": 1.0},  # hit
-        {"date": "2026-04-12", "daily_return_pct": -1.0},  # miss
-        # low-conviction bullish: both hit → 100%
-        {"date": "2026-04-13", "daily_return_pct": 1.0},   # hit
-        {"date": "2026-04-14", "daily_return_pct": 1.0},   # hit
-    ]
+    _set_spy(pipeline, "2026-04-10", {
+        "2026-04-11": 1.0,  # hit
+        "2026-04-12": -1.0,  # miss
+        "2026-04-13": 1.0,   # hit
+        "2026-04-14": 1.0,   # hit
+    })
     calib = pipeline._build_recent_outlook_calibration(lookback=10)
     assert calib["high_conviction_hit_rate_pct"] == 50.0
     assert calib["low_conviction_hit_rate_pct"] == 100.0
