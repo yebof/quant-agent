@@ -201,6 +201,8 @@ def main():
 
     # Reconstruct Pydantic inputs
     kwargs = _reconstruct_kwargs(payload["kwargs"])
+    # Which filings count as recent depends on the replayed day, not today.
+    kwargs.setdefault("session_date", args.date)
 
     # Monkeypatch system_prompt on the instance to point at the candidate.
     # Cleaner than subclassing — keeps all analyze()/build_user_message
