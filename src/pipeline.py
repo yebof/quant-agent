@@ -439,12 +439,20 @@ class TradingPipeline:
             return None
 
     def _run_session_bookends(self, ctx: RunContext, *, context: str) -> list[dict]:
-        """Core beta rebalance, THEN T-bill park (the sleeve gets first call on
-        idle cash). Every path that ends a decision cycle — orders executed,
-        PM proposed nothing, RM rejected — runs this; a quiet PM day is
-        exactly when the sleeve matters (review 2026-09-23)."""
-        orders = list(self._rebalance_core_beta(ctx, context=context))
+        """Turn a legacy sweep holding into cash, THEN core beta rebalance,
+        THEN park (the sleeve gets first call on idle cash, and only
+        broker-confirmed cash is spent). Every path that ends a decision
+        cycle — orders executed, PM proposed nothing, RM rejected — runs
+        this; a quiet PM day is exactly when the sleeve matters (review
+        2026-09-23)."""
+        orders: list[dict] = []
         sweeper = self._sweeper()
+        if sweeper is not None:
+            try:
+                orders.extend(sweeper.migrate_legacy(ctx))
+            except Exception as e:  # noqa: BLE001
+                logger.warning("cash sweep: legacy migration failed (non-fatal): %s", e)
+        orders.extend(self._rebalance_core_beta(ctx, context=context))
         if sweeper is not None:
             try:
                 sweep_order = sweeper.park_excess(ctx)
@@ -467,8 +475,7 @@ class TradingPipeline:
         close = self._session_close_or_none()
         if close is None or close.astimezone(ET).hour >= 16:
             return []
-        vehicles = {getattr(v, "symbol", None)
-                    for v in (self._sweeper(), self._core_beta()) if v is not None}
+        vehicles = self._vehicle_symbols()
         try:
             positions = [p for p in self.broker.get_positions()
                          if p.symbol not in vehicles]
@@ -492,6 +499,12 @@ class TradingPipeline:
             logger.info("core beta (%s): %d order(s) — %s", context, len(orders),
                         ", ".join(f"{o.get('action')} {o.get('symbol')}" for o in orders))
         return orders
+
+    def _vehicle_symbols(self) -> set[str]:
+        """Rule-managed tickers of the ENABLED helpers: the sweep vehicle, its
+        legacy holdings and the core beta ETF. Never an LLM position."""
+        return {s for h in (self._sweeper(), self._core_beta()) if h is not None
+                for s in h.symbols}
 
     def _sweeper(self):
         """The cash sweeper, or None when absent/disabled.
@@ -610,11 +623,9 @@ class TradingPipeline:
         # submit, mirroring how SELL proceeds are pre-credited below).
         sweeper = self._sweeper()
         if sweeper is not None:
-            positions, parked = sweeper.split_positions(positions)
-            if parked is not None and cash is not None:
-                mv = parked.market_value
-                if isinstance(mv, (int, float)) and math.isfinite(mv) and mv > 0:
-                    cash = cash + mv
+            if cash is not None:
+                cash = cash + sweeper.parked_value(positions)
+            positions, _parked = sweeper.split_positions(positions)
         # Core beta sleeve: same contract — hidden from exposure math (its
         # target falls by regime fraction × 1pp per pp of single names
         # deployed) and credited as FUNDABLE cash
@@ -961,10 +972,7 @@ class TradingPipeline:
 
         gaps: list[dict] = []
         longs_checked = 0
-        sweeper = self._sweeper()
-        sweep_symbol = sweeper.symbol if sweeper is not None else None
-        core = self._core_beta()
-        core_symbol = core.symbol if core is not None else None
+        vehicles = self._vehicle_symbols()
         for p in positions:
             symbol = getattr(p, "symbol", None)
             try:
@@ -975,14 +983,12 @@ class TradingPipeline:
             # hedges have their own handling. Skip symbols the drain already owns.
             if not symbol or qty <= 0 or symbol in pending_syms:
                 continue
-            # The cash-sweep vehicle is deliberately stopless (cash-equivalent;
-            # see src/execution/cash_sweep.py) — flagging it every session
-            # would train the operator to ignore the 🔴 banner.
-            if sweep_symbol is not None and symbol == sweep_symbol:
-                continue
-            # The core beta sleeve is rule-managed index beta: the regime
-            # gate + daily-loss breaker are its exits, not a per-position stop.
-            if core_symbol is not None and symbol == core_symbol:
+            # The cash-sweep vehicles are deliberately stopless (cash-equivalent;
+            # see src/execution/cash_sweep.py) — flagging them every session
+            # would train the operator to ignore the 🔴 banner. The core beta
+            # sleeve is rule-managed index beta: the regime gate + daily-loss
+            # breaker are its exits, not a per-position stop.
+            if symbol in vehicles:
                 continue
             longs_checked += 1
             try:
@@ -2512,16 +2518,11 @@ class TradingPipeline:
     # Sleeve vehicles are rule-managed; their exits are never "stop-outs" of
     # an LLM position. Defaults cover a sleeve that is disabled in config
     # today but still has historical orders at the broker.
-    _SLEEVE_DEFAULT_SYMBOLS = ("SPY", "SGOV")
+    _SLEEVE_DEFAULT_SYMBOLS = ("SPY", "SGOV", "BOXX")
     _BROKER_STOP_ORDER_TYPES = frozenset(("stop", "stop_limit", "trailing_stop"))
 
     def _sleeve_symbols(self) -> set[str]:
-        out = set(self._SLEEVE_DEFAULT_SYMBOLS)
-        for helper in (self._sweeper(), self._core_beta()):
-            sym = getattr(helper, "symbol", None) if helper is not None else None
-            if isinstance(sym, str) and sym:
-                out.add(sym)
-        return out
+        return set(self._SLEEVE_DEFAULT_SYMBOLS) | self._vehicle_symbols()
 
     def _sync_broker_stop_exits(self) -> int:
         """Record broker-triggered SELL fills that have no trades row.
@@ -3239,11 +3240,7 @@ class TradingPipeline:
         """
         orders: list[dict] = []
         pending_protections: list[dict] = []
-        sweeper = self._sweeper()
-        core = self._core_beta()
-        _skip_syms = {s for s in (
-            getattr(sweeper, "symbol", None), getattr(core, "symbol", None),
-        ) if s}
+        _skip_syms = self._vehicle_symbols()
         for p in positions:
             if p.symbol in _skip_syms:
                 continue   # rule-managed vehicles are never auto-trimmed
@@ -3614,14 +3611,11 @@ class TradingPipeline:
         # REDUCE = midday reviewer trim (discretionary partial exit — a SELL
         # decision the reviewer owns and should be graded on). TAKE_PROFIT
         # stays out because it's rule-based, not a reviewer decision.
-        # Belt (audit round 2): the vehicle also exits under EMERGENCY_SELL
+        # Belt (audit round 2): the vehicles also exit under EMERGENCY_SELL
         # when the breaker liquidates everything — filter by SYMBOL here,
         # mirroring _build_post_exit_reality, so parking churn never reaches
         # the grading loop under any action name.
-        sweeper = self._sweeper()
-        sweep_symbol = sweeper.symbol if sweeper is not None else None
-        core = self._core_beta()
-        core_symbol = core.symbol if core is not None else None
+        vehicles = self._vehicle_symbols()
         sell_actions = ("SELL", "EMERGENCY_SELL", "FORCE_DELEVER", "REDUCE")
         out: list[dict] = []
         for row in all_rows:
@@ -3636,10 +3630,8 @@ class TradingPipeline:
             if sell_date < cutoff:
                 continue
             sym = row.get("symbol")
-            if sweep_symbol is not None and sym == sweep_symbol:
-                continue   # parking churn is not a graded decision
-            if core_symbol is not None and sym == core_symbol:
-                continue   # rule-managed beta is not a graded decision
+            if sym in vehicles:
+                continue   # rule-managed: not a graded decision
             sell_price = float(row.get("fill_price") or row.get("price") or 0) or 0.0
             if not sym or sell_price <= 0:
                 continue
@@ -5464,12 +5456,8 @@ class TradingPipeline:
         from datetime import timedelta
         held: set[str] = {s.upper() for s in current_position_symbols if s}
         # Rule-managed vehicles are hidden from the caller's position list
-        # but ARE held — never let the digest flag SPY/SGOV as a "miss".
-        for accessor in (self._sweeper, self._core_beta):
-            obj = accessor()
-            sym = getattr(obj, "symbol", None) if obj is not None else None
-            if isinstance(sym, str) and sym:
-                held.add(sym.upper())
+        # but ARE held — never let the digest flag them as a "miss".
+        held |= {s.upper() for s in self._vehicle_symbols()}
         try:
             rows = self.db.get_trades(limit=500, executed_only=True)
         except Exception as exc:
@@ -6832,10 +6820,10 @@ class TradingPipeline:
         # risk-wise they're opposite.
         #
         # Tier key (lower = sells earlier):
-        #  -1 → cash-sweep vehicle (parked T-bills ARE cash — always the
-        #       first thing to liquidate; selling anything else first would
-        #       realize market risk to cover a deficit that parked cash
-        #       can cover for free)
+        #  <0 → cash-sweep vehicles (parked cash — always the first thing to
+        #       liquidate, a legacy holding before the current one; selling
+        #       anything else first would realize market risk to cover a
+        #       deficit that parked cash can cover for free), then core beta
         #   0 → long (effective_mul > 0)
         #   1 → inverse-ETF hedge (effective_mul < 0)
         # Within each tier, classic biggest-loser-first ordering:
@@ -6844,12 +6832,12 @@ class TradingPipeline:
         #   - then symbol alphabetical (deterministic across runs)
         from src.risk.rules import _effective_multiplier
         sweeper = self._sweeper()
-        sweep_symbol = sweeper.symbol if sweeper is not None else None
+        sweep_symbols = sweeper.symbols if sweeper is not None else ()
         core = self._core_beta()
         core_symbol = core.symbol if core is not None else None
         def _tier(p):
-            if sweep_symbol is not None and p.symbol == sweep_symbol:
-                return -1
+            if p.symbol in sweep_symbols:   # legacy holdings come first
+                return -1 - len(sweep_symbols) + sweep_symbols.index(p.symbol)
             if core_symbol is not None and p.symbol == core_symbol:
                 return -0.5   # index beta goes before any alpha position
             return 0 if _effective_multiplier(p.symbol) > 0 else 1
@@ -6864,7 +6852,7 @@ class TradingPipeline:
         for p in targets:
             if projected_proceeds >= deficit:
                 break
-            is_sweep = sweep_symbol is not None and p.symbol == sweep_symbol
+            is_sweep = p.symbol in sweep_symbols
             is_core = core_symbol is not None and p.symbol == core_symbol
             if (is_sweep or is_core) and p.current_price and p.current_price > 0:
                 # audit round 2: only unpark what the deficit needs (plus a
@@ -7597,17 +7585,15 @@ class TradingPipeline:
             )
         sweeper = self._sweeper()
         if sweeper is not None:
-            review_positions, parked = sweeper.split_positions(review_positions)
+            parked_usd = sweeper.parked_value(review_positions)
+            review_positions, _parked = sweeper.split_positions(review_positions)
             # ...and the cash side of that same contract: stripping the
             # vehicle from the position list while showing RAW cash told the
             # reviewer the book was ~all-in with a few hundred dollars spare,
             # when most of the equity was parked and instantly available. Its
             # de-lever mandate and weight reasoning both key off this number
             # (2026-07-16 audit; DecisionStage already credits it for the PM).
-            if parked is not None:
-                mv = parked.market_value
-                if isinstance(mv, (int, float)) and math.isfinite(mv) and mv > 0:
-                    review_cash = review_cash + mv
+            review_cash = review_cash + parked_usd
 
         if review_positions:
             # Sweep any straggler fills before building the reviewer prompt.
@@ -8268,15 +8254,15 @@ class TradingPipeline:
         # Today's P&L per position from the fill price for shares bought today.
         positions = self._net_out_todays_buys(positions)
 
-        # LLM view: hide the cash-sweep vehicle from evening's position
+        # LLM view: hide the cash-sweep vehicles from evening's position
         # narratives (facts / thesis-health / missed-ops held-set) — parked
-        # T-bills have no thesis to review. ctx keeps broker truth.
+        # cash has no thesis to review. ctx keeps broker truth.
         sweeper = self._sweeper()
         sweep_note = ""
         if sweeper is not None:
             try:
-                sweep_note = sweeper.note(positions)
-                sweep_note += self._rule_managed_fills_line(sweeper.symbol)
+                sweep_note = sweeper.note(
+                    positions, fills_line=self._rule_managed_fills_line)
             except Exception as e:  # noqa: BLE001 — a note never fails evening
                 logger.warning("evening: sweep note failed: %s", e)
             positions, _parked = sweeper.split_positions(positions)
@@ -8425,8 +8411,7 @@ class TradingPipeline:
         # decision — narrating it to the evening analyst would feed the
         # learning loops noise (review finding). Fetch extra rows so the
         # filter doesn't shrink the real-trade view.
-        _core_sym = core.symbol if core is not None else None
-        _sweep_sym = sweeper.symbol if sweeper is not None else None
+        vehicles = self._vehicle_symbols()
         today_trades = [
             self._actualize_trade_row(t)
             # by_fill_time: a GTC stop placed days ago that the broker filled
@@ -8438,7 +8423,7 @@ class TradingPipeline:
             if (t.get("action") or "") not in (
                 "SWEEP_BUY", "SWEEP_SELL", "CORE_BETA_BUY", "CORE_BETA_SELL",
             )
-            and (t.get("symbol") or "") not in {s for s in (_core_sym, _sweep_sym) if s}
+            and (t.get("symbol") or "") not in vehicles
         ][:20]
         # Broker-triggered stop exits (audit 2026-12 #13/#14) and a
         # deterministic P&L reconciliation (#24) — both computed, no LLM.

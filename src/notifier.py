@@ -52,7 +52,7 @@ _DB_PATH = Path(__file__).resolve().parent.parent / "data" / "quant_agent.db"
 # CashSweepConfig for the configured symbol. Cover the supported vehicles;
 # an unknown custom symbol degrades to today's behaviour (counted as a
 # position), which is visible rather than silent.
-_SWEEP_SYMBOLS = frozenset({"SGOV", "BIL"})
+_SWEEP_SYMBOLS = frozenset({"BOXX", "SGOV", "BIL"})
 
 
 class TelegramNotifier:
@@ -798,7 +798,7 @@ def _append_position_snapshot(lines: list[str], total_value: float | None) -> No
     # The cash-sweep vehicle is parked CASH, not deployed capital (that's its
     # whole contract: hidden from every LLM view, credited as cash by the risk
     # engine, first to liquidate in force_delever). Counting it here reported a
-    # ~99%-deployed book on a night the money was entirely in T-bills —
+    # ~99%-deployed book on a night the money was entirely parked —
     # inverting the operator's one nightly glance at exposure, and listing SGOV
     # among the P&L movers (2026-07-16 audit).
     parked = sum(r[4] for r in rows
@@ -812,7 +812,7 @@ def _append_position_snapshot(lines: list[str], total_value: float | None) -> No
     if cash_pct is not None:
         summary += f"  ({100 - cash_pct:.0f}% deployed / {cash_pct:.0f}% cash)"
     if parked > 0:
-        summary += f"  [+${parked:,.0f} parked in T-bills]"
+        summary += f"  [+${parked:,.0f} parked as cash]"
     lines.append(summary)
     if not rows:
         return

@@ -60,6 +60,8 @@ _ETF_SECTORS = {
     "GLD": "Broad", "TLT": "Broad", "IBIT": "Broad",
     "EFA": "Broad", "EEM": "Broad", "FXI": "Broad", "INDA": "Broad", "EWJ": "Broad",
     "XBI": "Healthcare", "URA": "Energy",
+    # Cash-sweep vehicles (T-bill / box-spread ETFs)
+    "SGOV": "Broad", "BOXX": "Broad",
 }
 
 # Default HTTP timeout for ALL Alpaca SDK calls (connect, read).

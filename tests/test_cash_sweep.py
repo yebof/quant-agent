@@ -53,7 +53,7 @@ def test_split_positions_hides_vehicle():
     p = _sweep_pipeline()
     investable, parked = p.cash_sweeper.split_positions([SGOV, NVDA])
     assert [x.symbol for x in investable] == ["NVDA"]
-    assert parked is not None and parked.symbol == "SGOV"
+    assert [x.symbol for x in parked] == ["SGOV"]
     assert p.cash_sweeper.parked_value([SGOV, NVDA]) == SGOV.market_value
 
 
@@ -61,7 +61,7 @@ def test_split_positions_passthrough_when_disabled():
     p = _sweep_pipeline(enabled=False)
     investable, parked = p.cash_sweeper.split_positions([SGOV, NVDA])
     assert investable == [SGOV, NVDA]
-    assert parked is None
+    assert parked == []
     assert p._sweeper() is None
 
 
@@ -294,7 +294,7 @@ def test_park_excess_disabled_is_inert():
 def test_cash_sweep_config_defaults_disabled():
     cfg = CashSweepConfig()
     assert cfg.enabled is False
-    assert cfg.symbol == "SGOV"
+    assert cfg.symbol == "BOXX" and cfg.legacy_symbols == ["SGOV"]
 
 
 def test_cash_sweep_config_uppercases_symbol():

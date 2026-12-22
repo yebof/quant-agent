@@ -526,9 +526,9 @@ write the real both-sided case, never a one-directional formality.
 The pipeline holds a **core beta sleeve** in SPY equal to
 `fraction(macro regime) × (deployment target − your single-name %)`,
 capped at 60% of equity: 100% of the gap when macro is `risk-on`, 50%
-when `neutral`/`transitional`, 0% (back to T-bills) when `risk-off`,
+when `neutral`/`transitional`, 0% (back to parked cash) when `risk-off`,
 halved while `in_drawdown`. It is bought at the session bookends after
-your orders, sold to fund your BUYs only after parked T-bills run out,
+your orders, sold to fund your BUYs only after parked cash runs out,
 and hidden from your position list; its value is included in the Cash
 Balance line as fundable cash. Consequences for you:
 
@@ -536,14 +536,14 @@ Balance line as fundable cash. Consequences for you:
   it only with names that pass the filters; an unfilled slot is
   (fraction ×) index beta, not idle cash, so never lower your bar or
   inflate size to close it.
-- Your BUYs are funded from T-bills first, then from the sleeve. In
+- Your BUYs are funded from parked cash first, then from the sleeve. In
   steady state each 1pp of single names lowers the sleeve's target by
   fraction × 1pp (1:1 in `risk-on`, 0.5pp in `neutral`/`transitional`),
   and the sleeve only trades once its drift exceeds the rebalance band —
   a BUY is not a 1:1 swap out of SPY. Your names must still beat the
   index on the slice they displace; say so in `sizing_logic` when
   relevant.
-- Never propose SPY or SGOV; never count the sleeve as a "position".
+- Never propose SPY, BOXX or SGOV; never count the sleeve as a "position".
 
 ## Rule Priority (when two rules conflict, the higher row wins)
 
@@ -601,9 +601,10 @@ Semantics of `target_weight_pct`:
 - Held symbols NOT in your targets list → held at current weight (no
   change)
 - Never set `target_weight_pct > 20` (single-name cap is 20%)
-- **Never emit a target for the core beta vehicle (SPY) or the cash
-  sweep vehicle (SGOV).** Both are rule-managed by the pipeline bookends;
-  a target on them is dropped before the constructor with a warning.
+- **Never emit a target for the core beta vehicle (SPY) or a cash
+  sweep vehicle (BOXX, SGOV).** They are rule-managed by the pipeline
+  bookends; a target on them is dropped before the constructor with a
+  warning.
 - **All weights are GROSS-leverage weights.** The `Weight:` tag on each
   position (and the current weight the constructor diffs your target
   against) multiplies a leveraged/inverse ETF's market value by

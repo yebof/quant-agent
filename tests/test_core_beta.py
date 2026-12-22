@@ -570,13 +570,13 @@ def test_notifier_labels_rule_managed_orders():
 def test_empty_note_states_fraction_funding_not_one_to_one():
     """Audit 2026-12 #36: the empty-sleeve note claimed the sleeve "shrinks
     1:1" (true only in risk-on) and ignored that BUYs are funded from
-    T-bills first. It must describe fraction × 1pp per pp of single names."""
+    parked cash first. It must describe fraction × 1pp per pp of single names."""
     p = _pipeline()
     note = p.core_beta_sleeve.note([NVDA], 100_000.0)
     assert "empty" in note
     assert "1:1" not in note
     assert "fraction × 1pp" in note
-    assert "T-bills before the sleeve" in note
+    assert "parked cash before the sleeve" in note
     assert "transitional 0.5" in note and "risk-on 1" in note
 
 
@@ -588,7 +588,7 @@ def test_pm_prompt_core_beta_funding_is_accurate():
     section = section.split("\n## ", 1)[0]
     assert "displaces SPY 1:1" not in section
     assert "sold FIRST (before T-bills" not in section
-    assert "funded from T-bills first, then from the sleeve" in section
+    assert "funded from parked cash first, then from the sleeve" in section
     assert "fraction × 1pp" in section
     # Review: the cash-ceiling bullet must not claim the sleeve holds the
     # whole gap in every regime.
