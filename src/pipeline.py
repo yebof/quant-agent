@@ -5762,8 +5762,10 @@ class TradingPipeline:
                 return None
             return round((current_equity - start_value) / start_value * 100, 2)
 
-        # rows are ordered newest-first (DESC); rows[N] = N trading days ago.
-        # rows[0] is today, so "5 trading days ago" is rows[5], not rows[4].
+        # rows are newest-first. Every caller runs before the evening writes
+        # today's row and passes `last_equity` (the PRIOR close), so rows[0] is
+        # the same session as `current_equity` and rows[5] is exactly five
+        # sessions earlier. Shifting to rows[4] would make this a 4-day return.
         rolling_5d = _pct_change(5)
         rolling_20d = _pct_change(20)
 

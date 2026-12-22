@@ -428,3 +428,19 @@ def test_meta_run_uses_the_calendar_quarter(monkeypatch, tmp_path):
         p.run_quarterly_meta_reflection(
             force=True, period_end=Q4_END, evolution_root=str(tmp_path))
     assert seen["lookback_days"] is None
+
+
+# ---------------------------------------------------------------------------
+# (5) trailing returns: rows[0] and the last_equity argument are one session
+# ---------------------------------------------------------------------------
+
+def test_recent_performance_spans_exactly_five_and_twenty_sessions():
+    """Callers pass last_equity (prior close) before today's row exists."""
+    p = TradingPipeline.__new__(TradingPipeline)
+    p.db = MagicMock()
+    # rows[0] = prior session; each session back is 1,000 lower
+    p.db.get_daily_pnl.return_value = [
+        {"date": f"d-{i}", "total_value": 100_000.0 - 1_000.0 * i} for i in range(25)]
+    perf = p._compute_recent_performance(100_000.0)
+    assert perf["rolling_5d_pct"] == round(5_000 / 95_000 * 100, 2)
+    assert perf["rolling_20d_pct"] == round(20_000 / 80_000 * 100, 2)
