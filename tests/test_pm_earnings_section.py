@@ -131,7 +131,7 @@ def test_other_filings_are_one_line():
         assert len(lines) == 1, sym
     old0 = next(l for l in sec.splitlines() if l.startswith("- OLD0 — "))
     assert "10-Q (2026-09-01): neutral (low)" in old0
-    assert "data: TRUNCATED" in old0
+    assert "data: UNREAD" in old0
     assert "UNSOURCED" not in old0       # unsourced revenue is omitted
     assert "Rev " not in old0
     clean = next(l for l in sec.splitlines() if l.startswith("- CLEAN — "))
@@ -222,3 +222,43 @@ def test_full_block_fields_are_capped():
         len("- Strategic risks: ") + 2 * (EARNINGS_FULL_ITEM_CAP + 2))
     assert len(lines["- Filing guidance"]) < 700
     assert len(out) < 4600, len(out)   # uncapped: ~12k
+
+
+def _flag(rev="$10.0B", eps="$1.10", gm="45%", om="20%", dq="Risk factors section was truncated."):
+    from src.agents.portfolio_manager import _earnings_read_state
+    return _earnings_read_state({
+        "revenue": {"total": rev},
+        "profitability": {"eps": eps, "gross_margin": gm, "operating_margin": om},
+        "data_quality": dq,
+    })
+
+
+def test_read_state_comes_from_the_fields_not_the_caveat_text():
+    """Every filing's data_quality mentions truncation (sections are capped by
+    design), so matching that word flagged 119 of 119 filings the same."""
+    no = "[UNSOURCED:truncated]"
+    assert _flag() == "OK"
+    assert _flag(rev=no, eps=no) == "UNREAD"
+    assert _flag(rev=no) == "PARTIAL"
+    assert _flag(eps="[UNSOURCED:not_in_filing] EPS is not in the excerpt") == "PARTIAL"
+    assert _flag(gm=no, om=no) == "PARTIAL"
+    # Banks report no gross margin; one missing margin is not a gap.
+    assert _flag(gm="[UNSOURCED:not_in_filing]") == "OK"
+    # A sourced figure that mentions an unsourced detail is sourced.
+    assert _flag(rev="$949M; Q4 standalone is [UNSOURCED:truncated]") == "OK"
+    # The analyst's own verdict stands.
+    assert _flag(dq="PM should treat this as effectively unread.") == "UNREAD"
+
+
+def test_read_state_handles_absent_fields():
+    from src.agents.portfolio_manager import _earnings_read_state
+    assert _earnings_read_state({}) == "UNREAD"
+    assert _earnings_read_state({"revenue": None, "profitability": None}) == "UNREAD"
+
+
+def test_pm_prompt_names_the_same_flags():
+    from src.agents.portfolio_manager import PROMPT_PATH
+    text = PROMPT_PATH.read_text()
+    assert "TRUNCATED" not in text and "filing truncated" not in text
+    for flag in ("`OK`", "`PARTIAL`", "`UNREAD`"):
+        assert flag in text
