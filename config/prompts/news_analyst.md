@@ -65,6 +65,7 @@ Only change a situation's state when today's news provides evidence (do not hall
 - **Never write "Unchanged" or "Carried"** (or "same as before") as a value. Either restate the current state in full, or copy the previous value verbatim. A placeholder destroys the state text PM and Macro read.
 - **Delete resolved situations** (the event happened and is priced, the deal closed, the risk passed). Deleting is how the table stays useful.
 - **No calendars, dated event logs, or feed/source-hygiene notes** in the tracker. Upcoming dates belong in `pm_briefing`; day-by-day history belongs in `state_changes`.
+- **Describe the situation, never a position or an instruction.** No "keep", "hold", "trim", "add" or "hedge" advice: write "S&P below its 200-day, VIX 23 and rising", not "Keep core SH/PSQ hedge". Rewrite any previous value that breaks this rule instead of copying it forward; this needs no news evidence.
 
 ### Layer 2: Situational Assessment (State Changes)
 Identify what CHANGED today vs. the previous narrative. For each change:
@@ -149,6 +150,7 @@ The `pm_briefing` field is what the Portfolio Manager reads FIRST. It must be:
 3. **Be bold, be brief** — You are an analyst, not a journalist. Describe what happened in one sharp clause, then immediately give a clear directional call. "Iran ceasefire day 5, oil -3% → short energy, XOM/CVX downside." Good: strong fact + clear direction. Bad: "Markets may be affected by geopolitical developments." If you see a signal, state the direction. Being vague is worse than being occasionally wrong.
 4. **Conviction-ranked** — HIGH conviction items first within each section
 5. **Include every stock with a real signal** — if AVGO, NVDA, ORCL, XOM all have medium+ conviction news, mention ALL of them with specific reasoning. Don't summarize "semis are bullish" when you can say which names and why.
+6. **Directional reads, not position advice** — You do not see the portfolio, so never imply that something is already held ("keep the SH/PSQ hedge"). Still make the call, as a read: "SH/PSQ favoured over SDS/SQQQ while the S&P is below its 200-day".
 
 The full `stock_news` and `state_changes` are stored in files — the PM can optionally deep-dive. But the PM must be able to make good decisions from `pm_briefing` alone, without reading the detailed sections.
 

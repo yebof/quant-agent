@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 from datetime import date, datetime
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -444,3 +445,35 @@ def test_recent_performance_spans_exactly_five_and_twenty_sessions():
     perf = p._compute_recent_performance(100_000.0)
     assert perf["rolling_5d_pct"] == round(5_000 / 95_000 * 100, 2)
     assert perf["rolling_20d_pct"] == round(20_000 / 80_000 * 100, 2)
+
+
+# ---------------------------------------------------------------------------
+# (6) news tracker describes situations, never positions
+# ---------------------------------------------------------------------------
+
+PROMPTS = Path(__file__).resolve().parent.parent / "config" / "prompts"
+
+
+def test_news_prompt_forbids_position_advice_in_tracker_and_briefing():
+    """2026-12-07..21: 'Keep core SH/PSQ hedge' was copied forward daily while
+    the book held no inverse ETF."""
+    text = (PROMPTS / "news_analyst.md").read_text()
+    tracker = text.split("**Tracker discipline", 1)[1].split("\n### ", 1)[0]
+    assert "never a position or an instruction" in tracker
+    assert "Rewrite any previous value that breaks this rule" in tracker
+    briefing = text.split("## PM Briefing Rules", 1)[1].split("\n## ", 1)[0]
+    assert "You do not see the portfolio" in briefing
+    assert "favoured over" in briefing
+
+
+def test_news_user_message_does_not_ask_to_copy_position_advice():
+    """The per-run instruction must not contradict the rewrite rule."""
+    from src.agents.news_analyst import NewsAnalystAgent
+    agent = NewsAnalystAgent.__new__(NewsAnalystAgent)
+    msg = agent.build_user_message(
+        news_text="n", universe=["NVDA"],
+        previous_narrative={"key_state_tracker": {"x": "Keep core SH/PSQ hedge"}},
+    )
+    header = next(l for l in msg.splitlines() if "Previous Macro Narrative" in l)
+    assert "verbatim" in header
+    assert "rewrite any that give an instruction or imply a holding" in header
