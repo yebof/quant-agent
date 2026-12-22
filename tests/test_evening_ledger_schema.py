@@ -667,6 +667,49 @@ def test_rule_managed_fills_line(tmp_path):
     assert "sold 69 sh net" in p._rule_managed_fills_line("SGOV")
 
 
+def test_reviewer_sleeve_note_starts_at_todays_fill_price(tmp_path):
+    """The close reviewer reads the same sleeve note hours after a midday
+    sleeve buy: +$107.32 earned, not the broker's +$147.24."""
+    from src.config import CoreBetaConfig
+    from src.execution.core_beta import CoreBetaSleeve
+    db, p, positions = _dec21(tmp_path)
+    p.core_beta_sleeve = CoreBetaSleeve(pipeline=p)
+    p.config.core_beta = CoreBetaConfig(enabled=True)
+    p.config.cash_sweep = None
+    ma = Position(symbol="MA", qty=7, avg_entry=600, current_price=615,
+                  market_value=4305.0, unrealized_pnl=105.0,
+                  unrealized_intraday_pnl=5.0, sector="Financial Services")
+    p.broker.is_trading_day.return_value = True
+    p.broker.get_session_close.return_value = None
+    p.broker.get_account.return_value = {
+        "cash": 1_000.0, "portfolio_value": 105_870.0, "last_equity": 105_759.0}
+    p.broker.get_positions.return_value = [positions[0], ma]
+    p.risk_engine = MagicMock()
+    p.risk_engine.check_daily_loss.return_value = None
+    for name in ("macro", "macro_store", "position_reviewer"):
+        setattr(p, name, MagicMock())
+    p.macro_store.load_last_state.return_value = None
+    for name, value in (
+        ("_drain_pending_protection_restores", None),
+        ("_reconcile_orphan_pending_submits", None), ("_reconcile_stop_coverage", []),
+        ("_sync_broker_stop_exits", None), ("_reconcile_fills", None),
+        ("_force_delever", []), ("_cover_unintended_shorts", []),
+        ("_auto_take_profit", []), ("_handle_ex_dividends", []),
+        ("_run_news_update", None), ("_load_earnings_analyses", (None, [])),
+        ("_midday_execute_llm_actions", []), ("_rebalance_core_beta", []),
+        ("_build_position_facts", {}),
+    ):
+        setattr(p, name, MagicMock(return_value=value))
+    p.position_reviewer.review.side_effect = RuntimeError("stop here")
+    try:
+        p.run_position_review("close")
+    except RuntimeError:
+        pass
+    note = p.position_reviewer.review.call_args.kwargs["core_beta_note"]
+    assert "today's P&L $+107.3" in note
+    assert "Today the rules" not in note        # that line is evening-only
+
+
 def test_run_evening_tells_llm_what_the_rules_traded(tmp_path):
     """12-21: the prompt said 'No trades today.' while the sleeve had grown
     by half, and the evening raised a false data-discrepancy flag."""

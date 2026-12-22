@@ -2678,8 +2678,8 @@ class TradingPipeline:
 
     def _net_out_todays_buys(self, positions):
         """Copies of `positions` whose today's P&L starts at the fill price
-        for shares bought today. Evening's display only — ctx.positions keeps
-        broker truth. Best-effort: the input list on failure."""
+        for shares bought today. Display only (evening, and the reviewer's
+        sleeve note) — ctx.positions keeps broker truth. Best-effort: the input list on failure."""
         try:
             over, _ = self._todays_buy_overstatement()
             out = []
@@ -7455,7 +7455,9 @@ class TradingPipeline:
             review_positions, core_pos = core.split_positions(review_positions)
             if core_pos is not None:
                 review_cash = review_cash + core.core_value([core_pos])
-            core_beta_note = core.note(positions, total_value)
+            core_beta_note = core.note(
+                self._net_out_todays_buys(positions), total_value,
+            )
         sweeper = self._sweeper()
         if sweeper is not None:
             review_positions, parked = sweeper.split_positions(review_positions)
