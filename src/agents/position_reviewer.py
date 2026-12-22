@@ -448,12 +448,22 @@ class PositionReviewerAgent(BaseAgent):
         # 2026-07-16 audit found grades said 97% "correct" while 53% of
         # exits ran ≥5% higher within 20 days.
         reality = trade_grade_summary.get("post_exit_reality") if trade_grade_summary else None
-        if reality and reality.get("n"):
+        broker_stops = (reality or {}).get("broker_stops") or {}
+        if reality and (reality.get("n") or broker_stops.get("n")):
             worst_lines = "; ".join(
-                f"{w['symbol']} exited {w['date']} → {w['move_pct']:+.1f}% since"
+                f"{w['symbol']}{' (' + w['kind'] + ')' if w.get('kind') else ''} exited {w['date']} → {w['move_pct']:+.1f}% since"
                 for w in (reality.get("worst") or [])
             )
-            frac = reality["n_higher_5pct"] / reality["n"]
+            # Broker stops are not our sell decisions: they never tilt this.
+            frac = reality["n_higher_5pct"] / reality["n"] if reality["n"] else 0
+            broker_stop_line = ""
+            if broker_stops.get("n"):
+                broker_stop_line = (
+                    f"Broker stop fills (rule exits, not SELL decisions): "
+                    f"{broker_stops['n']}; ran ≥5% higher after exit: "
+                    f"{broker_stops['n_higher_5pct']}; avg move since exit: "
+                    f"{broker_stops['avg_move_pct']:+.1f}%\n"
+                )
             reality_note = ""
             if frac >= 0.5:
                 reality_note = (
@@ -466,6 +476,7 @@ class PositionReviewerAgent(BaseAgent):
                 f"Exits in window: {reality['n']}; ran ≥5% higher after exit: "
                 f"{reality['n_higher_5pct']}; avg move since exit: "
                 f"{reality['avg_move_pct']:+.1f}%\n"
+                f"{broker_stop_line}"
                 f"Biggest post-exit runs: {worst_lines}\n"
                 f"{reality_note}\n"
             ).rstrip() + "\n"

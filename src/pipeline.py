@@ -4161,10 +4161,15 @@ class TradingPipeline:
 
         For every realized exit in the window (SELL family + filled
         TRAIL_STOPs) at least `min_age_days` old, compare the exit price to
-        the live price. Returns None when there's nothing to audit.
+        the live price. Exits are dated by the broker fill (fill_at), not by
+        when a stop was placed. Protective stops with no trades row
+        (broker_stop_exits) are rule exits, so they get their own counts and
+        never enter the SELL statistics. Returns None when there's nothing
+        to audit.
 
         {"n": int, "n_higher_5pct": int, "avg_move_pct": float,
-         "worst": [{"symbol", "date", "move_pct"} × ≤3]}   # worst = ran most
+         "broker_stops": {"n", "n_higher_5pct", "avg_move_pct"},
+         "worst": [{"symbol", "date", "move_pct", "kind"} × ≤3]}   # worst = ran most
         """
         from datetime import datetime as _dt, timedelta, timezone
         try:
@@ -4175,33 +4180,51 @@ class TradingPipeline:
         now = _dt.now(timezone.utc)
         window_start = now - timedelta(days=lookback_days)
         age_cutoff = now - timedelta(days=min_age_days)
-        sweeper = self._sweeper()
-        sweep_symbol = sweeper.symbol if sweeper is not None else None
-        core = self._core_beta()
-        core_symbol = core.symbol if core is not None else None
+        since_utc, until_utc = (
+            d.strftime("%Y-%m-%d %H:%M:%S") for d in (window_start, now))
+        # A stop can rest for weeks: its placement row may be older than the
+        # rows above although it filled inside the window.
+        try:
+            trails = self.db.get_filled_trail_stops(since_utc, until_utc)
+            if isinstance(trails, list):
+                seen = {row.get("id") for row in rows}
+                rows = rows + [t for t in trails if t.get("id") not in seen]
+        except Exception as e:  # noqa: BLE001
+            logger.warning("post_exit_reality: trail-stop fetch failed: %s", e)
+        # Order ids already in trades are excluded by the query itself.
+        try:
+            stops = self.db.get_broker_stop_exits(since_utc=since_utc, until_utc=until_utc)
+            if isinstance(stops, list):
+                rows = rows + [
+                    {**b, "action": "BROKER_STOP", "fill_status": "filled",
+                     "fill_at": b.get("filled_at")}
+                    for b in stops
+                ]
+        except Exception as e:  # noqa: BLE001
+            logger.warning("post_exit_reality: broker stop fetch failed: %s", e)
+        sleeves = self._sleeve_symbols()
         exits: list[dict] = []
         for row in rows:
             action = (row.get("action") or "").upper()
             # Belt on top of the SWEEP_* action exclusion: an emergency
             # liquidation can exit the sweep vehicle under EMERGENCY_SELL —
             # a ~0% T-bill "move" is noise in a decision-quality audit.
-            if sweep_symbol is not None and (row.get("symbol") or "") == sweep_symbol:
+            # The core-beta symbol is rule-managed, not an LLM exit decision.
+            if (row.get("symbol") or "") in sleeves:
                 continue
-            if core_symbol is not None and (row.get("symbol") or "") == core_symbol:
-                continue   # rule-managed beta, not an LLM exit decision
             is_exit = (
                 action in self._EXIT_AUDIT_ACTIONS
                 or action.startswith("PARTIAL_SELL")
-                or (action == "TRAIL_STOP"
+                or (action in ("TRAIL_STOP", "BROKER_STOP")
                     and (row.get("fill_status") or "") == "filled")
             )
             if not is_exit:
                 continue
-            if action != "TRAIL_STOP" and (row.get("fill_status") or "") not in (
+            if action not in ("TRAIL_STOP", "BROKER_STOP") and (row.get("fill_status") or "") not in (
                 "filled", "submitted",
             ):
                 continue
-            ts = row.get("timestamp") or ""
+            ts = row.get("fill_at") or row.get("timestamp") or ""
             try:
                 dt = _dt.fromisoformat(ts.replace("Z", "+00:00")) if "T" in ts \
                     else _dt.strptime(ts, "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
@@ -4215,8 +4238,11 @@ class TradingPipeline:
             if not (isinstance(exit_px, (int, float)) and exit_px > 0):
                 continue
             exits.append({
-                "symbol": row.get("symbol"), "date": ts[:10],
+                "symbol": row.get("symbol"),
+                "date": dt.astimezone(ET).date().isoformat(),
                 "exit_px": float(exit_px),
+                "kind": {"TRAIL_STOP": "trailing stop",
+                         "BROKER_STOP": "broker stop, rule exit"}.get(action, "SELL"),
             })
         if not exits:
             return None
@@ -4235,16 +4261,25 @@ class TradingPipeline:
             if cur is None:
                 continue
             moves.append({
-                "symbol": e["symbol"], "date": e["date"],
+                "symbol": e["symbol"], "date": e["date"], "kind": e["kind"],
                 "move_pct": round((cur - e["exit_px"]) / e["exit_px"] * 100, 1),
             })
         if not moves:
             return None
         moves.sort(key=lambda m: -m["move_pct"])
+
+        def _stats(group: list[dict]) -> dict:
+            return {
+                "n": len(group),
+                "n_higher_5pct": sum(1 for m in group if m["move_pct"] >= 5.0),
+                "avg_move_pct": round(
+                    sum(m["move_pct"] for m in group) / len(group), 1) if group else 0.0,
+            }
+
+        is_rule = [m["kind"] == "broker stop, rule exit" for m in moves]
         return {
-            "n": len(moves),
-            "n_higher_5pct": sum(1 for m in moves if m["move_pct"] >= 5.0),
-            "avg_move_pct": round(sum(m["move_pct"] for m in moves) / len(moves), 1),
+            **_stats([m for m, rule in zip(moves, is_rule) if not rule]),
+            "broker_stops": _stats([m for m, rule in zip(moves, is_rule) if rule]),
             "worst": moves[:3],
         }
 
