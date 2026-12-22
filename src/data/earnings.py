@@ -60,7 +60,8 @@ ETFS = {"SPY", "QQQ", "IWM", "DIA", "XLF", "XLE", "XLV", "XLI", "XLP",
         "SH", "SDS", "PSQ", "SQQQ",
         # 2026-09-24 universe expansion: macro / international / thematic
         "GLD", "TLT", "IBIT", "EFA", "EEM", "FXI", "INDA", "EWJ", "XBI", "URA",
-        "SGOV"}
+        # cash-sweep vehicles
+        "SGOV", "BOXX"}
 
 
 # Financial-table numerics: `$1,234`, bare comma thousands `1,234,567`,

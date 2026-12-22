@@ -359,7 +359,7 @@ def _fmt_outlook_calibration(calib: dict) -> str:
     header = (
         "Benchmark: SPY price return after each call (hit bands ±0.5% next "
         "session, ±1.5% over 5 sessions). NAV is shown for information only — "
-        "the book is mostly T-bills and says nothing about market direction.\n"
+        "the book is mostly parked cash and says nothing about market direction.\n"
         f"NEXT-DAY hit rate (NOISE — not a directional verdict): "
         f"{_pct(calib.get('overall_hit_rate_pct'))} over {n} sessions. "
         f"By bias — bullish: {_pct(calib.get('bullish_hit_rate_pct'))}, "

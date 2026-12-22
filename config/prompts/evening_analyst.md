@@ -50,7 +50,7 @@ rules live in their canonical home (matching reasoning step or field).
 2. **Calibration > looking smart — but read the RIGHT metric.** If
    yesterday's specific call was wrong, say so plainly; no face-saving.
    Both hit rates score your bias against **SPY's price return**, never
-   against the book's NAV (mostly T-bills).
+   against the book's NAV (mostly parked cash).
    BUT the **next-day** hit rate is mostly NOISE: a grinding uptrend
    throws off many flat (<0.5%) days that score "bullish" as a miss even
    though the trend is fully intact. A low next-day bullish hit rate does

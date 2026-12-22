@@ -99,6 +99,11 @@ class CoreBetaSleeve:
         cfg = self._cfg
         return getattr(cfg, "symbol", None) if cfg is not None else None
 
+    @property
+    def symbols(self) -> tuple[str, ...]:
+        """Same accessor as CashSweeper.symbols."""
+        return (self.symbol,) if self.symbol else ()
+
     def split_positions(self, positions):
         """(investable_positions, core_position_or_None). Disabled → passthrough."""
         if not self.enabled() or not positions:
@@ -129,7 +134,7 @@ class CoreBetaSleeve:
         if core is None or mv <= 0:
             # Audit 2026-12 #36: the old text said the sleeve "shrinks 1:1 as
             # single names are bought" and mentioned risk-on only. BUYs are
-            # funded from T-bills first, and in steady state each pp of
+            # funded from parked cash first, and in steady state each pp of
             # single names lowers the sleeve target by fraction × 1pp.
             fractions = ", ".join(
                 f"{r} {v:g}" for r, v in (
@@ -142,7 +147,7 @@ class CoreBetaSleeve:
                 f"Core beta sleeve ({self.symbol}, rule-managed): currently empty. "
                 f"It fills fraction × the single-name deployment gap with index "
                 f"beta{frac_txt}; each 1pp of single names lowers its target by "
-                "fraction × 1pp, and your BUYs are funded from T-bills before "
+                "fraction × 1pp, and your BUYs are funded from parked cash before "
                 f"the sleeve — do NOT propose {self.symbol} yourself; its value "
                 "counts as fundable cash."
             )
@@ -273,12 +278,12 @@ class CoreBetaSleeve:
         from src.risk.rules import _gross_multiplier
         sweeper = getattr(self._pipeline, "_sweeper", None)
         sweeper = sweeper() if callable(sweeper) else None
-        sweep_symbol = getattr(sweeper, "symbol", None) if sweeper is not None else None
+        sweep_symbols = sweeper.symbols if sweeper is not None else ()
         investable, _ = self.split_positions(positions)
         total = 0.0
         for p in investable:
             sym = getattr(p, "symbol", None)
-            if sweep_symbol is not None and sym == sweep_symbol:
+            if sym in sweep_symbols:
                 continue
             qty = getattr(p, "qty", 0) or 0
             mv = getattr(p, "market_value", 0.0)

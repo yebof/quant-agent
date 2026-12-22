@@ -455,12 +455,8 @@ class DecisionStage:
         sweeper = getattr(pipeline, "_sweeper", None)
         sweeper = sweeper() if callable(sweeper) else None
         if isinstance(sweeper, CashSweeper):
-            positions, parked = sweeper.split_positions(positions)
-            if parked is not None:
-                import math as _math
-                mv = parked.market_value
-                if isinstance(mv, (int, float)) and _math.isfinite(mv) and mv > 0:
-                    cash = cash + mv
+            cash = cash + sweeper.parked_value(positions)
+            positions, _parked = sweeper.split_positions(positions)
         # Core beta sleeve: hidden as a position, credited as fundable cash,
         # described in one line so the PM knows the deployment gap it sees
         # is the SINGLE-NAME gap and that SPY is not its to trade.
@@ -572,9 +568,9 @@ class DecisionStage:
         for accessor in ("_sweeper", "_core_beta"):
             fn = getattr(pipeline, accessor, None)
             obj = fn() if callable(fn) else None
-            sym = getattr(obj, "symbol", None) if obj is not None else None
-            if isinstance(sym, str) and sym:
-                reserved.add(sym.upper())
+            syms = getattr(obj, "symbols", None) if obj is not None else None
+            if isinstance(syms, tuple):
+                reserved.update(s.upper() for s in syms)
         if reserved:
             kept = []
             for target in portfolio_decision.targets:

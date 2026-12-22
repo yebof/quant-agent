@@ -197,7 +197,7 @@ class RiskConfig(BaseModel):
 
 
 class CashSweepConfig(BaseModel):
-    """Idle-cash sweep into a T-bill ETF (default SGOV).
+    """Idle-cash sweep into a cash-like ETF (default BOXX).
 
     The sweep vehicle is treated as CASH-EQUIVALENT everywhere: excluded
     from every LLM-facing position view, excluded from risk-engine exposure
@@ -210,10 +210,17 @@ class CashSweepConfig(BaseModel):
     """Master switch. False = the sweeper is inert everywhere (no view
     filtering, no funding sells, no parking buys)."""
 
-    symbol: str = "SGOV"
-    """The parking vehicle. Must be a cash-like T-bill ETF (SGOV/BIL);
-    anything with real market beta breaks the cash-equivalence assumption
-    that justifies every exemption listed above."""
+    symbol: str = "BOXX"
+    """The parking vehicle. Must be cash-like (BOXX/SGOV/BIL); anything
+    with real market beta breaks the cash-equivalence assumption that
+    justifies every exemption listed above. BOXX accumulates in price;
+    SGOV/BIL pay monthly distributions that Alpaca paper rarely credits."""
+
+    legacy_symbols: list[str] = Field(default_factory=lambda: ["SGOV"])
+    """Former parking vehicles. Still treated as rule-managed cash
+    everywhere (hidden, fundable, stopless), sold first, and moved into
+    `symbol` at the session bookends. Keep a retired symbol listed: it also
+    keeps its history out of grading."""
 
     reserve_pct: float = Field(default=1.0, ge=0, le=20)
     """% of equity kept as raw cash (fees, slippage, partial fills).
@@ -230,6 +237,14 @@ class CashSweepConfig(BaseModel):
         if not v:
             raise ValueError("cash_sweep.symbol must be a non-empty ticker")
         return v
+
+    @field_validator("legacy_symbols")
+    @classmethod
+    def _legacy_normalised(cls, v: list[str], info) -> list[str]:
+        """Upper-case, de-duplicate, and drop the current vehicle — so a
+        rollback of `symbol` can never sell what it has just bought."""
+        syms = [(s or "").strip().upper() for s in v]
+        return [s for s in dict.fromkeys(syms) if s and s != info.data.get("symbol")]
 
 
 class CoreBetaConfig(BaseModel):
