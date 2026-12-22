@@ -5,6 +5,7 @@ import re
 import time
 import uuid
 from datetime import date
+from functools import partial
 from pathlib import Path
 from src.trading_calendar import ET, et_now, et_today, session_date_key
 
@@ -375,7 +376,10 @@ class TradingPipeline:
         # Wire the broker as yfinance's fallback so a yfinance outage doesn't
         # blackout the technical analyst. Alpaca's daily bars cover the same
         # universe we trade on, so fallback coverage is effectively 100%.
-        self.market.set_fallback_bars(self.broker.get_bars)
+        # Adjusted, because yfinance's bars are: raw ones would put a split or
+        # dividend step into the moving averages and ATR.
+        self.market.set_fallback_bars(partial(self.broker.get_bars, adjusted=True))
+        self.market.set_previous_session_fn(self.broker.previous_trading_day)
         self.db = Database(config.storage.db_path)
         self.db.initialize()
         # Deterministic Target → Orders translator. Phase 2 of the architecture:

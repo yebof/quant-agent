@@ -493,6 +493,20 @@ class AlpacaBroker:
         self._trading_day_cache[target_date] = result
         return result
 
+    def previous_trading_day(self, on_date: date | None = None) -> date | None:
+        """Last exchange session strictly before `on_date` (default today, ET);
+        None when the calendar could not be queried."""
+        from datetime import timedelta as _td
+        from src.util.time import et_today
+        target = on_date or et_today()
+        try:
+            # 10 days always contain a session (longest US closure since 1933: 4).
+            entries = self._get_calendar_with_retry(target - _td(days=10), target - _td(days=1))
+            return max((e.date for e in entries or []), default=None)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("previous_trading_day: calendar unavailable: %s", exc)
+            return None
+
     def is_last_trading_day_of_quarter(self, on_date: date | None = None) -> bool | None:
         """True when `on_date` (default today-ET) is the last OPEN session
         of the current quarter — respects holidays and early closes.
@@ -663,12 +677,18 @@ class AlpacaBroker:
                 break
         return out
 
-    def get_bars(self, symbol: str, lookback_days: int = 120) -> list:
+    def get_bars(self, symbol: str, lookback_days: int = 120,
+                 adjusted: bool = False) -> list:
         """Fetch daily OHLCV bars from Alpaca as a list[OHLCV].
 
         Used by MarketDataProvider as a fallback when yfinance returns empty.
         Same shape as MarketDataProvider.get_ohlcv so the caller is oblivious
         to which source answered. Returns [] on any error.
+
+        `adjusted=True` applies split and dividend adjustment, which is
+        yfinance's basis: required wherever the bars stand in for yfinance's.
+        The default stays raw because the other callers compare closes with
+        fill prices.
         """
         from datetime import timedelta as _td
         from src.models import OHLCV
@@ -680,6 +700,7 @@ class AlpacaBroker:
                 self._data_client = StockHistoricalDataClient(self.api_key, self.secret_key)
                 _install_http_timeout(self._data_client)
 
+            from alpaca.data.enums import Adjustment
             from alpaca.data.requests import StockBarsRequest
             from alpaca.data.timeframe import TimeFrame
 
@@ -691,6 +712,7 @@ class AlpacaBroker:
                 timeframe=TimeFrame.Day,
                 start=start,
                 end=end,
+                adjustment=Adjustment.ALL if adjusted else None,
             )
             raw = self._data_client.get_stock_bars(req)
             # SDK returns a BarSet-like object with .data = {symbol: [Bar, ...]}

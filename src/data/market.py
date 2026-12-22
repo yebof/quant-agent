@@ -1,6 +1,7 @@
 import logging
+import time
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeout
-from datetime import timedelta
+from datetime import date, timedelta
 
 import pandas as pd
 import yfinance as yf
@@ -14,6 +15,11 @@ _VALUATION_TIMEOUT_S = 10  # per-symbol ceiling on yfinance .info hang
 _DOWNLOAD_TIMEOUT_S = 30   # per-call ceiling on yf.download() hang — same risk as .info,
                             # without this a network stall hangs the whole session window
                             # until the launchd outer kill (~20min) fires.
+# Freshness repair (2026-10-22: the previous session's bar was NaN for all 156
+# symbols, and the universe was analysed on closes two sessions old).
+_FRESH_WINDOW_ROWS = 20    # a dropped row this recent sits inside MA20 / ATR14 / RSI14
+_REPAIR_BUDGET_S = 120.0   # per process. A full-universe repair takes ~35s; this only
+                           # stops a hanging Alpaca from outliving the wrapper.
 
 # Keyed by the canonical sector name used everywhere else (yfinance + MacroSectorGuidance enum).
 SECTOR_ETFS = {
@@ -40,9 +46,51 @@ class MarketDataProvider:
         keeps TA alive when yfinance flakes.
         """
         self._fallback_bars = fallback_bars
+        self._previous_session_fn = None
+        self._previous_session: tuple | None = None   # (today, date | None)
+        self._repair_spent_s = 0.0
+        # Symbols whose last get_ohlcv lacks the newest completed session.
+        self.stale_symbols: set[str] = set()
 
     def set_fallback_bars(self, fn) -> None:
+        """`fn` must return split- AND dividend-adjusted bars: yfinance's are,
+        and callers cannot tell which source answered."""
         self._fallback_bars = fn
+
+    def set_previous_session_fn(self, fn) -> None:
+        """Optional `() -> date | None`: last trading day before today. Lets
+        get_ohlcv notice a newest row that is absent rather than NaN."""
+        self._previous_session_fn = fn
+
+    def _expected_newest(self, today):
+        """Last completed session, looked up once per day (None = unknown)."""
+        if self._previous_session is None or self._previous_session[0] != today:
+            value = None
+            if self._previous_session_fn is not None:
+                try:
+                    value = self._previous_session_fn()
+                except Exception as e:  # noqa: BLE001
+                    logger.warning("previous-session lookup failed: %s", e)
+            self._previous_session = (today, value if isinstance(value, date) else None)
+        return self._previous_session[1]
+
+    def _repair_recent_gap(self, symbol: str, lookback_days: int,
+                           bars: list, missing: set) -> list:
+        """Replace `bars` with the fallback series when it has a session that
+        yfinance lacks. The whole series is swapped, never spliced, so prices
+        and volumes stay on one basis. One attempt; otherwise the clean
+        yfinance bars stand."""
+        if self._repair_spent_s >= _REPAIR_BUDGET_S:
+            logger.warning("bar repair budget spent — %s keeps its gap", symbol)
+            return bars
+        started = time.monotonic()
+        alt = self._try_fallback(symbol, lookback_days, reason="yfinance recent bar missing")
+        self._repair_spent_s += time.monotonic() - started
+        # Shorter history would distort MA50; an older last bar is no repair.
+        if (len(alt) >= len(bars) and alt and alt[-1].date >= bars[-1].date
+                and missing & {b.date for b in alt}):
+            return alt
+        return bars
 
     def _try_fallback(self, symbol: str, lookback_days: int, reason: str) -> list:
         """Route through the Alpaca fallback source; [] when unavailable."""
@@ -159,6 +207,22 @@ class MarketDataProvider:
                     volume=int(row["Volume"]),
                 )
             )
+        if not bars:
+            return bars
+        clean_dates = {b.date for b in bars}
+        missing = {i.date() for i in df.index[-_FRESH_WINDOW_ROWS:]} - clean_dates
+        expected = self._expected_newest(end)
+        if expected is not None:
+            # A NaN row dated on a market holiday is not a missing session.
+            missing = {d for d in missing if d <= expected}
+            if expected > bars[-1].date:
+                missing.add(expected)
+        if missing:
+            bars = self._repair_recent_gap(symbol, lookback_days, bars, missing)
+        if missing and bars[-1].date < max(missing):
+            self.stale_symbols.add(symbol)
+        else:
+            self.stale_symbols.discard(symbol)
         return bars
 
     def get_upcoming_ex_dividend(self, symbol: str) -> dict:
