@@ -389,6 +389,47 @@ def _short_digest(text: str) -> str:
     return hashlib.sha1(text.encode("utf-8", errors="replace")).hexdigest()[:12]
 
 
+# A comma is only inserted between two JSON members that already sit on
+# separate lines; anything else that raises "Expecting ',' delimiter" (an
+# unescaped quote inside a string, a truncated tail) is left broken.
+_MAX_COMMA_REPAIRS = 5
+
+
+def _loads_lenient(text: str):
+    """json.loads that tolerates raw newlines/tabs inside strings
+    (strict=False) and a few commas dropped at a line break.
+
+    2026-12-15: one missing comma in the macro output made the whole document
+    unparseable; the fragment scan then returned the nested reasoning_chain,
+    validation failed and the PM traded without macro. Raises the original
+    JSONDecodeError when the damage is anything else.
+    """
+    try:
+        return json.loads(text, strict=False)
+    except json.JSONDecodeError as original:
+        err, fixed, repairs = original, text, 0
+        while True:
+            before = fixed[:err.pos].rstrip()
+            gap = fixed[len(before):err.pos]
+            if (
+                repairs >= _MAX_COMMA_REPAIRS
+                or not err.msg.startswith("Expecting ',' delimiter")
+                or "\n" not in gap
+                or not re.search(r'(?:["}\]\d]|true|false|null)$', before)
+                or fixed[err.pos:err.pos + 1] not in ('"', "{", "[")
+            ):
+                raise original
+            fixed = before + "," + fixed[len(before):]
+            repairs += 1
+            try:
+                parsed = json.loads(fixed, strict=False)
+            except json.JSONDecodeError as e:
+                err = e
+                continue
+            logger.warning("Agent JSON repaired: inserted %d missing comma(s)", repairs)
+            return parsed
+
+
 @dataclass
 class AgentResult:
     raw_text: str
@@ -464,7 +505,7 @@ class AgentResult:
     def parse_json(self) -> dict | list | None:
         text = self.raw_text.strip()
         try:
-            parsed = json.loads(text)
+            parsed = _loads_lenient(text)
             # Full-text parse wins outright if it's a dict/list; no candidate
             # search needed. This is the happy path — LLM returned clean JSON.
             return parsed
@@ -477,7 +518,7 @@ class AgentResult:
         # Fenced ```json blocks — highest trust.
         for match in re.finditer(r"```(?:json)?\s*\n(.*?)\n```", self.raw_text, re.DOTALL):
             try:
-                parsed = json.loads(match.group(1).strip())
+                parsed = _loads_lenient(match.group(1).strip())
             except json.JSONDecodeError:
                 continue
             candidates.append((self._shape_score(parsed), len(json.dumps(parsed)), idx, parsed))
