@@ -444,7 +444,30 @@ class TradingPipeline:
                     orders.append(sweep_order)
             except Exception as e:  # noqa: BLE001
                 logger.warning("cash sweep: park_excess failed (non-fatal): %s", e)
+        if context == "morning":
+            orders.extend(self._half_day_ex_dividends(ctx.run_id))
         return orders
+
+    def _half_day_ex_dividends(self, run_id: str) -> list[dict]:
+        """Ex-dividend stop shift for early-close days, run by the morning.
+
+        The shift normally runs at midday/close, but on a half day (13:00
+        close) both of those return early_close, so an ex-date on the next
+        session would go unadjusted. Runs at the END of the morning, on fresh
+        broker positions, so names bought today are covered too. No-op on
+        full days and when the close is unknown. Never fails the morning."""
+        close = self._session_close_or_none()
+        if close is None or close.astimezone(ET).hour >= 16:
+            return []
+        vehicles = {getattr(v, "symbol", None)
+                    for v in (self._sweeper(), self._core_beta()) if v is not None}
+        try:
+            positions = [p for p in self.broker.get_positions()
+                         if p.symbol not in vehicles]
+            return list(self._handle_ex_dividends(positions, run_id))
+        except Exception as e:  # noqa: BLE001
+            logger.warning("half-day ex-div adjustment failed (non-fatal): %s", e)
+            return []
 
     def _rebalance_core_beta(self, ctx: RunContext, *, context: str) -> list[dict]:
         """Bookend hook: move the core beta sleeve toward its regime target.
@@ -2954,7 +2977,8 @@ class TradingPipeline:
         On ex-div day, the stock's open drops by approximately the dividend
         per share — a mechanical move, not a thesis break. A tight stop set
         against normal price action can trigger for no real reason and kick
-        us out of a winner. This runs at midday the day BEFORE ex-div and
+        us out of a winner. This runs at midday the day BEFORE ex-div (at the
+        end of morning on half days, when midday/close are skipped) and
         lowers each relevant position's stop by the dividend amount so the
         mechanical gap doesn't touch it.
 
@@ -6862,7 +6886,11 @@ class TradingPipeline:
                     # dead-man probe doesn't read "research rows, no PM row"
                     # as a killed morning.
                     _dc.write_status("morning", "no_data")
-                    return {"status": "no_data", "orders": [], "run_id": run_id}
+                    return {
+                        "status": "no_data",
+                        "orders": self._half_day_ex_dividends(run_id),
+                        "run_id": run_id,
+                    }
 
                 # Phase 4 #1: decision stage — memory layers + PM + Constructor.
                 self._decision_stage(ctx)

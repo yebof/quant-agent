@@ -7,7 +7,9 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from src.config import CashSweepConfig, CoreBetaConfig
 from src.execution.cash_sweep import CashSweeper
+from src.execution.core_beta import CoreBetaSleeve
 from src.models import PortfolioDecision, Position, ReasoningChain, TradeDecision
 from src.pipeline import TradingPipeline
 from src.pipeline_context import RunContext
@@ -153,3 +155,96 @@ def test_intra_early_close_is_silent_but_midday_early_close_is_not():
     result = {"status": "early_close", "run_id": "intra_check-x"}
     assert format_session_result("intra_check", result, 1.0) is None
     assert format_session_result("midday", {**result, "orders": []}, 1.0) is not None
+
+
+# ---------------------------------------------------------------------------
+# (3) half days: morning owns the ex-dividend stop shift
+# ---------------------------------------------------------------------------
+
+def _pos(symbol, qty=10):
+    return Position(symbol=symbol, qty=qty, avg_entry=100, current_price=110,
+                    market_value=1_100, unrealized_pnl=100, sector="Unknown")
+
+
+def _bookend_pipeline(session_close):
+    p = TradingPipeline.__new__(TradingPipeline)
+    p.config = SimpleNamespace(
+        core_beta=CoreBetaConfig(enabled=True, symbol="SPY"),
+        cash_sweep=CashSweepConfig(enabled=True, symbol="SGOV", reserve_pct=1.0,
+                                   min_order_usd=500),
+    )
+    p.broker = MagicMock()
+    p.db = MagicMock()
+    p.cash_sweeper = CashSweeper(pipeline=p)
+    p.core_beta_sleeve = CoreBetaSleeve(pipeline=p)
+    p.cash_sweeper.park_excess = MagicMock(return_value=None)
+    p._rebalance_core_beta = MagicMock(return_value=[])
+    if isinstance(session_close, Exception):
+        p.broker.get_session_close.side_effect = session_close
+    else:
+        p.broker.get_session_close.return_value = session_close
+    p.broker.get_positions.return_value = [_pos("KO"), _pos("SPY"), _pos("SGOV")]
+    p._handle_ex_dividends = MagicMock(
+        return_value=[{"id": "t", "symbol": "KO", "action": "TRAIL_STOP"}])
+    return p
+
+
+def _bookend_ctx():
+    ctx = RunContext(run_id="run-x", session="morning")
+    ctx.positions = []          # stale: KO was bought by this very session
+    return ctx
+
+
+def test_half_day_morning_shifts_stops_for_next_session_ex_div():
+    p = _bookend_pipeline(HALF_DAY_CLOSE)
+    orders = p._run_session_bookends(_bookend_ctx(), context="morning")
+    (positions, run_id), _ = p._handle_ex_dividends.call_args
+    assert [x.symbol for x in positions] == ["KO"]      # fresh read, vehicles out
+    assert run_id == "run-x"
+    assert [o["action"] for o in orders] == ["TRAIL_STOP"]
+
+
+@pytest.mark.parametrize("session_close", [
+    datetime(2026, 12, 23, 16, 0, tzinfo=ET), None, RuntimeError("calendar 500"),
+])
+def test_full_or_unknown_day_leaves_ex_div_to_midday(session_close):
+    p = _bookend_pipeline(session_close)
+    assert p._run_session_bookends(_bookend_ctx(), context="morning") == []
+    p._handle_ex_dividends.assert_not_called()
+
+
+def test_midday_and_close_bookends_do_not_repeat_the_ex_div_pass():
+    p = _bookend_pipeline(HALF_DAY_CLOSE)
+    p._run_session_bookends(_bookend_ctx(), context="midday")
+    p._handle_ex_dividends.assert_not_called()
+
+
+@pytest.mark.parametrize("breaker", ["positions", "handler"])
+def test_half_day_ex_div_failure_never_fails_the_morning(breaker):
+    p = _bookend_pipeline(HALF_DAY_CLOSE)
+    if breaker == "positions":
+        p.broker.get_positions.side_effect = RuntimeError("alpaca 500")
+    else:
+        p._handle_ex_dividends.side_effect = RuntimeError("yfinance")
+    assert p._run_session_bookends(_bookend_ctx(), context="morning") == []
+
+
+def test_half_day_no_data_morning_still_shifts_stops(monkeypatch):
+    p = _bookend_pipeline(HALF_DAY_CLOSE)
+    p.broker.is_trading_day.return_value = True
+    p.broker.get_account.return_value = {
+        "cash": 1_000.0, "portfolio_value": 10_000.0, "last_equity": 10_000.0}
+    p.risk_engine = MagicMock()
+    p.risk_engine.check_daily_loss.return_value = None
+    p.morning_research_stage = MagicMock()
+    p.morning_research_stage.run.side_effect = (
+        lambda ctx: setattr(ctx, "analyses", []))
+    for m in ("_drain_pending_protection_restores", "_reconcile_orphan_pending_submits",
+              "_sync_broker_stop_exits", "_reconcile_fills"):
+        setattr(p, m, MagicMock())
+    p._reconcile_stop_coverage = MagicMock(return_value=[])
+    p._force_delever = MagicMock(return_value=[])
+    p._cover_unintended_shorts = MagicMock(return_value=[])
+    r = p.run_morning()
+    assert r["status"] == "no_data"
+    assert [o["action"] for o in r["orders"]] == ["TRAIL_STOP"]
