@@ -153,3 +153,97 @@ def test_reviewer_prompt_renders_post_exit_reality():
     assert "LLY" in msg and "+12.4%" in msg
     # ≥50% of exits ran → the hard-trigger escalation line must render
     assert "tape says your exits fire too early" in msg
+
+
+# ---------- post-exit reality: fill time + broker stop exits (2026-12-22) ----------
+
+def _real_db_pipeline(tmp_path):
+    from src.storage.db import Database
+    p = _mk_pipeline()
+    p.db = Database(str(tmp_path / "t.db"))
+    p.db.initialize()
+    p.broker.get_latest_price.return_value = 110.0
+    return p
+
+
+def _sql_ts(days_ago: int) -> str:
+    when = datetime.now(timezone.utc).replace(hour=16) - timedelta(days=days_ago)
+    return when.strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _ledger_exit(p, symbol, action, oid, placed_days_ago, filled_days_ago, price=100.0):
+    p.db.insert_trade(symbol, action, 5, price, "", "run-x",
+                      broker_order_id=oid, fill_status="submitted")
+    p.db.conn.execute("UPDATE trades SET timestamp = ? WHERE broker_order_id = ?",
+                      (_sql_ts(placed_days_ago), oid))
+    p.db.conn.commit()
+    p.db.update_trade_fill(oid, "filled", 5, price, fill_at=_sql_ts(filled_days_ago))
+
+
+def test_post_exit_reality_dates_exits_by_fill_time(tmp_path):
+    """XLP 2026-12: placed 12-04, filled 12-10, reported as exited 12-04."""
+    p = _real_db_pipeline(tmp_path)
+    _ledger_exit(p, "XLP", "TRAIL_STOP", "o1", placed_days_ago=10, filled_days_ago=4)
+    # placed long ago, filled inside the window
+    _ledger_exit(p, "GE", "TRAIL_STOP", "o2", placed_days_ago=40, filled_days_ago=5)
+    # placed inside the window, filled yesterday: too fresh to judge
+    _ledger_exit(p, "KO", "TRAIL_STOP", "o3", placed_days_ago=9, filled_days_ago=1)
+    # enough newer rows to push GE's placement row out of get_trades(limit=120)
+    for i in range(130):
+        p.db.insert_trade("SGOV", "SWEEP_BUY", 1, 100.0, "", "r", fill_status="filled")
+    r = p._build_post_exit_reality()
+    assert r["n"] == 2
+    assert {(w["symbol"], w["date"]) for w in r["worst"]} == {
+        ("XLP", _sql_ts(4)[:10]), ("GE", _sql_ts(5)[:10])}
+
+
+def test_post_exit_reality_adds_broker_stops_as_rule_exits(tmp_path):
+    p = _real_db_pipeline(tmp_path)
+    _ledger_exit(p, "LLY", "SELL", "o1", 5, 5, price=109.0)
+    for oid, sym, days in (("b1", "MA", 6), ("b2", "SPY", 6), ("b3", "SGOV", 6),
+                           ("b4", "GME", 30)):
+        assert p.db.insert_broker_stop_exit(
+            broker_order_id=oid, symbol=sym, qty=7, fill_price=100.0,
+            filled_at=_sql_ts(days), order_type="stop_limit")
+    # an order id that is in trades as well is one exit, not two
+    p.db.conn.execute(
+        "INSERT INTO broker_stop_exits (broker_order_id, symbol, qty, fill_price, filled_at) "
+        "VALUES ('o1', 'LLY', 5, 109.0, ?)", (_sql_ts(5),))
+    p.db.conn.commit()
+    r = p._build_post_exit_reality()
+    # the SELL statistics the tilt note reads stay free of broker stops
+    assert (r["n"], r["n_higher_5pct"], r["avg_move_pct"]) == (1, 0, 0.9)
+    assert r["broker_stops"] == {"n": 1, "n_higher_5pct": 1, "avg_move_pct": 10.0}
+    assert [(w["symbol"], w["kind"]) for w in r["worst"]] == [
+        ("MA", "broker stop, rule exit"), ("LLY", "SELL")]
+
+
+def test_post_exit_reality_with_only_broker_stops_renders_without_tilt(tmp_path):
+    from src.agents.position_reviewer import PositionReviewerAgent
+    from unittest.mock import patch
+    p = _real_db_pipeline(tmp_path)
+    p.db.insert_broker_stop_exit(
+        broker_order_id="b1", symbol="MA", qty=7, fill_price=100.0,
+        filled_at=_sql_ts(6), order_type="stop_limit")
+    r = p._build_post_exit_reality()
+    with patch("anthropic.Anthropic"):
+        msg = PositionReviewerAgent(api_key="t", model="claude-opus-4-6").build_user_message(
+            positions=[], macro_summary={}, cash_balance=0.0, total_value=1.0,
+            trade_grade_summary={"post_exit_reality": r})
+    assert "Broker stop fills (rule exits, not SELL decisions): 1" in msg
+    assert f"MA (broker stop, rule exit) exited {_sql_ts(6)[:10]}" in msg
+    assert "Over HALF" not in msg
+
+
+def test_post_exit_reality_symbol_cap_keeps_the_newest_exits(tmp_path):
+    """Broker stops are read after the trades rows; the quote cap must not
+    drop yesterday's stop in favour of a two-week-old SELL."""
+    p = _real_db_pipeline(tmp_path)
+    for i, sym in enumerate(("AAA", "BBB", "CCC")):
+        _ledger_exit(p, sym, "SELL", f"o{i}", 10, 10)
+    p.db.insert_broker_stop_exit(
+        broker_order_id="b1", symbol="MA", qty=7, fill_price=100.0,
+        filled_at=_sql_ts(4), order_type="stop_limit")
+    r = p._build_post_exit_reality(max_symbols=2)
+    assert r["broker_stops"]["n"] == 1
+    assert r["n"] == 1

@@ -17,15 +17,20 @@ v2 upgrade notes:
 """
 
 import logging
+from datetime import date
 from pathlib import Path
 
 from pydantic import ValidationError
 
 from src.agents.base import BaseAgent
+from src.agents.macro_analyst import render_vix_lines
+from src.data.macro import _busdays_between
 from src.models import (
     BuyGrade, EveningReport, MissedOpportunity, NewsIntelligenceReport,
     Position, SellGrade,
 )
+from src.trading_calendar import et_today
+from src.util.entry_reasoning import exit_condition_line, split_entry_reasoning
 
 logger = logging.getLogger(__name__)
 
@@ -56,10 +61,31 @@ def _fmt_news_for_evening(news_intel: NewsIntelligenceReport | None) -> str:
     )
 
 
-def _fmt_earnings_for_evening(earnings_analyses: list[dict]) -> str:
-    if not earnings_analyses:
-        return "No filings today."
+def _fmt_earnings_for_evening(
+    earnings_analyses: list[dict], relevant_symbols=(), session_date: str = "",
+) -> str:
+    """Filings of the last two trading days, then one dated line for the
+    latest older filing of each held / missed-opportunity symbol. The input
+    is every cached analysis (~110, months back), so anything else is left
+    out."""
+    today = date.fromisoformat(session_date) if session_date else et_today()
+
+    def _is_recent(ea: dict) -> bool:
+        try:
+            filed = date.fromisoformat(str(ea.get("filing_date")))
+        except ValueError:
+            return False
+        return _busdays_between(filed, today) <= 1
+
+    def _line(ea: dict) -> str:
+        impl = (ea.get("analysis") or {}).get("investment_implications") or {}
+        return (f"- {ea.get('symbol', '?')}: {ea.get('form_type') or '?'} filed "
+                f"{ea.get('filing_date') or 'date unknown'} — "
+                f"{impl.get('sentiment', '?')} ({impl.get('conviction', '?')})")
+
     lines = []
+    listed: set = set()
+    older: dict[str, dict] = {}
     for ea in earnings_analyses:
         sym = ea.get("symbol", "?")
         if ea.get("queued"):
@@ -67,13 +93,23 @@ def _fmt_earnings_for_evening(earnings_analyses: list[dict]) -> str:
                 f"- {sym}: JUST FILED {ea.get('form_type','?')} ({ea.get('filing_date','?')}) "
                 f"— analysis still running"
             )
+        elif _is_recent(ea):
+            impl = (ea.get("analysis") or {}).get("investment_implications") or {}
+            thesis = " ".join((impl.get("key_thesis") or "").split())[:120]
+            lines.append(f"{_line(ea)} — {thesis}")
+        else:
+            best = older.get(sym)
+            if best is None or str(ea.get("filing_date") or "") > str(best.get("filing_date") or ""):
+                older[sym] = ea
             continue
-        analysis = ea.get("analysis") or {}
-        impl = analysis.get("investment_implications") or {}
-        lines.append(
-            f"- {sym}: {impl.get('sentiment','?')} ({impl.get('conviction','?')}) — "
-            f"{impl.get('key_thesis','')[:120]}"
-        )
+        listed.add(sym)
+    if not lines:
+        lines.append("No filings today.")
+    background = [_line(older[s]) for s in sorted(set(relevant_symbols) - listed) if s in older]
+    if background:
+        lines.append("\nLatest older filing of held and missed-opportunity names "
+                     "(background, not new information):")
+        lines.extend(background)
     return "\n".join(lines)
 
 
@@ -98,6 +134,10 @@ def _fmt_thesis_health(context: dict) -> str:
         days = c.get("days_held")
         days_str = f"{days}d held" if days is not None else "n/a"
         entry_reason = (c.get("entry_reasoning") or "(no thesis captured)")[:220]
+        exit_line = ""
+        if c.get("entry_reasoning") and "entry_invalid_if" in c:
+            exit_line = "  " + exit_condition_line(
+                c["entry_invalid_if"], c.get("entry_date")) + "\n"
 
         tech = c.get("tech_trajectory") or []
         tech_str = " → ".join(tech) if tech else "no tech history in window"
@@ -181,6 +221,7 @@ def _fmt_thesis_health(context: dict) -> str:
         lines.append(
             f"### {sym} (entry ${entry_px:.2f} → ${cur_px:.2f} {pnl_str}, {days_str}, sector {c.get('sector') or '?'})\n"
             f"  Entry thesis: {entry_reason}\n"
+            f"{exit_line}"
             f"  Tech trajectory (newest → oldest): {tech_str}\n"
             f"  News (8w): {news_str}\n"
             f"  Earnings: {earnings_str}\n"
@@ -436,8 +477,6 @@ class EveningAnalystAgent(BaseAgent):
             for t in today_trades
         ) if today_trades else "No trades today."
 
-        vix = macro_summary.get("vix", {}) or {}
-
         # Recent SELL decisions to grade.
         if recent_sells:
             sells_lines = []
@@ -465,7 +504,8 @@ class EveningAnalystAgent(BaseAgent):
                 buy_price = b.get("buy_price", 0.0) or 0.0
                 curr = b.get("current_price", 0.0) or 0.0
                 pct = b.get("pct_move_since_buy", 0.0) or 0.0
-                reason = (b.get("reasoning") or "").strip()[:140]
+                # The thesis, not the exit condition stored in front of it.
+                reason = split_entry_reasoning(b.get("reasoning"))[1][:140]
                 # Python-injected SPY benchmark over the same window. Lets the
                 # LLM classify a "wrong" BUY as alpha-destruction vs systemic
                 # without us telling it which. Sign: market_relative =
@@ -523,6 +563,11 @@ class EveningAnalystAgent(BaseAgent):
         )
 
         missed_ops_section = _fmt_missed_opportunities(missed_ops_snapshots)
+        earnings_section = _fmt_earnings_for_evening(
+            earnings_analyses,
+            [p.symbol for p in positions] + [s.symbol for s in missed_ops_snapshots],
+            kwargs.get("session_date") or "",
+        )
         thesis_health_section = _fmt_thesis_health(thesis_health_context)
 
         return f"""## End-of-Day Review
@@ -541,7 +586,7 @@ class EveningAnalystAgent(BaseAgent):
 {positions_text}
 
 ### Macro
-- VIX: {vix.get('current', 'N/A')} (trend: {vix.get('trend', 'N/A')})
+{render_vix_lines(macro_summary)}
 
 ## Recent SELL decisions to grade (last 2 days)
 {sells_section}
@@ -558,8 +603,8 @@ class EveningAnalystAgent(BaseAgent):
 ## Today's News (use to explain the day's P&L and shape tomorrow's outlook)
 {_fmt_news_for_evening(news_intel)}
 
-## Today's Earnings Filings
-{_fmt_earnings_for_evening(earnings_analyses)}
+## Earnings Filings — last 2 trading days
+{earnings_section}
 
 ## Thesis Health Review — each held position over the last ~8 weeks
 {thesis_health_section}
@@ -596,6 +641,7 @@ upcoming events that bear on held theses. Respond as JSON matching
                 sweep_note: str = "",
                 pnl_reconciliation: str = "",
                 stop_exits: list[dict] | None = None,
+                session_date: str = "",
                 ) -> tuple[EveningReport | None, "AgentResult"]:
         result = self.run(
             positions=positions,
@@ -603,6 +649,7 @@ upcoming events that bear on held theses. Respond as JSON matching
             sweep_note=sweep_note,
             pnl_reconciliation=pnl_reconciliation,
             stop_exits=stop_exits or [],
+            session_date=session_date,
             macro_summary=macro_summary,
             total_value=total_value,
             daily_pnl=daily_pnl,

@@ -76,6 +76,7 @@ from src.pipeline_stages import (
 )
 from src.portfolio_constructor import ConstructorConfig, PortfolioConstructor
 from src.storage.db import Database
+from src.util.entry_reasoning import split_entry_reasoning
 from src.models import (
     NewsIntelligenceReport,
     PortfolioDecision,
@@ -2897,10 +2898,13 @@ class TradingPipeline:
                 logger.warning("position_history: tech history failed for %s: %s", sym, e)
                 tech_history = []
 
+            invalid_if, thesis = split_entry_reasoning(
+                entry.get("reasoning") if entry else None)
             out[sym] = {
                 "entry_date": entry_date_str,
                 "entry_price": entry.get("price") if entry else None,
-                "entry_reasoning": (entry.get("reasoning") or "")[:280] if entry else "",
+                "entry_reasoning": thesis[:280],
+                "entry_invalid_if": invalid_if,
                 "days_held": days_held,
                 "tech_history": tech_history,
             }
@@ -4193,10 +4197,15 @@ class TradingPipeline:
 
         For every realized exit in the window (SELL family + filled
         TRAIL_STOPs) at least `min_age_days` old, compare the exit price to
-        the live price. Returns None when there's nothing to audit.
+        the live price. Exits are dated by the broker fill (fill_at), not by
+        when a stop was placed. Protective stops with no trades row
+        (broker_stop_exits) are rule exits, so they get their own counts and
+        never enter the SELL statistics. Returns None when there's nothing
+        to audit.
 
         {"n": int, "n_higher_5pct": int, "avg_move_pct": float,
-         "worst": [{"symbol", "date", "move_pct"} × ≤3]}   # worst = ran most
+         "broker_stops": {"n", "n_higher_5pct", "avg_move_pct"},
+         "worst": [{"symbol", "date", "move_pct", "kind"} × ≤3]}   # worst = ran most
         """
         from datetime import datetime as _dt, timedelta, timezone
         try:
@@ -4207,33 +4216,51 @@ class TradingPipeline:
         now = _dt.now(timezone.utc)
         window_start = now - timedelta(days=lookback_days)
         age_cutoff = now - timedelta(days=min_age_days)
-        sweeper = self._sweeper()
-        sweep_symbol = sweeper.symbol if sweeper is not None else None
-        core = self._core_beta()
-        core_symbol = core.symbol if core is not None else None
+        since_utc, until_utc = (
+            d.strftime("%Y-%m-%d %H:%M:%S") for d in (window_start, now))
+        # A stop can rest for weeks: its placement row may be older than the
+        # rows above although it filled inside the window.
+        try:
+            trails = self.db.get_filled_trail_stops(since_utc, until_utc)
+            if isinstance(trails, list):
+                seen = {row.get("id") for row in rows}
+                rows = rows + [t for t in trails if t.get("id") not in seen]
+        except Exception as e:  # noqa: BLE001
+            logger.warning("post_exit_reality: trail-stop fetch failed: %s", e)
+        # Order ids already in trades are excluded by the query itself.
+        try:
+            stops = self.db.get_broker_stop_exits(since_utc=since_utc, until_utc=until_utc)
+            if isinstance(stops, list):
+                rows = rows + [
+                    {**b, "action": "BROKER_STOP", "fill_status": "filled",
+                     "fill_at": b.get("filled_at")}
+                    for b in stops
+                ]
+        except Exception as e:  # noqa: BLE001
+            logger.warning("post_exit_reality: broker stop fetch failed: %s", e)
+        sleeves = self._sleeve_symbols()
         exits: list[dict] = []
         for row in rows:
             action = (row.get("action") or "").upper()
             # Belt on top of the SWEEP_* action exclusion: an emergency
             # liquidation can exit the sweep vehicle under EMERGENCY_SELL —
             # a ~0% T-bill "move" is noise in a decision-quality audit.
-            if sweep_symbol is not None and (row.get("symbol") or "") == sweep_symbol:
+            # The core-beta symbol is rule-managed, not an LLM exit decision.
+            if (row.get("symbol") or "") in sleeves:
                 continue
-            if core_symbol is not None and (row.get("symbol") or "") == core_symbol:
-                continue   # rule-managed beta, not an LLM exit decision
             is_exit = (
                 action in self._EXIT_AUDIT_ACTIONS
                 or action.startswith("PARTIAL_SELL")
-                or (action == "TRAIL_STOP"
+                or (action in ("TRAIL_STOP", "BROKER_STOP")
                     and (row.get("fill_status") or "") == "filled")
             )
             if not is_exit:
                 continue
-            if action != "TRAIL_STOP" and (row.get("fill_status") or "") not in (
+            if action not in ("TRAIL_STOP", "BROKER_STOP") and (row.get("fill_status") or "") not in (
                 "filled", "submitted",
             ):
                 continue
-            ts = row.get("timestamp") or ""
+            ts = row.get("fill_at") or row.get("timestamp") or ""
             try:
                 dt = _dt.fromisoformat(ts.replace("Z", "+00:00")) if "T" in ts \
                     else _dt.strptime(ts, "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
@@ -4247,12 +4274,17 @@ class TradingPipeline:
             if not (isinstance(exit_px, (int, float)) and exit_px > 0):
                 continue
             exits.append({
-                "symbol": row.get("symbol"), "date": ts[:10],
+                "symbol": row.get("symbol"),
+                "date": dt.astimezone(ET).date().isoformat(),
                 "exit_px": float(exit_px),
+                "kind": {"TRAIL_STOP": "trailing stop",
+                         "BROKER_STOP": "broker stop, rule exit"}.get(action, "SELL"),
             })
         if not exits:
             return None
-        # Live prices — one broker call per distinct symbol, capped.
+        # Live prices — one broker call per distinct symbol, capped. The rows
+        # come from three queries, so order them: the newest exits keep a quote.
+        exits.sort(key=lambda e: e["date"], reverse=True)
         prices: dict[str, float] = {}
         for sym in list(dict.fromkeys(e["symbol"] for e in exits))[:max_symbols]:
             try:
@@ -4267,16 +4299,25 @@ class TradingPipeline:
             if cur is None:
                 continue
             moves.append({
-                "symbol": e["symbol"], "date": e["date"],
+                "symbol": e["symbol"], "date": e["date"], "kind": e["kind"],
                 "move_pct": round((cur - e["exit_px"]) / e["exit_px"] * 100, 1),
             })
         if not moves:
             return None
         moves.sort(key=lambda m: -m["move_pct"])
+
+        def _stats(group: list[dict]) -> dict:
+            return {
+                "n": len(group),
+                "n_higher_5pct": sum(1 for m in group if m["move_pct"] >= 5.0),
+                "avg_move_pct": round(
+                    sum(m["move_pct"] for m in group) / len(group), 1) if group else 0.0,
+            }
+
+        is_rule = [m["kind"] == "broker stop, rule exit" for m in moves]
         return {
-            "n": len(moves),
-            "n_higher_5pct": sum(1 for m in moves if m["move_pct"] >= 5.0),
-            "avg_move_pct": round(sum(m["move_pct"] for m in moves) / len(moves), 1),
+            **_stats([m for m, rule in zip(moves, is_rule) if not rule]),
+            "broker_stops": _stats([m for m, rule in zip(moves, is_rule) if rule]),
             "worst": moves[:3],
         }
 
@@ -4662,6 +4703,7 @@ class TradingPipeline:
             # Entry context
             entry_date: str | None = None
             entry_reasoning = ""
+            entry_invalid_if: str | None = None
             days_held: int | None = None
             try:
                 buy_row = self.db.get_symbol_last_buy(sym)
@@ -4677,7 +4719,8 @@ class TradingPipeline:
                         days_held = max(0, (et_today() - entry_d).days)
                     except (ValueError, TypeError):
                         days_held = None
-                entry_reasoning = (buy_row.get("reasoning") or "")[:300]
+                entry_invalid_if, thesis = split_entry_reasoning(buy_row.get("reasoning"))
+                entry_reasoning = thesis[:300]
 
             # P&L% (defensive — avg_entry could be zero for fresh positions)
             pnl_pct = None
@@ -4742,6 +4785,7 @@ class TradingPipeline:
                 "symbol": sym,
                 "entry_date": entry_date,
                 "entry_reasoning": entry_reasoning,
+                "entry_invalid_if": entry_invalid_if,
                 "days_held": days_held,
                 "entry_price": p.avg_entry,
                 "current_price": p.current_price,
@@ -7045,6 +7089,7 @@ class TradingPipeline:
 
             # days_held — from BUY timestamp; fall back to None.
             days_held = None
+            entry_date = None
             buy_ts = (buy or {}).get("timestamp")
             if buy_ts:
                 try:
@@ -7052,6 +7097,7 @@ class TradingPipeline:
                     from datetime import datetime as _dt
                     dt = _dt.fromisoformat(buy_ts.replace("Z", "+00:00")) if "T" in buy_ts \
                         else _dt.strptime(buy_ts, "%Y-%m-%d %H:%M:%S")
+                    entry_date = to_et(dt).date().isoformat()
                     days_held = (et_today() - to_et(dt).date()).days
                     days_held = max(0, days_held)
                 except Exception:
@@ -7110,6 +7156,10 @@ class TradingPipeline:
                 "target_breach_flag": target_breach_flag,
                 "atr_pct": atr_pct,
                 "stop_distance_atrs": stop_distance_atrs,
+                # Thesis text only, for holdings bought before today. The stop
+                # above stays the live broker stop, never this row's.
+                "entry_date": entry_date,
+                "entry_reasoning": (buy or {}).get("reasoning"),
             }
         return facts
 
@@ -7325,7 +7375,7 @@ class TradingPipeline:
             session_earnings = []
 
         # 3. LLM position review — memory-heavy, 6-step CoT.
-        macro_summary = self.macro.get_macro_summary()
+        macro_summary = self.macro.get_macro_summary(include_intraday=True)
         review = None
         # Pre-LLM orders (take-profit + ex-div) feed into the same bucket.
         orders = list(auto_tp_orders) + list(exdiv_orders)
@@ -8026,7 +8076,7 @@ class TradingPipeline:
             evening_earnings = []
 
         # 3. LLM evening analysis — daily review and tomorrow outlook
-        macro_summary = self.macro.get_macro_summary()
+        macro_summary = self.macro.get_macro_summary(include_intraday=True)
         # Sweep churn (SWEEP_BUY/SWEEP_SELL) is cash parking, not a trading
         # decision — narrating it to the evening analyst would feed the
         # learning loops noise (review finding). Fetch extra rows so the
