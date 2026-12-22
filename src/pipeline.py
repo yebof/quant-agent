@@ -5794,6 +5794,23 @@ class TradingPipeline:
                 continue
         return out
 
+    def _news_gap_hours(self) -> int | None:
+        """Hours since the previous session's 20:00 ET evening news run, plus
+        one, capped at 120. None when the calendar is unavailable (the news
+        provider then keeps its 24h / Monday 72h default)."""
+        from datetime import datetime, time as _time
+        try:
+            prev = self.broker.previous_trading_day()
+            if not isinstance(prev, date):
+                return None
+            last_run = datetime.combine(prev, _time(20, 0), tzinfo=ET)
+            # timestamp(): elapsed time, not wall-clock time, across a DST change.
+            hours = (et_now().timestamp() - last_run.timestamp()) / 3600
+            return min(math.ceil(hours + 1), 120)
+        except Exception as e:  # noqa: BLE001 — optional refinement
+            logger.warning("news gap lookup failed, using default lookback: %s", e)
+            return None
+
     def _run_news_update(self, run_id: str, session: str = "morning") -> "NewsIntelligenceReport | None":
         """Fetch news, run intelligence analysis, save report. Session-aware.
 
@@ -5805,7 +5822,8 @@ class TradingPipeline:
         each session's output is individually recoverable for audit / debug.
         """
         try:
-            news_items = self.news_provider.fetch_news()
+            news_items = self.news_provider.fetch_news(
+                min_lookback_hours=self._news_gap_hours())
             news_text = self.news_provider.format_for_prompt(news_items)
             stock_mentions = self.news_provider.tag_symbol_mentions(
                 news_items, self.config.trading.universe)

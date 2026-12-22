@@ -268,6 +268,18 @@ def test_run_news_update_merges_alpaca_mentions_first(tmp_path):
     assert "class action" not in p.news_analyst.analyze.call_args.kwargs["news_text"]
 
 
+def test_run_news_update_passes_the_holiday_gap_to_the_fetch(tmp_path):
+    from src.data.news import NewsDataProvider
+    p = _news_pipeline(tmp_path)
+    p.news_provider = NewsDataProvider()
+    with patch.object(p.news_provider, "fetch_news", return_value=[]) as fetch, \
+            patch.object(p.news_provider, "fetch_alpaca_symbol_news", return_value={}), \
+            patch.object(p, "_news_priority_symbols", return_value=[]), \
+            patch.object(p, "_news_gap_hours", return_value=87):
+        p._run_news_update("run-x", session="morning")
+    fetch.assert_called_once_with(min_lookback_hours=87)
+
+
 def test_run_news_update_survives_alpaca_failure(tmp_path):
     from src.data.news import NewsDataProvider, NewsItem
     p = _news_pipeline(tmp_path)
