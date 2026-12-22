@@ -5858,6 +5858,9 @@ class TradingPipeline:
                 previous_narrative=previous_narrative,
                 session=session,
                 prior_session_report=prior_session_report,
+                # 72h on Mondays, more after a holiday: the prompt header
+                # must state the window the headlines really cover.
+                lookback_hours=self.news_provider.last_lookback_hours,
             )
             if intel_report:
                 report_dict = intel_report.model_dump()

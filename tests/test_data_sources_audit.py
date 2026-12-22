@@ -280,6 +280,27 @@ def test_run_news_update_passes_the_holiday_gap_to_the_fetch(tmp_path):
     fetch.assert_called_once_with(min_lookback_hours=87)
 
 
+def test_news_analyst_is_told_the_window_that_was_fetched(tmp_path):
+    """87h of holiday headlines under a "last 24 hours" header would be
+    misdated, and the prompt keeps older headlines out of state_changes."""
+    from src.agents.news_analyst import PROMPT_PATH, NewsAnalystAgent
+    from src.data.news import NewsDataProvider
+    p = _news_pipeline(tmp_path)
+    p.news_provider = NewsDataProvider(feeds={})
+    with patch.object(p.news_provider, "fetch_alpaca_symbol_news", return_value={}), \
+            patch.object(p, "_news_priority_symbols", return_value=[]), \
+            patch.object(p, "_news_gap_hours", return_value=87):
+        p._run_news_update("run-x", session="morning")
+    kwargs = p.news_analyst.analyze.call_args.kwargs
+    assert kwargs["lookback_hours"] == 87
+
+    agent = NewsAnalystAgent.__new__(NewsAnalystAgent)
+    assert "## General News (last 87 hours)" in agent.build_user_message(**kwargs)
+    kwargs.pop("lookback_hours")
+    assert "## General News (last 24 hours)" in agent.build_user_message(**kwargs)
+    assert "older than 24h" not in PROMPT_PATH.read_text()
+
+
 def test_run_news_update_survives_alpaca_failure(tmp_path):
     from src.data.news import NewsDataProvider, NewsItem
     p = _news_pipeline(tmp_path)
