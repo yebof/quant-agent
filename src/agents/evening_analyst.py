@@ -113,7 +113,7 @@ def _fmt_thesis_health(context: dict) -> str:
 
         earnings = c.get("recent_earnings_signal")
         earnings_str = (
-            earnings[:140] if earnings else "no recent earnings analysis"
+            earnings[:220] if earnings else "no analyzed filing in the last 90 days"
         )
         macro = c.get("macro_sector_stance", "unknown")
 
@@ -224,8 +224,9 @@ def _fmt_missed_opportunities(snapshots: list) -> str:
             if s.last_news_headline else "News: no coverage in window"
         )
         earn_bit = (
-            f"Earnings: {s.recent_earnings_signal[:100]}"
-            if s.recent_earnings_signal else "Earnings: no recent filing"
+            f"Earnings: {s.recent_earnings_signal[:220]}"
+            if s.recent_earnings_signal
+            else "Earnings: no analyzed filing in the last 90 days"
         )
         held_bit = "HELD" if s.held_during_window else "not held"
 
@@ -271,8 +272,8 @@ def _fmt_missed_opportunities(snapshots: list) -> str:
         # should lean into value_entry_missed classification instead of
         # treating the row as noise.
         value_flag = (
-            "    ⚠ VALUE_ENTRY_CANDIDATE: move is DOWN and fundamentals "
-            "signal intact — check for value_entry_missed classification"
+            "    ⚠ VALUE_ENTRY_CANDIDATE: move is DOWN and the latest filing "
+            "is not bearish — check for value_entry_missed classification"
             if s.value_entry_candidate else ""
         )
 

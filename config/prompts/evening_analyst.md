@@ -423,8 +423,9 @@ question is **did we miss a trade?** Coverage is in place, so any miss
 - `fundamentals_mispricing` — earnings strong / macro tailwind positive
   and we didn't buy.
 - `value_entry_missed` — DOWN-move row (`move_pct ≤ -8%`) BUT
-  fundamentals stayed intact (`had_earnings_signal` or
-  `had_news_signal`; `valuation_signal ∈ {cheap, fair}`). Classic
+  fundamentals stayed intact (the row's `Earnings:` line is a filing
+  that is not bearish; a headline alone is not evidence;
+  `valuation_signal ∈ {cheap, fair}`). Classic
   value-investor entry: noise panic-sellers, thesis unchanged. **Rows
   with `⚠ VALUE_ENTRY_CANDIDATE` get this by default unless valuation
   stretched or fundamentals deteriorating.**
@@ -445,7 +446,8 @@ Default `universe_addition_recommendation="no"`. Bar is high — set to
 3. `single_day_concentration_pct < 60` — distributed move, not a
    single-day gap-up.
 4. **Observable fundamental / theme anchor** — `last_news_headline` OR
-   `recent_earnings_signal` OR `macro_sector_tailwind != "unknown"`
+   a non-bearish `recent_earnings_signal` OR
+   `macro_sector_tailwind != "unknown"`
    pointing to a multi-quarter thesis (not just "the chart ripped").
 5. `valuation_signal ∈ {cheap, fair}` — **NOT `stretched`, NOT
    `no_data`.** A 40x forward PE clears bars 1-4 but fails the

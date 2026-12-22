@@ -1134,6 +1134,98 @@ def test_missed_ops_table_states_its_as_of_date():
     assert "Moves run through" not in _fmt_missed_opportunities([snap("ORCL", None)])
 
 
+def _filing(tmp_path, symbol, sentiment, *, days_ago=20, form="10-Q",
+            thesis="Backlog converts slowly."):
+    """Manifest entry + analysis file in the writer's real layout."""
+    from datetime import timedelta
+    from src.trading_calendar import et_today
+    filed = str(et_today() - timedelta(days=days_ago))
+    path = tmp_path / f"{symbol}_{form}.md"
+    path.write_text(
+        f"# {symbol} {form} Analysis ({filed})\n\n"
+        f"Filing source: `data/earnings/{symbol}/{form}_{filed}.html`\n\n"
+        "## Investment Implications\n\n"
+        f"- Sentiment: {sentiment}\n- Conviction: high\n- Thesis: {thesis}\n\n"
+        "## Full Analysis\n\n```json\n{}\n```\n")
+    return {f"{symbol}_{form}": {"filing_date": filed, "form_type": form,
+                                 "analysis_path": str(path)}}
+
+
+def _down_12pct(symbols):
+    return {s: [100, 97, 95, 93, 91, 88] for s in symbols}
+
+
+def _news_dir(tmp_path, symbols):
+    import json
+    from src.trading_calendar import et_today
+    day = tmp_path / "news" / str(et_today())
+    day.mkdir(parents=True)
+    (day / "full_report.json").write_text(json.dumps({"state_changes": [
+        {"event": "Sector selloff", "affected_symbols": list(symbols)}]}))
+    return tmp_path / "news"
+
+
+@patch("src.execution.broker._get_sector", return_value="Technology")
+def test_value_entry_needs_a_filing_that_is_not_bearish(_sec, tmp_path):
+    """Flags printed on 12-14..12-21 for TSLA/COIN (bearish filings), SQQQ and
+    IBIT (ETFs) and headline-only names. None of them is a dip with intact
+    fundamentals."""
+    syms = ["GOOD", "TSLA", "SQQQ", "HEADL", "OLD", "ODD"]
+    manifest = {
+        **_filing(tmp_path, "GOOD", "bullish"),
+        **_filing(tmp_path, "TSLA", "bearish"),
+        **_filing(tmp_path, "OLD", "bullish", days_ago=120),
+        **_filing(tmp_path, "ODD", "N/A"),
+    }
+    p = _pipeline_with(
+        universe=syms, market_closes_by_symbol=_down_12pct(syms),
+        news_dir_path=_news_dir(tmp_path, syms), earnings_manifest=manifest,
+    )
+    out = {s.symbol: s for s in p._build_missed_opportunities_digest()}
+    assert {s for s, x in out.items() if x.value_entry_candidate} == {"GOOD"}
+    assert {s for s, x in out.items() if x.had_earnings_signal} == {"GOOD"}
+    # a bearish filing is shown, not reported as missing
+    assert out["TSLA"].recent_earnings_signal.startswith("bearish (high) 10-Q ")
+    assert "Backlog converts slowly." in out["TSLA"].recent_earnings_signal
+    assert out["SQQQ"].recent_earnings_signal == "n/a (ETF)"
+    assert out["HEADL"].recent_earnings_signal is None
+    assert out["OLD"].recent_earnings_signal is None
+
+    from src.agents.evening_analyst import _fmt_missed_opportunities
+    text = _fmt_missed_opportunities(list(out.values()))
+    assert "Earnings: bearish (high) 10-Q" in text
+    assert "Earnings: n/a (ETF)" in text
+    assert "no analyzed filing in the last 90 days" in text
+    assert "no recent filing" not in text and "Filing source" not in text
+
+
+def test_earnings_signal_uses_the_newest_filing(tmp_path):
+    p = _pipeline_with(earnings_manifest={
+        **_filing(tmp_path, "FLNC", "neutral", days_ago=80, form="10-Q"),
+        **_filing(tmp_path, "FLNC", "bearish", days_ago=28, form="10-K"),
+    })
+    sig = p._missed_ops_earnings_signal()["FLNC"]
+    assert (sig["sentiment"], sig["conviction"], sig["form"]) == ("bearish", "high", "10-K")
+    assert sig["thesis"] == "Backlog converts slowly."
+
+
+def test_thesis_health_shows_a_bearish_filing(tmp_path):
+    """Same helper: a held name with a bearish filing read 'no recent
+    earnings analysis'."""
+    from src.agents.evening_analyst import _fmt_thesis_health
+    from src.models import Position
+    p = _pipeline_with(earnings_manifest=_filing(tmp_path, "NKE", "bearish"))
+    p.db.get_symbol_last_buy.return_value = None
+    p.market.get_valuation_metrics.return_value = {}
+
+    def pos(sym):
+        return Position(symbol=sym, qty=1, avg_entry=70, current_price=70, market_value=70,
+                        unrealized_pnl=0, sector="Consumer Cyclical")
+    text = _fmt_thesis_health(p._build_thesis_health_context([pos("NKE"), pos("XLP")]))
+    assert "Earnings: bearish (high) 10-Q" in text
+    assert "Earnings: n/a (ETF)" in text
+
+
 # ---------------------------------------------------------------------------
 # Prompt rendering — new quality line
 # ---------------------------------------------------------------------------
@@ -1413,11 +1505,12 @@ def test_valuation_signal_buckets_forward_pe_correctly():
 
 
 @patch("src.execution.broker._get_sector", return_value="Technology")
-def test_digest_injects_valuation_and_flag_value_entry_on_down_move(_sec):
-    """Regression: a universe symbol down 10% with intact news_signal gets
-    `value_entry_candidate=True` and valuation fields populated."""
+def test_digest_injects_valuation_and_flag_value_entry_on_down_move(_sec, tmp_path):
+    """Regression: a universe symbol down 10% whose latest filing is not
+    bearish gets `value_entry_candidate=True` and valuation fields."""
     p = _pipeline_with(
         universe=["VAL"],
+        earnings_manifest=_filing(tmp_path, "VAL", "neutral"),
         market_closes_by_symbol={
             "VAL": [100, 97, 95, 93, 91, 89],  # ~-11% over 5 days
         },

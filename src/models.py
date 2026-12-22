@@ -1140,7 +1140,8 @@ class MissedOpportunitySnapshot(BaseModel):
     # Populated from recent news state_changes / earnings IIC tags.
     theme_tags: list[str] = []
     # Latest earnings-analyst take if this symbol reported in last ~90d.
-    # Trimmed to ≤ 140 chars upstream. Lets the LLM flag
+    # "bearish (high) 10-K 2026-11-23: <thesis>", "n/a (ETF)", or None when
+    # no analyzed filing is that recent. Lets the LLM flag
     # "fundamentals_mispricing" only when there's real fundamental backing.
     recent_earnings_signal: str | None = None
     # Macro's sector_guidance direction for this symbol's sector, recent call.
@@ -1181,8 +1182,8 @@ class MissedOpportunitySnapshot(BaseModel):
     just a fast first cut that prevents obvious hype chasing."""
 
     # Bidirectional opportunity framing. Default False; set True by
-    # digest when move_pct < -8% AND there is intact fundamental/theme
-    # signal — classic "price panicked, thesis didn't" value dip.
+    # digest when move_pct <= -8% AND the latest filing (<= 90 days) reads
+    # bullish or neutral — "price panicked, thesis didn't". Never for ETFs.
     value_entry_candidate: bool = False
 
     # Date of the last daily bar behind move_pct (ISO). None in replay

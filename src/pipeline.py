@@ -4841,7 +4841,8 @@ class TradingPipeline:
                 "tech_trajectory": tech_trajectory,
                 "news_count_8w": news_count,
                 "latest_news_headlines": latest_news_headlines,
-                "recent_earnings_signal": earnings_map.get(sym),
+                "recent_earnings_signal": self._earnings_signal_line(
+                    sym, earnings_map.get(sym)),
                 "earnings_deep_dive": deep_dive,
                 "macro_sector_stance": macro_stance,
                 "valuation": valuation,
@@ -5260,7 +5261,12 @@ class TradingPipeline:
             ta_rating, ta_date = tech_map.get(sym, (None, None))
             had_ta = ta_rating in ("buy", "strong_buy")
             news_headline = news_map.get(sym)
-            earnings_signal = earnings_map.get(sym)
+            earnings_line = self._earnings_signal_line(sym, earnings_map.get(sym))
+            # A filing that supports owning the name: on file, and it neither
+            # reads bearish nor leaves the sentiment out. Never true for ETFs.
+            earnings_ok = earnings_line != "n/a (ETF)" and (
+                (earnings_map.get(sym) or {}).get("sentiment") in ("bullish", "neutral")
+            )
 
             sector_stance = "unknown"
             try:
@@ -5292,13 +5298,9 @@ class TradingPipeline:
             # intact fundamental signal is the classic value-dip the
             # medium-long-term investor wants to catch. Flag it at the
             # snapshot level so the evening LLM's value_entry_missed
-            # classification is grounded, not just vibes.
-            has_fundamental_signal = (
-                news_headline is not None or earnings_signal is not None
-            )
-            value_entry_candidate = (
-                move_pct <= -8.0 and has_fundamental_signal
-            )
+            # classification is grounded, not just vibes. A headline alone is
+            # not evidence of intact fundamentals.
+            value_entry_candidate = move_pct <= -8.0 and earnings_ok
 
             snapshots.append(MissedOpportunitySnapshot(
                 symbol=sym,
@@ -5307,13 +5309,13 @@ class TradingPipeline:
                 held_during_window=(sym in held_set),
                 had_ta_signal=had_ta,
                 had_news_signal=(news_headline is not None),
-                had_earnings_signal=(earnings_signal is not None),
+                had_earnings_signal=earnings_ok,
                 source=source,
                 last_ta_rating=ta_rating,
                 last_ta_date=ta_date,
                 last_news_headline=news_headline,
                 theme_tags=theme_map.get(sym, [])[:4],
-                recent_earnings_signal=earnings_signal,
+                recent_earnings_signal=earnings_line,
                 macro_sector_tailwind=sector_stance,  # type: ignore[arg-type]
                 avg_dollar_volume_20d_m=avg_dvol_m,
                 volume_confirmation_ratio=vol_conf_ratio,
@@ -5515,14 +5517,15 @@ class TradingPipeline:
                         bucket.append(tag)
         return out
 
-    def _missed_ops_earnings_signal(self) -> dict[str, str]:
-        """Most recent non-bearish earnings take per symbol from on-disk cache.
+    def _missed_ops_earnings_signal(self) -> dict[str, dict]:
+        """Latest earnings read per symbol from the on-disk cache, for every
+        filing at most 90 days old, bearish ones included.
 
-        Walks earnings_provider.manifest, skips abandoned entries, reads each
-        analysis file's head (first 600 chars) and passes any entry whose
-        head text contains no "bearish" token. Returns {symbol: snippet} where
-        snippet is a clipped first-sentence-ish summary the LLM can cite as
-        evidence for `fundamentals_mispricing` classification.
+        Returns {symbol: {sentiment, conviction, form, filing_date, thesis}}
+        parsed from the "Investment Implications" lines the earnings analyst
+        writes; `sentiment` is None when the file does not state one. It used
+        to skip bearish filings, so the prompt said "no recent filing" for
+        exactly the names whose filing argued against buying.
         """
         try:
             manifest = getattr(self.earnings_provider, "manifest", {}) or {}
@@ -5549,7 +5552,7 @@ class TradingPipeline:
             if symbol not in best or fd > best[symbol][0]:
                 best[symbol] = (fd, entry)
 
-        out: dict[str, str] = {}
+        out: dict[str, dict] = {}
         today = et_today()
         for symbol, (fd, entry) in best.items():
             try:
@@ -5567,18 +5570,37 @@ class TradingPipeline:
                 text = p.read_text()
             except OSError:
                 continue
-            head = text[:600]
-            m = re.search(r"^\s*-?\s*\*{0,2}Sentiment\*{0,2}\s*:\s*(\w+)",
-                          head, re.MULTILINE | re.IGNORECASE)
-            sentiment = (m.group(1).lower() if m else None)
-            if sentiment == "bearish":
-                continue
-            if sentiment is None and "bearish" in head.lower():
-                continue   # no structured line — keep the conservative fallback
-            snippet = head.replace("\n", " ").strip()[:140]
-            if snippet:
-                out[symbol] = snippet
+            head = text.split("## Full Analysis", 1)[0]
+
+            def _field(name: str) -> str | None:
+                m = re.search(rf"^\s*-?\s*\*{{0,2}}{name}\*{{0,2}}\s*:\s*(.+)",
+                              head, re.MULTILINE | re.IGNORECASE)
+                return m.group(1).strip() if m else None
+
+            sentiment = (_field("Sentiment") or "").lower()
+            out[symbol] = {
+                "sentiment": (
+                    sentiment if sentiment in ("bullish", "neutral", "bearish") else None
+                ),
+                "conviction": (_field("Conviction") or "?").lower(),
+                "form": entry.get("form_type") or "filing",
+                "filing_date": fd,
+                "thesis": (_field("Thesis") or "")[:160],
+            }
         return out
+
+    @staticmethod
+    def _earnings_signal_line(symbol: str, signal: dict | None) -> str | None:
+        """One prompt line for an earnings signal: 'bearish (high) 10-K
+        2026-11-23: <thesis>'. 'n/a (ETF)' for funds; None = no filing."""
+        from src.data.earnings import ETFS
+        if symbol.upper() in ETFS:
+            return "n/a (ETF)"
+        if not signal:
+            return None
+        line = (f"{signal['sentiment'] or 'sentiment not stated'} ({signal['conviction']}) "
+                f"{signal['form']} {signal['filing_date']}")
+        return f"{line}: {signal['thesis']}" if signal["thesis"] else line
 
     def _missed_ops_macro_sector_map(self) -> dict[str, str]:
         """Latest macro sector stance: {sector: bullish|neutral|bearish}.
