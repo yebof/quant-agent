@@ -1579,6 +1579,66 @@ def test_get_recent_daily_closes_maps_et_dates_and_equity(mock_tc_cls):
     assert closes == [("2026-05-27", 101000.0), ("2026-05-28", 100500.0)]
 
 
+def _history(points):
+    from types import SimpleNamespace
+    return SimpleNamespace(timestamp=[int(t.timestamp()) for t, _ in points],
+                           equity=[v for _, v in points])
+
+
+@patch("src.execution.broker.TradingClient")
+def test_get_session_close_equity_takes_the_close_point(mock_tc_cls):
+    """At 20:00 ET the 1D bar for today does not exist yet; the 15Min
+    market-hours series has the close. Half day: 13:00, not 16:00."""
+    from datetime import datetime
+    from src.trading_calendar import ET
+    client = MagicMock()
+    mock_tc_cls.return_value = client
+    broker = AlpacaBroker(api_key="k", secret_key="s", paper=True)
+
+    def at(day, h, m):
+        return datetime(2026, *day, h, m, tzinfo=ET)
+
+    client.get_portfolio_history.return_value = _history([
+        (at((12, 18), 16, 0), 1.0), (at((12, 21), 15, 45), 105_860.07),
+        (at((12, 21), 16, 0), 105_877.65), (at((12, 21), 16, 15), 105_900.0),
+    ])
+    assert broker.get_session_close_equity(at((12, 21), 16, 0)) == 105_877.65
+    req = client.get_portfolio_history.call_args.kwargs["history_filter"]
+    assert req.timeframe == "15Min" and req.extended_hours is False
+
+    half = at((11, 27), 13, 0)
+    client.get_portfolio_history.return_value = _history([
+        (at((11, 27), 12, 45), 106_397.38), (half, 106_464.65),
+        (at((11, 30), 16, 0), 106_462.30),   # Alpaca clamps `end` forward
+    ])
+    assert broker.get_session_close_equity(half) == 106_464.65
+
+
+@patch("src.execution.broker.TradingClient")
+def test_get_session_close_equity_none_when_not_usable(mock_tc_cls):
+    from datetime import datetime, timedelta
+    from src.trading_calendar import ET
+    client = MagicMock()
+    mock_tc_cls.return_value = client
+    broker = AlpacaBroker(api_key="k", secret_key="s", paper=True)
+    close = datetime(2026, 12, 21, 16, 0, tzinfo=ET)
+
+    # series stops mid-afternoon -> that mark is not the close
+    client.get_portfolio_history.return_value = _history([
+        (datetime(2026, 12, 21, 14, 0, tzinfo=ET), 105_000.0)])
+    assert broker.get_session_close_equity(close) is None
+    # corrupt value
+    client.get_portfolio_history.return_value = _history([(close, 0.0)])
+    assert broker.get_session_close_equity(close) is None
+    # API failure, calendar unavailable, session still open
+    client.get_portfolio_history.side_effect = RuntimeError("api down")
+    assert broker.get_session_close_equity(close) is None
+    client.get_portfolio_history.reset_mock(side_effect=True)
+    assert broker.get_session_close_equity(None) is None
+    assert broker.get_session_close_equity(datetime.now(ET) + timedelta(hours=1)) is None
+    client.get_portfolio_history.assert_not_called()
+
+
 @patch("src.execution.broker.TradingClient")
 def test_get_recent_daily_closes_swallows_errors(mock_tc_cls):
     mock_client = MagicMock()
@@ -1866,3 +1926,23 @@ def test_get_top_movers_drops_warrants_and_refills_to_n(mock_tc_cls, mock_screen
     assert [r["symbol"] for r in out] == ["BRK-B", "SFIX", "ABCD"]
     req = mock_screener.get_market_movers.call_args.args[0]
     assert req.top == 12
+
+
+def test_get_bars_include_today_ends_before_the_recent_sip_embargo():
+    """The free data plan refuses SIP requests that end within 15 minutes of
+    now ("subscription does not permit querying recent SIP data")."""
+    from datetime import datetime, timedelta, timezone
+    from types import SimpleNamespace
+    from src.util.time import et_today
+    broker = AlpacaBroker.__new__(AlpacaBroker)
+    broker._data_client = MagicMock()
+    broker._data_client.get_stock_bars.return_value = SimpleNamespace(data={})
+
+    broker.get_bars("SPY", 25)
+    req = broker._data_client.get_stock_bars.call_args.args[0]
+    assert req.end.date() == et_today() and req.end.hour == 0
+
+    broker.get_bars("SPY", 25, include_today=True)
+    req = broker._data_client.get_stock_bars.call_args.args[0]
+    age = datetime.now(timezone.utc) - req.end.replace(tzinfo=timezone.utc)
+    assert timedelta(minutes=15) < age < timedelta(minutes=20)

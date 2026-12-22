@@ -5,6 +5,7 @@ import re
 import time
 import uuid
 from datetime import date
+from functools import partial
 from pathlib import Path
 from src.trading_calendar import ET, et_now, et_today, session_date_key
 
@@ -75,7 +76,8 @@ from src.pipeline_stages import (
     _entry_limit_pad,
 )
 from src.portfolio_constructor import ConstructorConfig, PortfolioConstructor
-from src.storage.db import Database
+from src.storage.db import Database, official_day_pnl
+from src.util.entry_reasoning import split_entry_reasoning
 from src.models import (
     NewsIntelligenceReport,
     PortfolioDecision,
@@ -95,6 +97,9 @@ logger = logging.getLogger(__name__)
 # restores coverage from the broker's CURRENT position rather than
 # querying a SELL order that may not exist.
 _WAL_SELL_SENTINEL = "__WAL_PENDING__"
+
+# Tech pre-filter: a 5-session move this large is always worth a rating.
+_PREFILTER_MOVE_5D = 0.08
 
 HARD_BLOCK_RULES = {
     "max_daily_loss_pct",
@@ -375,7 +380,10 @@ class TradingPipeline:
         # Wire the broker as yfinance's fallback so a yfinance outage doesn't
         # blackout the technical analyst. Alpaca's daily bars cover the same
         # universe we trade on, so fallback coverage is effectively 100%.
-        self.market.set_fallback_bars(self.broker.get_bars)
+        # Adjusted, because yfinance's bars are: raw ones would put a split or
+        # dividend step into the moving averages and ATR.
+        self.market.set_fallback_bars(partial(self.broker.get_bars, adjusted=True))
+        self.market.set_previous_session_fn(self.broker.previous_trading_day)
         self.db = Database(config.storage.db_path)
         self.db.initialize()
         # Deterministic Target → Orders translator. Phase 2 of the architecture:
@@ -431,12 +439,20 @@ class TradingPipeline:
             return None
 
     def _run_session_bookends(self, ctx: RunContext, *, context: str) -> list[dict]:
-        """Core beta rebalance, THEN T-bill park (the sleeve gets first call on
-        idle cash). Every path that ends a decision cycle — orders executed,
-        PM proposed nothing, RM rejected — runs this; a quiet PM day is
-        exactly when the sleeve matters (review 2026-09-23)."""
-        orders = list(self._rebalance_core_beta(ctx, context=context))
+        """Turn a legacy sweep holding into cash, THEN core beta rebalance,
+        THEN park (the sleeve gets first call on idle cash, and only
+        broker-confirmed cash is spent). Every path that ends a decision
+        cycle — orders executed, PM proposed nothing, RM rejected — runs
+        this; a quiet PM day is exactly when the sleeve matters (review
+        2026-09-23)."""
+        orders: list[dict] = []
         sweeper = self._sweeper()
+        if sweeper is not None:
+            try:
+                orders.extend(sweeper.migrate_legacy(ctx))
+            except Exception as e:  # noqa: BLE001
+                logger.warning("cash sweep: legacy migration failed (non-fatal): %s", e)
+        orders.extend(self._rebalance_core_beta(ctx, context=context))
         if sweeper is not None:
             try:
                 sweep_order = sweeper.park_excess(ctx)
@@ -444,7 +460,29 @@ class TradingPipeline:
                     orders.append(sweep_order)
             except Exception as e:  # noqa: BLE001
                 logger.warning("cash sweep: park_excess failed (non-fatal): %s", e)
+        if context == "morning":
+            orders.extend(self._half_day_ex_dividends(ctx.run_id))
         return orders
+
+    def _half_day_ex_dividends(self, run_id: str) -> list[dict]:
+        """Ex-dividend stop shift for early-close days, run by the morning.
+
+        The shift normally runs at midday/close, but on a half day (13:00
+        close) both of those return early_close, so an ex-date on the next
+        session would go unadjusted. Runs at the END of the morning, on fresh
+        broker positions, so names bought today are covered too. No-op on
+        full days and when the close is unknown. Never fails the morning."""
+        close = self._session_close_or_none()
+        if close is None or close.astimezone(ET).hour >= 16:
+            return []
+        vehicles = self._vehicle_symbols()
+        try:
+            positions = [p for p in self.broker.get_positions()
+                         if p.symbol not in vehicles]
+            return list(self._handle_ex_dividends(positions, run_id))
+        except Exception as e:  # noqa: BLE001
+            logger.warning("half-day ex-div adjustment failed (non-fatal): %s", e)
+            return []
 
     def _rebalance_core_beta(self, ctx: RunContext, *, context: str) -> list[dict]:
         """Bookend hook: move the core beta sleeve toward its regime target.
@@ -461,6 +499,12 @@ class TradingPipeline:
             logger.info("core beta (%s): %d order(s) — %s", context, len(orders),
                         ", ".join(f"{o.get('action')} {o.get('symbol')}" for o in orders))
         return orders
+
+    def _vehicle_symbols(self) -> set[str]:
+        """Rule-managed tickers of the ENABLED helpers: the sweep vehicle, its
+        legacy holdings and the core beta ETF. Never an LLM position."""
+        return {s for h in (self._sweeper(), self._core_beta()) if h is not None
+                for s in h.symbols}
 
     def _sweeper(self):
         """The cash sweeper, or None when absent/disabled.
@@ -579,11 +623,9 @@ class TradingPipeline:
         # submit, mirroring how SELL proceeds are pre-credited below).
         sweeper = self._sweeper()
         if sweeper is not None:
-            positions, parked = sweeper.split_positions(positions)
-            if parked is not None and cash is not None:
-                mv = parked.market_value
-                if isinstance(mv, (int, float)) and math.isfinite(mv) and mv > 0:
-                    cash = cash + mv
+            if cash is not None:
+                cash = cash + sweeper.parked_value(positions)
+            positions, _parked = sweeper.split_positions(positions)
         # Core beta sleeve: same contract — hidden from exposure math (its
         # target falls by regime fraction × 1pp per pp of single names
         # deployed) and credited as FUNDABLE cash
@@ -811,10 +853,16 @@ class TradingPipeline:
             last_close = bars[-1].close
             band_width = indicators.bb_upper - indicators.bb_lower
             if band_width > 0:
-                if abs(last_close - indicators.bb_upper) / band_width < 0.1:
+                # One-sided: a close beyond the band is a stronger signal than
+                # one near it. abs() used to drop breakouts (MRVL 2026-12-18).
+                if last_close >= indicators.bb_upper - 0.1 * band_width:
                     return True
-                if abs(last_close - indicators.bb_lower) / band_width < 0.1:
+                if last_close <= indicators.bb_lower + 0.1 * band_width:
                     return True
+        if bars and len(bars) >= 6 and bars[-6].close > 0:
+            move_5d = bars[-1].close / bars[-6].close - 1
+            if abs(move_5d) >= _PREFILTER_MOVE_5D:
+                return True
         if indicators.macd_hist is not None:
             if indicators.atr_14 and indicators.atr_14 > 0:
                 if abs(indicators.macd_hist) < 0.2 * indicators.atr_14:
@@ -924,10 +972,7 @@ class TradingPipeline:
 
         gaps: list[dict] = []
         longs_checked = 0
-        sweeper = self._sweeper()
-        sweep_symbol = sweeper.symbol if sweeper is not None else None
-        core = self._core_beta()
-        core_symbol = core.symbol if core is not None else None
+        vehicles = self._vehicle_symbols()
         for p in positions:
             symbol = getattr(p, "symbol", None)
             try:
@@ -938,14 +983,12 @@ class TradingPipeline:
             # hedges have their own handling. Skip symbols the drain already owns.
             if not symbol or qty <= 0 or symbol in pending_syms:
                 continue
-            # The cash-sweep vehicle is deliberately stopless (cash-equivalent;
-            # see src/execution/cash_sweep.py) — flagging it every session
-            # would train the operator to ignore the 🔴 banner.
-            if sweep_symbol is not None and symbol == sweep_symbol:
-                continue
-            # The core beta sleeve is rule-managed index beta: the regime
-            # gate + daily-loss breaker are its exits, not a per-position stop.
-            if core_symbol is not None and symbol == core_symbol:
+            # The cash-sweep vehicles are deliberately stopless (cash-equivalent;
+            # see src/execution/cash_sweep.py) — flagging them every session
+            # would train the operator to ignore the 🔴 banner. The core beta
+            # sleeve is rule-managed index beta: the regime gate + daily-loss
+            # breaker are its exits, not a per-position stop.
+            if symbol in vehicles:
                 continue
             longs_checked += 1
             try:
@@ -2356,6 +2399,18 @@ class TradingPipeline:
             logger.warning("Trading-day check raised; reporting UNKNOWN: %s", exc)
             return None
 
+    def _session_close_or_none(self):
+        """Today's regular-session close (aware ET datetime), or None when the
+        calendar lookup fails or returns anything unusable. Callers must treat
+        None as "unknown — carry on", never as "closed"."""
+        from datetime import datetime as _dt
+        try:
+            close = self.broker.get_session_close()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("session close lookup failed: %s", exc)
+            return None
+        return close if isinstance(close, _dt) and close.tzinfo else None
+
     @staticmethod
     def _calendar_unavailable_result(run_id: str, session: str, **extra) -> dict:
         """Retryable result for a session whose trading-day gate could not
@@ -2463,16 +2518,11 @@ class TradingPipeline:
     # Sleeve vehicles are rule-managed; their exits are never "stop-outs" of
     # an LLM position. Defaults cover a sleeve that is disabled in config
     # today but still has historical orders at the broker.
-    _SLEEVE_DEFAULT_SYMBOLS = ("SPY", "SGOV")
+    _SLEEVE_DEFAULT_SYMBOLS = ("SPY", "SGOV", "BOXX")
     _BROKER_STOP_ORDER_TYPES = frozenset(("stop", "stop_limit", "trailing_stop"))
 
     def _sleeve_symbols(self) -> set[str]:
-        out = set(self._SLEEVE_DEFAULT_SYMBOLS)
-        for helper in (self._sweeper(), self._core_beta()):
-            sym = getattr(helper, "symbol", None) if helper is not None else None
-            if isinstance(sym, str) and sym:
-                out.add(sym)
-        return out
+        return set(self._SLEEVE_DEFAULT_SYMBOLS) | self._vehicle_symbols()
 
     def _sync_broker_stop_exits(self) -> int:
         """Record broker-triggered SELL fills that have no trades row.
@@ -2645,14 +2695,105 @@ class TradingPipeline:
             return None
         return px if px > 0 else None
 
+    _BUY_ACTIONS = frozenset(("BUY", "SWEEP_BUY", "CORE_BETA_BUY"))
+
+    def _todays_buy_overstatement(self) -> tuple[dict[str, tuple[float, float]], int]:
+        """How much the broker's intraday P&L overstates today's buys.
+
+        Alpaca measures EVERY share held from the prior close, including
+        shares bought today at another price (12-21: 12 SPY @ 730.72 counted
+        from 727.39, +$39.92 that was never earned). Returns
+        ({symbol: (qty bought, Σ qty × (fill − prior close))}, n unpriced).
+        Only broker-confirmed fills count; the rest are "unpriced".
+        """
+        out: dict[str, tuple[float, float]] = {}
+        unpriced = 0
+        closes: dict[str, float | None] = {}
+        for t in self.db.get_trades(
+            limit=200, today_only=True, executed_only=True, by_fill_time=True,
+        ):
+            if (t.get("action") or "") not in self._BUY_ACTIONS:
+                continue
+            sym = t.get("symbol") or ""
+            qty, px = float(t.get("fill_qty") or 0), float(t.get("fill_price") or 0)
+            if sym not in closes:
+                closes[sym] = self._prior_close(sym) if len(closes) < 12 else None
+            ref = closes[sym]
+            if qty <= 0 or px <= 0 or ref is None:
+                unpriced += 1
+                continue
+            q0, amt0 = out.get(sym, (0.0, 0.0))
+            out[sym] = (q0 + qty, amt0 + qty * (px - ref))
+        return out, unpriced
+
+    def _net_out_todays_buys(self, positions):
+        """Copies of `positions` whose today's P&L starts at the fill price
+        for shares bought today. Display only (evening, and the reviewer's
+        sleeve note) — ctx.positions keeps broker truth. Best-effort: the input list on failure."""
+        try:
+            over, _ = self._todays_buy_overstatement()
+            out = []
+            for pos in positions or []:
+                qty, amount = over.get(pos.symbol, (0.0, 0.0))
+                if qty > 0 and amount:
+                    amount *= min(1.0, max(0.0, float(pos.qty)) / qty)
+                    pos = pos.model_copy(update={
+                        "unrealized_intraday_pnl": pos.unrealized_intraday_pnl - amount,
+                    })
+                out.append(pos)
+            return out
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("evening: same-day buy P&L adjustment failed: %s", exc)
+            return positions
+
+    def _rule_managed_fills_line(self, symbol: str | None) -> str:
+        """What the rules traded today in one sleeve, for that sleeve's
+        rule-managed note in the EVENING prompt only. These rows stay out of
+        today_trades, grading and calibration; without this line the sleeve
+        changed size with "No trades today." beside it. "" when none."""
+        if not symbol:
+            return ""
+        try:
+            bought = sold = spent = got = 0.0
+            for t in self.db.get_trades(
+                symbol=symbol, limit=50, today_only=True, executed_only=True,
+                by_fill_time=True,
+            ):
+                action = t.get("action") or ""
+                t = self._actualize_trade_row(t)
+                qty, px = float(t.get("qty") or 0), float(t.get("price") or 0)
+                if qty <= 0 or action == "HOLD":
+                    continue
+                if action in self._BUY_ACTIONS:
+                    bought, spent = bought + qty, spent + qty * px
+                else:
+                    sold, got = sold + qty, got + qty * px
+            if not bought and not sold:
+                return ""
+            net = bought - sold
+            verb = "bought" if net > 0 else "sold"
+            if not bought or not sold:
+                avg = (spent + got) / (bought + sold)
+                what = f"{verb} {self._format_qty(abs(net))} sh @ ${avg:,.2f}"
+            elif abs(net) < 1e-6:
+                what = f"bought and sold {self._format_qty(bought)} sh (net 0)"
+            else:
+                what = (f"{verb} {self._format_qty(abs(net))} sh net "
+                        f"(~${abs(spent - got):,.0f})")
+            return f" Today the rules {what} (rule-driven, not a decision to grade)."
+        except Exception as exc:  # noqa: BLE001 — a note never fails evening
+            logger.warning("evening: rule-managed fills line failed: %s", exc)
+            return ""
+
     def _build_pnl_reconciliation(
         self, all_positions, daily_pnl: float, stop_exits: list[dict] | None = None,
     ) -> str:
         """Deterministic attribution line for evening (audit 2026-12 #24).
 
         Σ broker intraday P&L over EVERY position (sleeves included — SGOV is
-        ~80% of NAV) + P&L realized today on exits measured against the prior
-        close, vs the NAV-level daily P&L. The residual is labelled rather
+        ~80% of NAV), less the pre-purchase move on shares bought today, +
+        P&L realized today on exits measured against the prior close, vs the
+        NAV-level daily P&L. The residual is labelled rather
         than explained away: post-close marks, dividends and fees are not
         observable here. "" when nothing could be computed.
         """
@@ -2663,6 +2804,10 @@ class TradingPipeline:
                     held += float(getattr(p, "unrealized_intraday_pnl", 0.0) or 0.0)
                 except (TypeError, ValueError):
                     continue
+            # Applied even when the shares were sold again today: the exit
+            # below is measured from the prior close too, so the terms net.
+            over, unpriced_buys = self._todays_buy_overstatement()
+            held -= sum(amount for _, amount in over.values())
             exits: list[tuple[str, float, float]] = []
             for t in self.db.get_trades(
                 limit=200, today_only=True, executed_only=True, by_fill_time=True,
@@ -2701,6 +2846,11 @@ class TradingPipeline:
             if unpriced:
                 line += (
                     f"; {unpriced} exit(s) had no prior close and sit in the residual"
+                )
+            if unpriced_buys:
+                line += (
+                    f"; {unpriced_buys} buy(s) had no prior close or fill price, so "
+                    "their move before the purchase is still counted"
                 )
             return line + "."
         except Exception as exc:  # noqa: BLE001
@@ -2862,10 +3012,13 @@ class TradingPipeline:
                 logger.warning("position_history: tech history failed for %s: %s", sym, e)
                 tech_history = []
 
+            invalid_if, thesis = split_entry_reasoning(
+                entry.get("reasoning") if entry else None)
             out[sym] = {
                 "entry_date": entry_date_str,
                 "entry_price": entry.get("price") if entry else None,
-                "entry_reasoning": (entry.get("reasoning") or "")[:280] if entry else "",
+                "entry_reasoning": thesis[:280],
+                "entry_invalid_if": invalid_if,
                 "days_held": days_held,
                 "tech_history": tech_history,
             }
@@ -2893,7 +3046,7 @@ class TradingPipeline:
             if len(summary) > 220:
                 summary = summary[:217] + "..."
             pnl = pnl_by_date.get(d) or {}
-            ret = pnl.get("daily_return_pct")
+            _, ret = official_day_pnl(pnl)
             ret_str = f"{ret:+.2f}%" if isinstance(ret, (int, float)) else "n/a"
             risk = row.get("risk_rating", "?")
             lines.append(f"- {d}: {ret_str} ({risk}) — {summary}")
@@ -2942,7 +3095,8 @@ class TradingPipeline:
         On ex-div day, the stock's open drops by approximately the dividend
         per share — a mechanical move, not a thesis break. A tight stop set
         against normal price action can trigger for no real reason and kick
-        us out of a winner. This runs at midday the day BEFORE ex-div and
+        us out of a winner. This runs at midday the day BEFORE ex-div (at the
+        end of morning on half days, when midday/close are skipped) and
         lowers each relevant position's stop by the dividend amount so the
         mechanical gap doesn't touch it.
 
@@ -3086,11 +3240,7 @@ class TradingPipeline:
         """
         orders: list[dict] = []
         pending_protections: list[dict] = []
-        sweeper = self._sweeper()
-        core = self._core_beta()
-        _skip_syms = {s for s in (
-            getattr(sweeper, "symbol", None), getattr(core, "symbol", None),
-        ) if s}
+        _skip_syms = self._vehicle_symbols()
         for p in positions:
             if p.symbol in _skip_syms:
                 continue   # rule-managed vehicles are never auto-trimmed
@@ -3461,14 +3611,11 @@ class TradingPipeline:
         # REDUCE = midday reviewer trim (discretionary partial exit — a SELL
         # decision the reviewer owns and should be graded on). TAKE_PROFIT
         # stays out because it's rule-based, not a reviewer decision.
-        # Belt (audit round 2): the vehicle also exits under EMERGENCY_SELL
+        # Belt (audit round 2): the vehicles also exit under EMERGENCY_SELL
         # when the breaker liquidates everything — filter by SYMBOL here,
         # mirroring _build_post_exit_reality, so parking churn never reaches
         # the grading loop under any action name.
-        sweeper = self._sweeper()
-        sweep_symbol = sweeper.symbol if sweeper is not None else None
-        core = self._core_beta()
-        core_symbol = core.symbol if core is not None else None
+        vehicles = self._vehicle_symbols()
         sell_actions = ("SELL", "EMERGENCY_SELL", "FORCE_DELEVER", "REDUCE")
         out: list[dict] = []
         for row in all_rows:
@@ -3483,10 +3630,8 @@ class TradingPipeline:
             if sell_date < cutoff:
                 continue
             sym = row.get("symbol")
-            if sweep_symbol is not None and sym == sweep_symbol:
-                continue   # parking churn is not a graded decision
-            if core_symbol is not None and sym == core_symbol:
-                continue   # rule-managed beta is not a graded decision
+            if sym in vehicles:
+                continue   # rule-managed: not a graded decision
             sell_price = float(row.get("fill_price") or row.get("price") or 0) or 0.0
             if not sym or sell_price <= 0:
                 continue
@@ -3788,25 +3933,68 @@ class TradingPipeline:
         out.sort(key=lambda r: r["buy_date"], reverse=True)
         return out[:10]
 
+    # Neutral bands for scoring `tomorrow_bias` against SPY (%). About 44% of
+    # SPY sessions fall inside ±0.5%; ±1.5% is the 5-session equivalent.
+    _OUTLOOK_BAND_1D = 0.5
+    _OUTLOOK_BAND_5D = 1.5
+
+    def _session_closed_today(self) -> bool:
+        """True once today's regular session has closed (half days included).
+        Calendar unavailable → the regular 16:00 ET close, which is never
+        earlier than the real one."""
+        from datetime import datetime as _dt
+        now = et_now()
+        close = None
+        try:
+            close = self.broker.get_session_close()
+        except Exception as e:  # noqa: BLE001
+            logger.warning("session close lookup failed (assuming 16:00 ET): %s", e)
+        if not isinstance(close, _dt):
+            close = now.replace(hour=16, minute=0, second=0, microsecond=0)
+        return now >= close
+
+    def _completed_spy_closes(self, since: date) -> list[tuple[date, float]]:
+        """Raw SPY daily closes from `since` through the last COMPLETED
+        session, oldest first; [] when unavailable."""
+        today = et_today()
+        try:
+            closes = self.market.get_unadjusted_closes("SPY", since, today)
+            if not isinstance(closes, list):
+                return []
+            if closes and closes[-1][0] >= today and not self._session_closed_today():
+                closes = [c for c in closes if c[0] < today]
+            return closes
+        except Exception as e:  # noqa: BLE001
+            logger.warning("outlook_calibration: SPY closes unavailable: %s", e)
+            return []
+
     def _build_recent_outlook_calibration(self, lookback: int = 10) -> dict:
         """Evening's self-calibration — pairs its own past `tomorrow_bias`
-        predictions with the actual next-day return from daily_pnl.
+        predictions with what SPY did next (raw price return, close to close).
+
+        The bias is a call on the MARKET, so SPY is the only benchmark. It
+        used to be scored on daily_pnl.daily_return_pct, but the book is
+        mostly T-bills: NAV sat inside the neutral band on ~70% of sessions,
+        so "neutral" won by default and correct bearish calls scored 0%.
+        NAV's return rides along as `nav_return_pct`, information only.
 
         Returns a dict:
         {
           "samples": [{date, predicted_bias, predicted_conviction,
-                       actual_return_pct, matched: bool}, ...],
-          "bullish_hit_rate": float | None,
-          "bearish_hit_rate": float | None,
-          "high_conviction_hit_rate": float | None,
+                       actual_return_pct (SPY next session), matched: bool,
+                       fwd5_return_pct (SPY 5 sessions, compounded),
+                       trend_matched, nav_return_pct}, ...],
+          "bullish_hit_rate_pct": float | None,
+          "bearish_hit_rate_pct": float | None,
+          "high_conviction_hit_rate_pct": float | None,
           "n": int,
         }
-        Empty / None when there aren't enough pairs (first N days of run).
+        Empty when there aren't enough pairs (first N days of run). When SPY
+        closes are missing the scorecard is withheld (`spy_unavailable`),
+        never scored on NAV instead.
 
-        "Matched" for bullish = actual > 0, bearish = actual < 0, neutral =
-        within ±0.3%. This gives evening a deterministic mirror of its own
-        accuracy — it can't bullshit itself into pretending it's been right
-        when the numbers say otherwise.
+        "Matched": bullish = SPY above the band, bearish = below it, neutral =
+        inside it (±0.5% next session, ±1.5% over 5 sessions).
         """
         try:
             insights = self.db.get_recent_insights(limit=lookback + 5)
@@ -3815,88 +4003,83 @@ class TradingPipeline:
             return {"samples": [], "n": 0}
         if not insights:
             return {"samples": [], "n": 0}
+
+        from datetime import date as _date, timedelta as _td
+        dated: list[tuple[_date, dict]] = []
+        for ins in insights:
+            try:
+                dated.append((_date.fromisoformat(ins.get("date") or ""), ins))
+            except ValueError:
+                continue
+        if not dated:
+            return {"samples": [], "n": 0}
+
+        spy = self._completed_spy_closes(min(d for d, _ in dated) - _td(days=7))
+        if len(spy) < 2:
+            logger.warning("outlook_calibration: no SPY closes — scorecard withheld")
+            return {"samples": [], "n": 0, "spy_unavailable": True}
+        spy_dates = [d for d, _ in spy]
+        spy_px = [px for _, px in spy]
+
         try:
             pnl_rows = self.db.get_daily_pnl(limit=lookback + 10)
         except Exception as e:
             logger.warning("outlook_calibration: daily_pnl fetch failed: %s", e)
-            return {"samples": [], "n": 0}
-        pnl_by_date = {r["date"]: r.get("daily_return_pct") for r in (pnl_rows or [])}
+            pnl_rows = []
+        nav_by_date = {r["date"]: official_day_pnl(r)[1] for r in (pnl_rows or [])}
 
-        # Ordered trading-day series for multi-day (trend) forward returns. The
-        # next-day return is NOISE in a trending tape (flat up-days score a
-        # bullish call as a "miss"); a 5-session forward cumulative return is
-        # the directional scorecard evening should actually weigh, so it stops
-        # mis-learning a low next-day hit rate into "default neutral".
+        def _hit(bias: str, ret: float, band: float) -> bool:
+            if bias == "bullish":
+                return ret > band
+            if bias == "bearish":
+                return ret < -band
+            return -band <= ret <= band
+
         import bisect
-        _ordered = sorted(
-            ((d, r) for d, r in pnl_by_date.items() if r is not None),
-            key=lambda x: x[0],
+        # Sessions our own ledger recorded but Yahoo returned no close for: a
+        # return across one of them spans more sessions than its label says.
+        missing_spy = sorted(
+            set(nav_by_date) - {d.isoformat() for d in spy_dates}
         )
-        _ordered_dates = [d for d, _ in _ordered]
 
-        def _fwd_cumulative(pred_date_str: str, n: int = 5):
-            """Sum daily_return_pct over the first n trading days STRICTLY
-            after pred_date_str. Returns None unless the FULL n-session window
-            has resolved — a partial window (e.g. 1 of 5 days for a very recent
-            prediction) is just a relabeled next-day return, not a trend, so we
-            withhold it rather than feed a misleading number."""
-            i = bisect.bisect_right(_ordered_dates, pred_date_str)
-            window = _ordered[i:i + n]
-            if len(window) < n:
-                return None
-            return sum(r for _, r in window)
+        def _crosses_gap(start: date, end: date) -> bool:
+            return any(start.isoformat() < d < end.isoformat() for d in missing_spy)
 
-        from datetime import date as _date, timedelta as _td
         samples: list[dict] = []
-        for ins in insights:
-            pred_date_str = ins.get("date")
-            if not pred_date_str:
+        for pred_date, ins in dated:
+            # tomorrow_bias written on evening D predicts the next session.
+            # Without D's own close the return would span two sessions — skip.
+            i = bisect.bisect_right(spy_dates, pred_date)
+            if i == 0 or spy_dates[i - 1] != pred_date or i >= len(spy_px):
                 continue
-            try:
-                pred_date = _date.fromisoformat(pred_date_str)
-            except ValueError:
+            if _crosses_gap(pred_date, spy_dates[i]):
                 continue
-            # tomorrow_bias written on day D predicts day D+1's direction.
-            # But "D+1" has to be a trading day — so we find the NEXT daily_pnl
-            # row after pred_date. Simplest: try +1, +2, +3 days until hit.
-            actual = None
-            for delta in (1, 2, 3, 4):
-                cand = str(pred_date + _td(days=delta))
-                if cand in pnl_by_date:
-                    actual = pnl_by_date[cand]
-                    break
-            if actual is None:
-                continue
-
+            base = spy_px[i - 1]
+            actual = (spy_px[i] / base - 1) * 100
+            # 5-session forward return — the trend/direction metric. The
+            # next-day return is NOISE in a trending tape. Withheld (None)
+            # until the FULL 5-session window has resolved.
+            fwd5 = None
+            if i + 4 < len(spy_px) and not _crosses_gap(pred_date, spy_dates[i + 4]):
+                fwd5 = (spy_px[i + 4] / base - 1) * 100
             bias = (ins.get("tomorrow_bias") or "neutral").lower()
             conv = (ins.get("tomorrow_conviction") or "medium").lower()
-            # Match rule:
-            NEUTRAL_BAND = 0.3
-            if bias == "bullish":
-                matched = actual > NEUTRAL_BAND
-            elif bias == "bearish":
-                matched = actual < -NEUTRAL_BAND
-            else:  # neutral
-                matched = -NEUTRAL_BAND <= actual <= NEUTRAL_BAND
-            # 5-session forward cumulative return — the trend/direction metric.
-            fwd5 = _fwd_cumulative(pred_date_str, 5)
-            TREND_BAND = 0.75  # wider neutral band over 5 sessions than the 1d 0.3
-            if fwd5 is None:
-                trend_matched = None
-            elif bias == "bullish":
-                trend_matched = fwd5 > TREND_BAND
-            elif bias == "bearish":
-                trend_matched = fwd5 < -TREND_BAND
-            else:  # neutral
-                trend_matched = -TREND_BAND <= fwd5 <= TREND_BAND
+            matched = _hit(bias, actual, self._OUTLOOK_BAND_1D)
+            trend_matched = (
+                None if fwd5 is None else _hit(bias, fwd5, self._OUTLOOK_BAND_5D)
+            )
+            nav = nav_by_date.get(spy_dates[i].isoformat())
             samples.append({
-                "date": pred_date_str,
+                "date": pred_date.isoformat(),
                 "predicted_bias": bias,
                 "predicted_conviction": conv,
                 "actual_return_pct": round(actual, 2),
-                "matched": bool(matched),
+                "matched": matched,
                 "fwd5_return_pct": round(fwd5, 2) if fwd5 is not None else None,
-                "trend_matched": (None if trend_matched is None else bool(trend_matched)),
+                "trend_matched": trend_matched,
+                "nav_return_pct": (
+                    round(nav, 2) if isinstance(nav, (int, float)) else None
+                ),
             })
             if len(samples) >= lookback:
                 break
@@ -4157,10 +4340,15 @@ class TradingPipeline:
 
         For every realized exit in the window (SELL family + filled
         TRAIL_STOPs) at least `min_age_days` old, compare the exit price to
-        the live price. Returns None when there's nothing to audit.
+        the live price. Exits are dated by the broker fill (fill_at), not by
+        when a stop was placed. Protective stops with no trades row
+        (broker_stop_exits) are rule exits, so they get their own counts and
+        never enter the SELL statistics. Returns None when there's nothing
+        to audit.
 
         {"n": int, "n_higher_5pct": int, "avg_move_pct": float,
-         "worst": [{"symbol", "date", "move_pct"} × ≤3]}   # worst = ran most
+         "broker_stops": {"n", "n_higher_5pct", "avg_move_pct"},
+         "worst": [{"symbol", "date", "move_pct", "kind"} × ≤3]}   # worst = ran most
         """
         from datetime import datetime as _dt, timedelta, timezone
         try:
@@ -4171,33 +4359,51 @@ class TradingPipeline:
         now = _dt.now(timezone.utc)
         window_start = now - timedelta(days=lookback_days)
         age_cutoff = now - timedelta(days=min_age_days)
-        sweeper = self._sweeper()
-        sweep_symbol = sweeper.symbol if sweeper is not None else None
-        core = self._core_beta()
-        core_symbol = core.symbol if core is not None else None
+        since_utc, until_utc = (
+            d.strftime("%Y-%m-%d %H:%M:%S") for d in (window_start, now))
+        # A stop can rest for weeks: its placement row may be older than the
+        # rows above although it filled inside the window.
+        try:
+            trails = self.db.get_filled_trail_stops(since_utc, until_utc)
+            if isinstance(trails, list):
+                seen = {row.get("id") for row in rows}
+                rows = rows + [t for t in trails if t.get("id") not in seen]
+        except Exception as e:  # noqa: BLE001
+            logger.warning("post_exit_reality: trail-stop fetch failed: %s", e)
+        # Order ids already in trades are excluded by the query itself.
+        try:
+            stops = self.db.get_broker_stop_exits(since_utc=since_utc, until_utc=until_utc)
+            if isinstance(stops, list):
+                rows = rows + [
+                    {**b, "action": "BROKER_STOP", "fill_status": "filled",
+                     "fill_at": b.get("filled_at")}
+                    for b in stops
+                ]
+        except Exception as e:  # noqa: BLE001
+            logger.warning("post_exit_reality: broker stop fetch failed: %s", e)
+        sleeves = self._sleeve_symbols()
         exits: list[dict] = []
         for row in rows:
             action = (row.get("action") or "").upper()
             # Belt on top of the SWEEP_* action exclusion: an emergency
             # liquidation can exit the sweep vehicle under EMERGENCY_SELL —
             # a ~0% T-bill "move" is noise in a decision-quality audit.
-            if sweep_symbol is not None and (row.get("symbol") or "") == sweep_symbol:
+            # The core-beta symbol is rule-managed, not an LLM exit decision.
+            if (row.get("symbol") or "") in sleeves:
                 continue
-            if core_symbol is not None and (row.get("symbol") or "") == core_symbol:
-                continue   # rule-managed beta, not an LLM exit decision
             is_exit = (
                 action in self._EXIT_AUDIT_ACTIONS
                 or action.startswith("PARTIAL_SELL")
-                or (action == "TRAIL_STOP"
+                or (action in ("TRAIL_STOP", "BROKER_STOP")
                     and (row.get("fill_status") or "") == "filled")
             )
             if not is_exit:
                 continue
-            if action != "TRAIL_STOP" and (row.get("fill_status") or "") not in (
+            if action not in ("TRAIL_STOP", "BROKER_STOP") and (row.get("fill_status") or "") not in (
                 "filled", "submitted",
             ):
                 continue
-            ts = row.get("timestamp") or ""
+            ts = row.get("fill_at") or row.get("timestamp") or ""
             try:
                 dt = _dt.fromisoformat(ts.replace("Z", "+00:00")) if "T" in ts \
                     else _dt.strptime(ts, "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
@@ -4211,12 +4417,17 @@ class TradingPipeline:
             if not (isinstance(exit_px, (int, float)) and exit_px > 0):
                 continue
             exits.append({
-                "symbol": row.get("symbol"), "date": ts[:10],
+                "symbol": row.get("symbol"),
+                "date": dt.astimezone(ET).date().isoformat(),
                 "exit_px": float(exit_px),
+                "kind": {"TRAIL_STOP": "trailing stop",
+                         "BROKER_STOP": "broker stop, rule exit"}.get(action, "SELL"),
             })
         if not exits:
             return None
-        # Live prices — one broker call per distinct symbol, capped.
+        # Live prices — one broker call per distinct symbol, capped. The rows
+        # come from three queries, so order them: the newest exits keep a quote.
+        exits.sort(key=lambda e: e["date"], reverse=True)
         prices: dict[str, float] = {}
         for sym in list(dict.fromkeys(e["symbol"] for e in exits))[:max_symbols]:
             try:
@@ -4231,16 +4442,25 @@ class TradingPipeline:
             if cur is None:
                 continue
             moves.append({
-                "symbol": e["symbol"], "date": e["date"],
+                "symbol": e["symbol"], "date": e["date"], "kind": e["kind"],
                 "move_pct": round((cur - e["exit_px"]) / e["exit_px"] * 100, 1),
             })
         if not moves:
             return None
         moves.sort(key=lambda m: -m["move_pct"])
+
+        def _stats(group: list[dict]) -> dict:
+            return {
+                "n": len(group),
+                "n_higher_5pct": sum(1 for m in group if m["move_pct"] >= 5.0),
+                "avg_move_pct": round(
+                    sum(m["move_pct"] for m in group) / len(group), 1) if group else 0.0,
+            }
+
+        is_rule = [m["kind"] == "broker stop, rule exit" for m in moves]
         return {
-            "n": len(moves),
-            "n_higher_5pct": sum(1 for m in moves if m["move_pct"] >= 5.0),
-            "avg_move_pct": round(sum(m["move_pct"] for m in moves) / len(moves), 1),
+            **_stats([m for m, rule in zip(moves, is_rule) if not rule]),
+            "broker_stops": _stats([m for m, rule in zip(moves, is_rule) if rule]),
             "worst": moves[:3],
         }
 
@@ -4626,6 +4846,7 @@ class TradingPipeline:
             # Entry context
             entry_date: str | None = None
             entry_reasoning = ""
+            entry_invalid_if: str | None = None
             days_held: int | None = None
             try:
                 buy_row = self.db.get_symbol_last_buy(sym)
@@ -4641,7 +4862,8 @@ class TradingPipeline:
                         days_held = max(0, (et_today() - entry_d).days)
                     except (ValueError, TypeError):
                         days_held = None
-                entry_reasoning = (buy_row.get("reasoning") or "")[:300]
+                entry_invalid_if, thesis = split_entry_reasoning(buy_row.get("reasoning"))
+                entry_reasoning = thesis[:300]
 
             # P&L% (defensive — avg_entry could be zero for fresh positions)
             pnl_pct = None
@@ -4706,6 +4928,7 @@ class TradingPipeline:
                 "symbol": sym,
                 "entry_date": entry_date,
                 "entry_reasoning": entry_reasoning,
+                "entry_invalid_if": entry_invalid_if,
                 "days_held": days_held,
                 "entry_price": p.avg_entry,
                 "current_price": p.current_price,
@@ -4714,7 +4937,8 @@ class TradingPipeline:
                 "tech_trajectory": tech_trajectory,
                 "news_count_8w": news_count,
                 "latest_news_headlines": latest_news_headlines,
-                "recent_earnings_signal": earnings_map.get(sym),
+                "recent_earnings_signal": self._earnings_signal_line(
+                    sym, earnings_map.get(sym)),
                 "earnings_deep_dive": deep_dive,
                 "macro_sector_stance": macro_stance,
                 "valuation": valuation,
@@ -5054,10 +5278,15 @@ class TradingPipeline:
         # metric computation. Need ≥ 25 bars for a 20-day average volume
         # calculation, so we pad to that even if lookback_days is tight.
         bars_pad = max(lookback_days + 3, 25)
+        # Evening runs after the close, so the session that just finished
+        # belongs in the window (get_ohlcv stops at yesterday by default).
+        include_today = self._session_closed_today()
         bars_cache: dict[str, list] = {}
         for sym in all_syms:
             try:
-                bars = self.market.get_ohlcv(sym, lookback_days=bars_pad)
+                bars = self.market.get_ohlcv(
+                    sym, lookback_days=bars_pad, include_today=include_today,
+                )
             except Exception:
                 continue
             if bars and len(bars) >= 2:
@@ -5128,7 +5357,12 @@ class TradingPipeline:
             ta_rating, ta_date = tech_map.get(sym, (None, None))
             had_ta = ta_rating in ("buy", "strong_buy")
             news_headline = news_map.get(sym)
-            earnings_signal = earnings_map.get(sym)
+            earnings_line = self._earnings_signal_line(sym, earnings_map.get(sym))
+            # A filing that supports owning the name: on file, and it neither
+            # reads bearish nor leaves the sentiment out. Never true for ETFs.
+            earnings_ok = earnings_line != "n/a (ETF)" and (
+                (earnings_map.get(sym) or {}).get("sentiment") in ("bullish", "neutral")
+            )
 
             sector_stance = "unknown"
             try:
@@ -5160,13 +5394,9 @@ class TradingPipeline:
             # intact fundamental signal is the classic value-dip the
             # medium-long-term investor wants to catch. Flag it at the
             # snapshot level so the evening LLM's value_entry_missed
-            # classification is grounded, not just vibes.
-            has_fundamental_signal = (
-                news_headline is not None or earnings_signal is not None
-            )
-            value_entry_candidate = (
-                move_pct <= -8.0 and has_fundamental_signal
-            )
+            # classification is grounded, not just vibes. A headline alone is
+            # not evidence of intact fundamentals.
+            value_entry_candidate = move_pct <= -8.0 and earnings_ok
 
             snapshots.append(MissedOpportunitySnapshot(
                 symbol=sym,
@@ -5175,13 +5405,13 @@ class TradingPipeline:
                 held_during_window=(sym in held_set),
                 had_ta_signal=had_ta,
                 had_news_signal=(news_headline is not None),
-                had_earnings_signal=(earnings_signal is not None),
+                had_earnings_signal=earnings_ok,
                 source=source,
                 last_ta_rating=ta_rating,
                 last_ta_date=ta_date,
                 last_news_headline=news_headline,
                 theme_tags=theme_map.get(sym, [])[:4],
-                recent_earnings_signal=earnings_signal,
+                recent_earnings_signal=earnings_line,
                 macro_sector_tailwind=sector_stance,  # type: ignore[arg-type]
                 avg_dollar_volume_20d_m=avg_dvol_m,
                 volume_confirmation_ratio=vol_conf_ratio,
@@ -5191,6 +5421,7 @@ class TradingPipeline:
                 ps_ratio=ps_ratio,
                 valuation_signal=valuation_signal,  # type: ignore[arg-type]
                 value_entry_candidate=value_entry_candidate,
+                as_of=str(bars[-1].date),
             ))
 
         # Drop names we actually held during the window before sorting and
@@ -5225,12 +5456,8 @@ class TradingPipeline:
         from datetime import timedelta
         held: set[str] = {s.upper() for s in current_position_symbols if s}
         # Rule-managed vehicles are hidden from the caller's position list
-        # but ARE held — never let the digest flag SPY/SGOV as a "miss".
-        for accessor in (self._sweeper, self._core_beta):
-            obj = accessor()
-            sym = getattr(obj, "symbol", None) if obj is not None else None
-            if isinstance(sym, str) and sym:
-                held.add(sym.upper())
+        # but ARE held — never let the digest flag them as a "miss".
+        held |= {s.upper() for s in self._vehicle_symbols()}
         try:
             rows = self.db.get_trades(limit=500, executed_only=True)
         except Exception as exc:
@@ -5382,14 +5609,15 @@ class TradingPipeline:
                         bucket.append(tag)
         return out
 
-    def _missed_ops_earnings_signal(self) -> dict[str, str]:
-        """Most recent non-bearish earnings take per symbol from on-disk cache.
+    def _missed_ops_earnings_signal(self) -> dict[str, dict]:
+        """Latest earnings read per symbol from the on-disk cache, for every
+        filing at most 90 days old, bearish ones included.
 
-        Walks earnings_provider.manifest, skips abandoned entries, reads each
-        analysis file's head (first 600 chars) and passes any entry whose
-        head text contains no "bearish" token. Returns {symbol: snippet} where
-        snippet is a clipped first-sentence-ish summary the LLM can cite as
-        evidence for `fundamentals_mispricing` classification.
+        Returns {symbol: {sentiment, conviction, form, filing_date, thesis}}
+        parsed from the "Investment Implications" lines the earnings analyst
+        writes; `sentiment` is None when the file does not state one. It used
+        to skip bearish filings, so the prompt said "no recent filing" for
+        exactly the names whose filing argued against buying.
         """
         try:
             manifest = getattr(self.earnings_provider, "manifest", {}) or {}
@@ -5416,7 +5644,7 @@ class TradingPipeline:
             if symbol not in best or fd > best[symbol][0]:
                 best[symbol] = (fd, entry)
 
-        out: dict[str, str] = {}
+        out: dict[str, dict] = {}
         today = et_today()
         for symbol, (fd, entry) in best.items():
             try:
@@ -5434,18 +5662,37 @@ class TradingPipeline:
                 text = p.read_text()
             except OSError:
                 continue
-            head = text[:600]
-            m = re.search(r"^\s*-?\s*\*{0,2}Sentiment\*{0,2}\s*:\s*(\w+)",
-                          head, re.MULTILINE | re.IGNORECASE)
-            sentiment = (m.group(1).lower() if m else None)
-            if sentiment == "bearish":
-                continue
-            if sentiment is None and "bearish" in head.lower():
-                continue   # no structured line — keep the conservative fallback
-            snippet = head.replace("\n", " ").strip()[:140]
-            if snippet:
-                out[symbol] = snippet
+            head = text.split("## Full Analysis", 1)[0]
+
+            def _field(name: str) -> str | None:
+                m = re.search(rf"^\s*-?\s*\*{{0,2}}{name}\*{{0,2}}\s*:\s*(.+)",
+                              head, re.MULTILINE | re.IGNORECASE)
+                return m.group(1).strip() if m else None
+
+            sentiment = (_field("Sentiment") or "").lower()
+            out[symbol] = {
+                "sentiment": (
+                    sentiment if sentiment in ("bullish", "neutral", "bearish") else None
+                ),
+                "conviction": (_field("Conviction") or "?").lower(),
+                "form": entry.get("form_type") or "filing",
+                "filing_date": fd,
+                "thesis": (_field("Thesis") or "")[:160],
+            }
         return out
+
+    @staticmethod
+    def _earnings_signal_line(symbol: str, signal: dict | None) -> str | None:
+        """One prompt line for an earnings signal: 'bearish (high) 10-K
+        2026-11-23: <thesis>'. 'n/a (ETF)' for funds; None = no filing."""
+        from src.data.earnings import ETFS
+        if symbol.upper() in ETFS:
+            return "n/a (ETF)"
+        if not signal:
+            return None
+        line = (f"{signal['sentiment'] or 'sentiment not stated'} ({signal['conviction']}) "
+                f"{signal['form']} {signal['filing_date']}")
+        return f"{line}: {signal['thesis']}" if signal["thesis"] else line
 
     def _missed_ops_macro_sector_map(self) -> dict[str, str]:
         """Latest macro sector stance: {sector: bullish|neutral|bearish}.
@@ -5726,8 +5973,10 @@ class TradingPipeline:
                 return None
             return round((current_equity - start_value) / start_value * 100, 2)
 
-        # rows are ordered newest-first (DESC); rows[N] = N trading days ago.
-        # rows[0] is today, so "5 trading days ago" is rows[5], not rows[4].
+        # rows are newest-first. Every caller runs before the evening writes
+        # today's row and passes `last_equity` (the PRIOR close), so rows[0] is
+        # the same session as `current_equity` and rows[5] is exactly five
+        # sessions earlier. Shifting to rows[4] would make this a 4-day return.
         rolling_5d = _pct_change(5)
         rolling_20d = _pct_change(20)
 
@@ -5781,6 +6030,23 @@ class TradingPipeline:
                 continue
         return out
 
+    def _news_gap_hours(self) -> int | None:
+        """Hours since the previous session's 20:00 ET evening news run, plus
+        one, capped at 120. None when the calendar is unavailable (the news
+        provider then keeps its 24h / Monday 72h default)."""
+        from datetime import datetime, time as _time
+        try:
+            prev = self.broker.previous_trading_day()
+            if not isinstance(prev, date):
+                return None
+            last_run = datetime.combine(prev, _time(20, 0), tzinfo=ET)
+            # timestamp(): elapsed time, not wall-clock time, across a DST change.
+            hours = (et_now().timestamp() - last_run.timestamp()) / 3600
+            return min(math.ceil(hours + 1), 120)
+        except Exception as e:  # noqa: BLE001 — optional refinement
+            logger.warning("news gap lookup failed, using default lookback: %s", e)
+            return None
+
     def _run_news_update(self, run_id: str, session: str = "morning") -> "NewsIntelligenceReport | None":
         """Fetch news, run intelligence analysis, save report. Session-aware.
 
@@ -5792,7 +6058,8 @@ class TradingPipeline:
         each session's output is individually recoverable for audit / debug.
         """
         try:
-            news_items = self.news_provider.fetch_news()
+            news_items = self.news_provider.fetch_news(
+                min_lookback_hours=self._news_gap_hours())
             news_text = self.news_provider.format_for_prompt(news_items)
             stock_mentions = self.news_provider.tag_symbol_mentions(
                 news_items, self.config.trading.universe)
@@ -5827,6 +6094,9 @@ class TradingPipeline:
                 previous_narrative=previous_narrative,
                 session=session,
                 prior_session_report=prior_session_report,
+                # 72h on Mondays, more after a holiday: the prompt header
+                # must state the window the headlines really cover.
+                lookback_hours=self.news_provider.last_lookback_hours,
             )
             if intel_report:
                 report_dict = intel_report.model_dump()
@@ -6550,10 +6820,10 @@ class TradingPipeline:
         # risk-wise they're opposite.
         #
         # Tier key (lower = sells earlier):
-        #  -1 → cash-sweep vehicle (parked T-bills ARE cash — always the
-        #       first thing to liquidate; selling anything else first would
-        #       realize market risk to cover a deficit that parked cash
-        #       can cover for free)
+        #  <0 → cash-sweep vehicles (parked cash — always the first thing to
+        #       liquidate, a legacy holding before the current one; selling
+        #       anything else first would realize market risk to cover a
+        #       deficit that parked cash can cover for free), then core beta
         #   0 → long (effective_mul > 0)
         #   1 → inverse-ETF hedge (effective_mul < 0)
         # Within each tier, classic biggest-loser-first ordering:
@@ -6562,12 +6832,12 @@ class TradingPipeline:
         #   - then symbol alphabetical (deterministic across runs)
         from src.risk.rules import _effective_multiplier
         sweeper = self._sweeper()
-        sweep_symbol = sweeper.symbol if sweeper is not None else None
+        sweep_symbols = sweeper.symbols if sweeper is not None else ()
         core = self._core_beta()
         core_symbol = core.symbol if core is not None else None
         def _tier(p):
-            if sweep_symbol is not None and p.symbol == sweep_symbol:
-                return -1
+            if p.symbol in sweep_symbols:   # legacy holdings come first
+                return -1 - len(sweep_symbols) + sweep_symbols.index(p.symbol)
             if core_symbol is not None and p.symbol == core_symbol:
                 return -0.5   # index beta goes before any alpha position
             return 0 if _effective_multiplier(p.symbol) > 0 else 1
@@ -6582,7 +6852,7 @@ class TradingPipeline:
         for p in targets:
             if projected_proceeds >= deficit:
                 break
-            is_sweep = sweep_symbol is not None and p.symbol == sweep_symbol
+            is_sweep = p.symbol in sweep_symbols
             is_core = core_symbol is not None and p.symbol == core_symbol
             if (is_sweep or is_core) and p.current_price and p.current_price > 0:
                 # audit round 2: only unpark what the deficit needs (plus a
@@ -6850,7 +7120,11 @@ class TradingPipeline:
                     # dead-man probe doesn't read "research rows, no PM row"
                     # as a killed morning.
                     _dc.write_status("morning", "no_data")
-                    return {"status": "no_data", "orders": [], "run_id": run_id}
+                    return {
+                        "status": "no_data",
+                        "orders": self._half_day_ex_dividends(run_id),
+                        "run_id": run_id,
+                    }
 
                 # Phase 4 #1: decision stage — memory layers + PM + Constructor.
                 self._decision_stage(ctx)
@@ -7003,6 +7277,7 @@ class TradingPipeline:
 
             # days_held — from BUY timestamp; fall back to None.
             days_held = None
+            entry_date = None
             buy_ts = (buy or {}).get("timestamp")
             if buy_ts:
                 try:
@@ -7010,6 +7285,7 @@ class TradingPipeline:
                     from datetime import datetime as _dt
                     dt = _dt.fromisoformat(buy_ts.replace("Z", "+00:00")) if "T" in buy_ts \
                         else _dt.strptime(buy_ts, "%Y-%m-%d %H:%M:%S")
+                    entry_date = to_et(dt).date().isoformat()
                     days_held = (et_today() - to_et(dt).date()).days
                     days_held = max(0, days_held)
                 except Exception:
@@ -7068,6 +7344,10 @@ class TradingPipeline:
                 "target_breach_flag": target_breach_flag,
                 "atr_pct": atr_pct,
                 "stop_distance_atrs": stop_distance_atrs,
+                # Thesis text only, for holdings bought before today. The stop
+                # above stays the live broker stop, never this row's.
+                "entry_date": entry_date,
+                "entry_reasoning": (buy or {}).get("reasoning"),
             }
         return facts
 
@@ -7283,7 +7563,7 @@ class TradingPipeline:
             session_earnings = []
 
         # 3. LLM position review — memory-heavy, 6-step CoT.
-        macro_summary = self.macro.get_macro_summary()
+        macro_summary = self.macro.get_macro_summary(include_intraday=True)
         review = None
         # Pre-LLM orders (take-profit + ex-div) feed into the same bucket.
         orders = list(auto_tp_orders) + list(exdiv_orders)
@@ -7300,20 +7580,20 @@ class TradingPipeline:
             review_positions, core_pos = core.split_positions(review_positions)
             if core_pos is not None:
                 review_cash = review_cash + core.core_value([core_pos])
-            core_beta_note = core.note(positions, total_value)
+            core_beta_note = core.note(
+                self._net_out_todays_buys(positions), total_value,
+            )
         sweeper = self._sweeper()
         if sweeper is not None:
-            review_positions, parked = sweeper.split_positions(review_positions)
+            parked_usd = sweeper.parked_value(review_positions)
+            review_positions, _parked = sweeper.split_positions(review_positions)
             # ...and the cash side of that same contract: stripping the
             # vehicle from the position list while showing RAW cash told the
             # reviewer the book was ~all-in with a few hundred dollars spare,
             # when most of the equity was parked and instantly available. Its
             # de-lever mandate and weight reasoning both key off this number
             # (2026-07-16 audit; DecisionStage already credits it for the PM).
-            if parked is not None:
-                mv = parked.market_value
-                if isinstance(mv, (int, float)) and math.isfinite(mv) and mv > 0:
-                    review_cash = review_cash + mv
+            review_cash = review_cash + parked_usd
 
         if review_positions:
             # Sweep any straggler fills before building the reviewer prompt.
@@ -7325,9 +7605,14 @@ class TradingPipeline:
             # reconcile here is cheap (1 broker call per pending row) and
             # closes that gap. Codex r11 P2.
             self._reconcile_fills()
-            morning_trades = self.db.get_trades(
-                limit=50, today_only=True, executed_only=True,
-            )
+            # Vehicle rows out: a breaker tick sells the vehicles as
+            # EMERGENCY_SELL, which the prompt lists by symbol.
+            vehicles = self._vehicle_symbols()
+            morning_trades = [
+                t for t in self.db.get_trades(
+                    limit=50, today_only=True, executed_only=True,
+                ) if t.get("symbol") not in vehicles
+            ]
 
             # Reuse morning's macro_analysis from macro_store so the
             # reviewer sees the same regime the PM committed to today.
@@ -7362,7 +7647,7 @@ class TradingPipeline:
             trade_grade_summary = self._build_trade_grade_summary(lookback_days=14)
             # Same-day trim discipline — feeds the prompt + the executor.
             # See _symbols_already_trimmed_today for the AMZN-2026-05-04 origin.
-            already_trimmed_today = self._symbols_already_trimmed_today()
+            already_trimmed_today = self._symbols_already_trimmed_today() - vehicles
 
             yesterday_insights = self.db.get_latest_insights(before_date=session_date_key())
             recent_performance = self._compute_recent_performance(last_equity)
@@ -7782,6 +8067,17 @@ class TradingPipeline:
             logger.warning("intra coverage reconcile failed (non-fatal): %s", exc)
         self._reconcile_orphan_pending_submits()  # audit F4
 
+        # Early-close days (12-24 shuts at 13:00): the ticks to 16:00 would
+        # judge after-hours marks and could only cancel stops and submit sells
+        # that cannot fill. Protection upkeep above still runs. An unknown
+        # close (None) must never disarm the breaker.
+        session_close = self._session_close_or_none()
+        if session_close is not None and et_now() >= session_close:
+            logger.info("Intra check: session already closed at %s ET — breaker "
+                        "stands down", session_close.strftime("%H:%M"))
+            return {"status": "early_close", "run_id": run_id,
+                    "session_close_et": session_close.isoformat()}
+
         try:
             account = self.broker.get_account()
             positions = self.broker.get_positions()
@@ -7888,6 +8184,27 @@ class TradingPipeline:
             "run_id": run_id,
         }
 
+    def _session_close_equity_today(self) -> float | None:
+        """Equity at today's regular-session close (15Min history), or None."""
+        try:
+            value = self.broker.get_session_close_equity(self.broker.get_session_close())
+        except Exception as e:  # noqa: BLE001 — must not cost the close backfill
+            logger.warning("session-close equity lookup failed: %s", e)
+            return None
+        return value if isinstance(value, float) else None
+
+    def _no_session_between(self, prev_date: str, today_str: str) -> bool:
+        """True when no trading day lies strictly between the two dates, so
+        their closes are consecutive. Unknown calendar → False."""
+        from datetime import timedelta as _td
+        day, end = date.fromisoformat(prev_date), date.fromisoformat(today_str)
+        if not 0 < (end - day).days <= 7:
+            return False
+        while (day := day + _td(days=1)) < end:
+            if day.weekday() < 5 and self.broker.is_trading_day(on_date=day) is not False:
+                return False
+        return True
+
     def run_evening(self) -> dict:
         ctx = RunContext.start("evening")
         run_id = ctx.run_id
@@ -7932,14 +8249,25 @@ class TradingPipeline:
         ctx.last_equity = last_equity
         ctx.daily_pnl = daily_pnl
 
-        # LLM view: hide the cash-sweep vehicle from evening's position
+        # Sweep submitted orders before building the evening prompt so
+        # canceled/expired orders do not get narrated as real trades, and
+        # partial terminal fills are reflected in the trade list — and so the
+        # rule-managed notes below see today's sleeve fills.
+        self._reconcile_fills()
+        self._sync_broker_stop_exits()  # audit 2026-12 #13
+
+        # Today's P&L per position from the fill price for shares bought today.
+        positions = self._net_out_todays_buys(positions)
+
+        # LLM view: hide the cash-sweep vehicles from evening's position
         # narratives (facts / thesis-health / missed-ops held-set) — parked
-        # T-bills have no thesis to review. ctx keeps broker truth.
+        # cash has no thesis to review. ctx keeps broker truth.
         sweeper = self._sweeper()
         sweep_note = ""
         if sweeper is not None:
             try:
-                sweep_note = sweeper.note(positions)
+                sweep_note = sweeper.note(
+                    positions, fills_line=self._rule_managed_fills_line)
             except Exception as e:  # noqa: BLE001 — a note never fails evening
                 logger.warning("evening: sweep note failed: %s", e)
             positions, _parked = sweeper.split_positions(positions)
@@ -7947,13 +8275,123 @@ class TradingPipeline:
         core = self._core_beta()
         if core is not None:
             core_beta_note = core.note(positions, total_value)
+            core_beta_note += self._rule_managed_fills_line(core.symbol)
             positions, _core_pos = core.split_positions(positions)
 
-        # Sweep submitted orders before building the evening prompt so
-        # canceled/expired orders do not get narrated as real trades, and
-        # partial terminal fills are reflected in the trade list.
-        self._reconcile_fills()
-        self._sync_broker_stop_exits()  # audit 2026-12 #13
+        # True close-to-close ("4pm-to-4pm") P&L. account.last_equity is the
+        # PRIOR day's close (stale at the 20:00 ET evening run), and
+        # total_value here is the 8pm after-hours value — neither gives today's
+        # official 4pm close. Alpaca portfolio_history (extended_hours=False)
+        # does, except that today's 1D point is stamped 20:00 ET and is never
+        # there yet at ~20:07 — then the 15Min series supplies today's close.
+        # We report the clean close-to-close P&L when available; on any gap
+        # we fall back to the real-time diff. Runs before the LLM inputs are
+        # built so tonight's history readers see the backfilled closes.
+        #
+        # official_close (1D value only) is what gets STORED. The 15Min value
+        # differs by a few dollars and backfill only fills NULLs, so storing
+        # it would lock the unofficial figure in.
+        equity_close = None
+        official_close = None
+        pnl_4pm = None
+        pnl_4pm_pct = None
+        try:
+            closes = self.broker.get_recent_daily_closes(lookback_days=10)
+            if closes and closes[-1][0] == today_str:
+                equity_close = official_close = closes[-1][1]
+                prev_close = closes[-2][1] if len(closes) >= 2 else None
+                # Guard > 0: a negative prior close (corrupted data / underwater
+                # account) would flip the sign of the return %; leave pnl_4pm
+                # None so the headline falls back to the real-time path.
+                if prev_close and prev_close > 0:
+                    pnl_4pm = equity_close - prev_close
+                    pnl_4pm_pct = pnl_4pm / prev_close * 100
+            elif closes:
+                prev_date, prev_close = closes[-1]
+                close_now = self._session_close_equity_today()
+                if (
+                    close_now is not None and prev_close > 0
+                    and self._no_session_between(prev_date, today_str)
+                ):
+                    equity_close = close_now
+                    pnl_4pm = equity_close - prev_close
+                    pnl_4pm_pct = pnl_4pm / prev_close * 100
+                else:
+                    logger.info(
+                        "4pm snapshot: portfolio_history latest date %s != today %s "
+                        "(API lag?) — evening uses the real-time P&L fallback",
+                        prev_date, today_str,
+                    )
+            # Self-heal: when portfolio_history is a day behind at the
+            # 20:00 ET evening run (the "API lag?" branch above), that
+            # evening's equity_close landed NULL — but by a LATER evening
+            # the API has caught up on those dates, which are still inside
+            # this lookback window. Backfill any still-NULL rows now.
+            # today_str is excluded because today's row is owned by the
+            # branches above + save_evening_snapshot below: when today's
+            # bar is present the first branch already uses it as the
+            # official close, and when it's absent there is nothing to
+            # backfill yet.
+            prev_point: tuple[str, float] | None = None
+            for d, close_val in closes:
+                prior, prev_point = prev_point, (d, close_val)
+                if d >= today_str:
+                    continue
+                # Mirror the `prev_close > 0` guard above: Alpaca
+                # portfolio_history can emit 0.0 (pre-funding / account
+                # reset) or non-finite points, and a backfilled value is
+                # permanent (the fill targets NULL-only rows, so a bad
+                # write can never be corrected by a later run) — never
+                # freeze a corrupt equity in. NaN must be caught here
+                # anyway: sqlite binds it as NULL, which would make
+                # backfill report success while storing nothing.
+                if not (math.isfinite(close_val) and close_val > 0):
+                    logger.warning(
+                        "equity_close backfill skipped for %s: suspect "
+                        "equity value %r", d, close_val,
+                    )
+                    continue
+                try:
+                    if self.db.backfill_equity_close(d, close_val):
+                        logger.info(
+                            "equity_close backfilled for %s = %.2f (API lag self-heal)",
+                            d, close_val,
+                        )
+                except Exception as exc:
+                    logger.warning("equity_close backfill failed for %s: %s", d, exc)
+                # Missing-row self-heal (2026-12-13 audit #37): a trading day
+                # whose evening crashed before its write (06-08..06-10) left
+                # no daily_pnl row at all, and nothing ever filled it —
+                # _compute_recent_performance's rows[5]/rows[20] windows
+                # silently stretch by a day per gap. portfolio_history only
+                # has points for trading days; daily_pnl is computed from
+                # the consecutive closes (both validated like above).
+                # INSERT OR IGNORE never touches an existing row.
+                if prior is None:
+                    continue
+                prev_d, prev_val = prior
+                if not (math.isfinite(prev_val) and prev_val > 0):
+                    continue
+                try:
+                    if date.fromisoformat(d).weekday() >= 5:
+                        continue
+                    day_pnl = close_val - prev_val
+                    if self.db.insert_missing_daily_pnl(
+                        date=d,
+                        total_value=close_val,
+                        daily_pnl=day_pnl,
+                        daily_return_pct=day_pnl / prev_val * 100,
+                        equity_close=close_val,
+                    ):
+                        logger.warning(
+                            "daily_pnl row was MISSING for %s — backfilled from "
+                            "portfolio_history (close %.2f, prev %s %.2f)",
+                            d, close_val, prev_d, prev_val,
+                        )
+                except Exception as exc:
+                    logger.warning("daily_pnl gap backfill failed for %s: %s", d, exc)
+        except Exception as e:
+            logger.warning("4pm snapshot fetch failed: %s — using real-time P&L", e)
 
         # Phase 4 #5: daily_pnl write is deferred to the atomic
         # save_evening_snapshot() below, along with insights. Doing both in
@@ -7973,13 +8411,12 @@ class TradingPipeline:
             evening_earnings = []
 
         # 3. LLM evening analysis — daily review and tomorrow outlook
-        macro_summary = self.macro.get_macro_summary()
+        macro_summary = self.macro.get_macro_summary(include_intraday=True)
         # Sweep churn (SWEEP_BUY/SWEEP_SELL) is cash parking, not a trading
         # decision — narrating it to the evening analyst would feed the
         # learning loops noise (review finding). Fetch extra rows so the
         # filter doesn't shrink the real-trade view.
-        _core_sym = core.symbol if core is not None else None
-        _sweep_sym = sweeper.symbol if sweeper is not None else None
+        vehicles = self._vehicle_symbols()
         today_trades = [
             self._actualize_trade_row(t)
             # by_fill_time: a GTC stop placed days ago that the broker filled
@@ -7991,7 +8428,7 @@ class TradingPipeline:
             if (t.get("action") or "") not in (
                 "SWEEP_BUY", "SWEEP_SELL", "CORE_BETA_BUY", "CORE_BETA_SELL",
             )
-            and (t.get("symbol") or "") not in {s for s in (_core_sym, _sweep_sym) if s}
+            and (t.get("symbol") or "") not in vehicles
         ][:20]
         # Broker-triggered stop exits (audit 2026-12 #13/#14) and a
         # deterministic P&L reconciliation (#24) — both computed, no LLM.
@@ -7999,6 +8436,15 @@ class TradingPipeline:
         pnl_reconciliation = self._build_pnl_reconciliation(
             ctx.positions, daily_pnl, stop_exits,
         )
+        # The reconciliation runs on the live broker difference, so the clean
+        # figure is a separate labelled line, not a replacement.
+        if pnl_4pm is not None:
+            pnl_reconciliation = "\n- ".join(filter(None, (
+                pnl_reconciliation,
+                "Regular-session P&L, close to close (no after-hours "
+                f"moves): ${pnl_4pm:+,.2f} ({pnl_4pm_pct:+.2f}%). The Daily P&L "
+                "above is the evening mark and includes after-hours moves.",
+            )))
         # Feed yesterday's insights back so evening can grade its own prior outlook
         # against today's reality — enables calibration over time.
         prior_outlook = self.db.get_latest_insights(before_date=today_str)
@@ -8134,104 +8580,6 @@ class TradingPipeline:
             cache_read_tokens=getattr(ev_result, "cache_read_tokens", None),
         )
 
-        # True close-to-close ("4pm-to-4pm") P&L. account.last_equity is the
-        # PRIOR day's close (stale at the 20:00 ET evening run), and
-        # total_value here is the 8pm after-hours value — neither gives today's
-        # official 4pm close. Alpaca portfolio_history (extended_hours=False)
-        # does: its latest 1D point is today's regular-session close. We report
-        # the clean close-to-close P&L when available and store today's close
-        # for the audit trail; on any gap we fall back to the real-time diff.
-        equity_close = None
-        pnl_4pm = None
-        pnl_4pm_pct = None
-        try:
-            closes = self.broker.get_recent_daily_closes(lookback_days=10)
-            if closes and closes[-1][0] == today_str:
-                equity_close = closes[-1][1]
-                prev_close = closes[-2][1] if len(closes) >= 2 else None
-                # Guard > 0: a negative prior close (corrupted data / underwater
-                # account) would flip the sign of the return %; leave pnl_4pm
-                # None so the headline falls back to the real-time path.
-                if prev_close and prev_close > 0:
-                    pnl_4pm = equity_close - prev_close
-                    pnl_4pm_pct = pnl_4pm / prev_close * 100
-            elif closes:
-                logger.info(
-                    "4pm snapshot: portfolio_history latest date %s != today %s "
-                    "(API lag?) — evening uses the real-time P&L fallback",
-                    closes[-1][0], today_str,
-                )
-            # Self-heal: when portfolio_history is a day behind at the
-            # 20:00 ET evening run (the "API lag?" branch above), that
-            # evening's equity_close landed NULL — but by a LATER evening
-            # the API has caught up on those dates, which are still inside
-            # this lookback window. Backfill any still-NULL rows now.
-            # today_str is excluded because today's row is owned by the
-            # branches above + save_evening_snapshot below: when today's
-            # bar is present the first branch already uses it as the
-            # official close, and when it's absent there is nothing to
-            # backfill yet.
-            prev_point: tuple[str, float] | None = None
-            for d, close_val in closes:
-                prior, prev_point = prev_point, (d, close_val)
-                if d >= today_str:
-                    continue
-                # Mirror the `prev_close > 0` guard above: Alpaca
-                # portfolio_history can emit 0.0 (pre-funding / account
-                # reset) or non-finite points, and a backfilled value is
-                # permanent (the fill targets NULL-only rows, so a bad
-                # write can never be corrected by a later run) — never
-                # freeze a corrupt equity in. NaN must be caught here
-                # anyway: sqlite binds it as NULL, which would make
-                # backfill report success while storing nothing.
-                if not (math.isfinite(close_val) and close_val > 0):
-                    logger.warning(
-                        "equity_close backfill skipped for %s: suspect "
-                        "equity value %r", d, close_val,
-                    )
-                    continue
-                try:
-                    if self.db.backfill_equity_close(d, close_val):
-                        logger.info(
-                            "equity_close backfilled for %s = %.2f (API lag self-heal)",
-                            d, close_val,
-                        )
-                except Exception as exc:
-                    logger.warning("equity_close backfill failed for %s: %s", d, exc)
-                # Missing-row self-heal (2026-12-13 audit #37): a trading day
-                # whose evening crashed before its write (06-08..06-10) left
-                # no daily_pnl row at all, and nothing ever filled it —
-                # _compute_recent_performance's rows[5]/rows[20] windows
-                # silently stretch by a day per gap. portfolio_history only
-                # has points for trading days; daily_pnl is computed from
-                # the consecutive closes (both validated like above).
-                # INSERT OR IGNORE never touches an existing row.
-                if prior is None:
-                    continue
-                prev_d, prev_val = prior
-                if not (math.isfinite(prev_val) and prev_val > 0):
-                    continue
-                try:
-                    if date.fromisoformat(d).weekday() >= 5:
-                        continue
-                    day_pnl = close_val - prev_val
-                    if self.db.insert_missing_daily_pnl(
-                        date=d,
-                        total_value=close_val,
-                        daily_pnl=day_pnl,
-                        daily_return_pct=day_pnl / prev_val * 100,
-                        equity_close=close_val,
-                    ):
-                        logger.warning(
-                            "daily_pnl row was MISSING for %s — backfilled from "
-                            "portfolio_history (close %.2f, prev %s %.2f)",
-                            d, close_val, prev_d, prev_val,
-                        )
-                except Exception as exc:
-                    logger.warning("daily_pnl gap backfill failed for %s: %s", d, exc)
-        except Exception as e:
-            logger.warning("4pm snapshot fetch failed: %s — using real-time P&L", e)
-
         # Save daily_pnl + insights atomically (Phase 4 #5). If the LLM
         # failed (analysis is None), still record the P&L number so the
         # audit trail is complete — just with empty insights fields.
@@ -8258,7 +8606,7 @@ class TradingPipeline:
                 date=today_str,
                 total_value=total_value, daily_pnl=daily_pnl,
                 daily_return_pct=daily_return_pct,
-                equity_close=equity_close,
+                equity_close=official_close,
                 tomorrow_outlook=analysis.tomorrow_outlook,
                 lessons=analysis.lessons,
                 suggested_actions=analysis.suggested_actions,
@@ -8283,7 +8631,7 @@ class TradingPipeline:
                 total_value=total_value,
                 daily_pnl=daily_pnl,
                 daily_return_pct=daily_return_pct,
-                equity_close=equity_close,
+                equity_close=official_close,
             )
 
         # Housekeeping: drop agent_logs older than 2 years (full_response bloats the DB
@@ -8554,7 +8902,7 @@ class TradingPipeline:
         *,
         force: bool = False,
         period_end=None,
-        lookback_days: int = 90,
+        lookback_days: int | None = None,
         evolution_root: str = "data/evolution",
         prompts_dir: str | Path | None = None,
     ) -> dict:

@@ -27,6 +27,7 @@ import logging
 from dataclasses import dataclass
 
 from src.models import Position, TargetPosition, TechAnalysisResult, TradeDecision
+from src.util.entry_reasoning import build_entry_reasoning
 
 logger = logging.getLogger(__name__)
 
@@ -269,6 +270,17 @@ class PortfolioConstructor:
                 "wash trade", target.symbol, current_pct, target_pct,
             )
             return None
+        # Long-only: a positive target can only become a BUY, so a new name
+        # Tech rates sell is a bearish view written as a long (PM "short" on
+        # DE, 2026-10-09). Held names keep their normal trim/close/hold path.
+        if (current_pct < self.cfg.new_position_floor_pct
+                and analysis is not None
+                and analysis.rating in ("sell", "strong_sell")):
+            logger.warning(
+                "Constructor: BUY %s dropped — Tech rates it %s and the book is "
+                "long-only (target %.1f%%)", target.symbol, analysis.rating, target_pct,
+            )
+            return None
         # Resolve entry price — prefer live market, fall back to TA's call,
         # last-resort reject.
         entry_price = 0.0
@@ -398,11 +410,10 @@ class PortfolioConstructor:
         if allocation_pct <= 0:
             return None
 
-        reasoning = target.thesis
-        if target.thesis_invalid_if:
-            reasoning += f" (invalid if: {target.thesis_invalid_if})"
-        if target.catalyst:
-            reasoning += f" (catalyst: {target.catalyst})"
+        # Condition first: appended last, it was what the length cap cut off.
+        reasoning = build_entry_reasoning(
+            target.thesis, target.thesis_invalid_if, target.catalyst,
+        )
 
         # audit 2026-12 #11: R/R at the price this BUY will actually be
         # executed at (live market + the entry pad ExecutionStage adds), not
@@ -433,7 +444,7 @@ class PortfolioConstructor:
             entry_price=entry_price,
             stop_loss=stop_loss,   # already rounded + validated above
             take_profit=take_profit,
-            reasoning=reasoning[:500],
+            reasoning=reasoning,
             rr_executable=rr_executable,
             rr_ta=rr_ta,
         )

@@ -398,6 +398,47 @@ def test_extract_text_real_10q_financials_are_statements_not_toc(tmp_path, name,
                          mdna, _re.I)
 
 
+@pytest.mark.parametrize("name,first_line,lines", [
+    # Heading split inside a word: "CONDENSED CONSOLIDATED S|TATEMENTS OF OPERATIONS".
+    ("ORCL_10-Q_2026-12-15.html.gz", "For the Three and Six Months Ended",
+     ["Cloud", "Total operating expenses", "Net income"]),
+    # "STATEMENTS|OF|CONSOLIDATED|INCOM|E", with 16.5K zero-width characters.
+    ("DE_10-K_2026-12-17.html.gz", "For the Years Ended",
+     ["Net sales", "Cost of sales", "Net Income Attributable to Deere"]),
+    # "Consolidated Condensed Statements of Operations".
+    ("OXY_10-Q_2026-11-09.html.gz", "Occidental Petroleum Corporation",
+     ["Net sales", "Oil and gas"]),
+    # Single "Consolidated Statement of Comprehensive Income"; the subsidiaries'
+    # "Statement of Net Income" pages follow it and must not win.
+    ("WMB_10-Q_2026-11-02.html.gz", "(Unaudited)",
+     ["Service revenues", "Product sales", "per-share amounts"]),
+])
+def test_extract_text_finds_primary_statement_under_unusual_heading(
+        tmp_path, name, first_line, lines):
+    out = _extract_fixture(tmp_path, name)
+    fin = _sections(out)["FINANCIAL STATEMENTS"]
+    fin = " ".join(fin.split())
+    assert fin.startswith(first_line)
+    for line in lines:
+        assert line in fin[:6000]
+    assert not _re.search("[\u200b\u2060\ufeff]", out)
+
+
+def test_extract_text_income_statement_title_ignores_prose_mentions(tmp_path):
+    """MSFT / COP / MS title it "Income Statements". Its prose uses the words
+    too ("income statement line items ..."), before a denser table."""
+    from src.data.earnings import EarningsDataProvider
+    note = ("The standard requires disaggregation, in a separate note, of certain "
+            "income statement captions, in millions, for the years ended June 30\n"
+            + "".join(f"Row {i}\n1,{i:03d}\n2,{i:03d}\n" for i in range(40)))
+    stmt = ("INCOME STATEMENTS\n(In millions, except per share amounts)\n"
+            "Three Months Ended\nRevenue\n$\n778\n"
+            + "".join(f"Line {i}\n9,{i:03d}\n" for i in range(20)))
+    p = EarningsDataProvider(data_dir=str(tmp_path / "earnings"))
+    fin = p._extract_key_sections(note + stmt)["financial_statements"]
+    assert fin.startswith("(In millions, except per share amounts)")
+
+
 def test_extract_text_mrvl_picks_statement_over_adjacent_toc_entry(tmp_path):
     """MRVL's TOC entry sits ~2.7K chars before the real statement, so a
     plain 'numerics in the next 3K chars' ranking favoured the TOC. The

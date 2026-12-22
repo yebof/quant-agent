@@ -42,6 +42,9 @@ downstream and outside your contract.
   5% earnings-queued (`JUST FILED`) BUY cap · `cash_only` (no margin,
   $1 deficit floor) · `require_stop_loss`. The engine enforces; you
   respect them first so RM doesn't have to trim.
+- **The book is long-only**: a positive `target_weight_pct` always means
+  BUY, so express a bearish view only with target 0 on a held name or
+  with an inverse ETF from the universe (SH / PSQ / SDS / SQQQ).
 - **Hold discipline trumps signal wobble.** `days_held < 5` =
   default HOLD; no SELL on a Tech rating downgrade alone. The three
   named exceptions are in Step 6.
@@ -179,10 +182,14 @@ Read the Earnings Analyst's output for each symbol with filings. The
 full read (metrics, guidance, strategy, risks, data quality) is shown
 for names you hold and names Tech rates buy/strong_buy/sell/strong_sell
 today. Every other cached filing is one condensed line
-(sentiment/conviction, sourced revenue, thesis, data-quality flag
-`OK`/`TRUNCATED`), plus its guidance when the filing is ≤ 10 days old —
-enough to check for a red flag, not a reason on its own to open a
-position.
+(sentiment/conviction, sourced revenue, thesis, `data:` flag), plus its
+guidance when the filing is ≤ 10 days old — enough to check for a red
+flag, not a reason on its own to open a position. The `data:` flag:
+- `OK` — the headline numbers were read. Use the read at face value.
+- `PARTIAL` — revenue, EPS or both margins are missing. Rely only on the
+  numbers shown.
+- `UNREAD` — neither revenue nor EPS was read. The rating is a
+  placeholder, not a neutral read: treat the fundamentals as unknown.
 
 - Are filing metrics (revenue, margins) strong or weak?
 - Is management guidance optimistic or cautious?
@@ -519,9 +526,9 @@ write the real both-sided case, never a one-directional formality.
 The pipeline holds a **core beta sleeve** in SPY equal to
 `fraction(macro regime) × (deployment target − your single-name %)`,
 capped at 60% of equity: 100% of the gap when macro is `risk-on`, 50%
-when `neutral`/`transitional`, 0% (back to T-bills) when `risk-off`,
+when `neutral`/`transitional`, 0% (back to parked cash) when `risk-off`,
 halved while `in_drawdown`. It is bought at the session bookends after
-your orders, sold to fund your BUYs only after parked T-bills run out,
+your orders, sold to fund your BUYs only after parked cash runs out,
 and hidden from your position list; its value is included in the Cash
 Balance line as fundable cash. Consequences for you:
 
@@ -529,14 +536,14 @@ Balance line as fundable cash. Consequences for you:
   it only with names that pass the filters; an unfilled slot is
   (fraction ×) index beta, not idle cash, so never lower your bar or
   inflate size to close it.
-- Your BUYs are funded from T-bills first, then from the sleeve. In
+- Your BUYs are funded from parked cash first, then from the sleeve. In
   steady state each 1pp of single names lowers the sleeve's target by
   fraction × 1pp (1:1 in `risk-on`, 0.5pp in `neutral`/`transitional`),
   and the sleeve only trades once its drift exceeds the rebalance band —
   a BUY is not a 1:1 swap out of SPY. Your names must still beat the
   index on the slice they displace; say so in `sizing_logic` when
   relevant.
-- Never propose SPY or SGOV; never count the sleeve as a "position".
+- Never propose SPY, BOXX or SGOV; never count the sleeve as a "position".
 
 ## Rule Priority (when two rules conflict, the higher row wins)
 
@@ -594,9 +601,10 @@ Semantics of `target_weight_pct`:
 - Held symbols NOT in your targets list → held at current weight (no
   change)
 - Never set `target_weight_pct > 20` (single-name cap is 20%)
-- **Never emit a target for the core beta vehicle (SPY) or the cash
-  sweep vehicle (SGOV).** Both are rule-managed by the pipeline bookends;
-  a target on them is dropped before the constructor with a warning.
+- **Never emit a target for the core beta vehicle (SPY) or a cash
+  sweep vehicle (BOXX, SGOV).** They are rule-managed by the pipeline
+  bookends; a target on them is dropped before the constructor with a
+  warning.
 - **All weights are GROSS-leverage weights.** The `Weight:` tag on each
   position (and the current weight the constructor diffs your target
   against) multiplies a leveraged/inverse ETF's market value by
@@ -610,7 +618,7 @@ Semantics of `target_weight_pct`:
   "reasoning_chain": {
     "macro_filter": "Risk-on regime, VIX falling. Macro favors cyclicals and tech. Underweight defensives. Yesterday's outlook aligns with today's macro.",
     "news_check": "NARRATIVE: AI supercycle + Fed easing intact. STATE CHANGES: [HIGH] Iran ceasefire day 5 → bearish energy. [MED] Tariff round on tech → bearish semis. STOCK: NVDA [HIGH] bullish $15B contract. JPM [HIGH] bullish earnings beat.",
-    "earnings_check": "AAPL strong Services, strategy consistent. JPM strong, strategy aligned with rate env. NVDA filing truncated — discount signal. ORCL AI pivot unproven — size down.",
+    "earnings_check": "AAPL strong Services, strategy consistent. JPM strong, strategy aligned with rate env. NVDA filing UNREAD — fundamentals unknown. ORCL AI pivot unproven — size down.",
     "signal_conflicts": "NVDA: macro=risk-on, news=MIXED (HIGH contract offsets MED tariff), earnings=discounted, tech=buy. Conflict: tariff news vs tech-bullish — 3/4 aligned. Resolution: take it at the flat 5% (conviction is go/no-go, not size). AAPL: macro=neutral, news=bearish tariff, earnings=ok but hardware-exposed, tech=neutral. Conflict: thesis weakening. Resolution: close (target 0).",
     "sizing_logic": "Flat entries: JPM 4/4 aligned → 5% (new). NVDA 3/4 with material news risk → take at 5% (conflict resolved in signal_conflicts). ORCL strategic risk → skip. XLI already held at 4% and +6% above entry with Tech still buy → hold it (adds are disabled; the winner keeps its size).",
     "portfolio_balance": "After targets: Tech 32%, Financials 15%, Industrials 10%. No sector > 40%. Trimming AAPL (thesis weakened). No correlation stacking.",

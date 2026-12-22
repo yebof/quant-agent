@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import logging
 import threading
+import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from typing import TYPE_CHECKING
@@ -67,6 +68,8 @@ _DEFAULT_ENTRY_LIMIT_PAD = 0.0025
 # 1.5 because the RM may go under 1.5 for a named catalyst, which code can't
 # judge; nothing below 1.2 is a trade anyone approved on purpose.
 _MIN_EXECUTABLE_RR = 1.2
+# A funding wait longer than this makes `price_map` too old to price BUYs off.
+_FUNDING_WAIT_STALE_PRICE_S = 15.0
 
 
 def _entry_limit_pad(pipeline) -> float:
@@ -127,6 +130,18 @@ def _apply_scale_all_buys(decisions, verdict) -> tuple[list, float]:
     return scaled, scale
 
 
+# Share of the universe lacking the newest daily bar at which the tech input
+# as a whole counts as stale. One halted or renamed ticker must not trip it.
+_STALE_BARS_SHARE = 0.25
+
+
+def _is_data_degraded(data_status: dict[str, str]) -> bool:
+    """Whether RM gets the (non-blocking) data_degraded advisory: two bad
+    sources, or stale daily bars alone, since every rating rests on them."""
+    degraded = [v for v in data_status.values() if v not in ("ok", "empty")]
+    return len(degraded) >= 2 or data_status.get("tech") == "stale"
+
+
 class MorningResearchStage:
     """Parallel data + LLM fan-out at morning open.
 
@@ -178,6 +193,21 @@ class MorningResearchStage:
         self._has_actionable_signal = has_actionable_signal_fn
         self._run_news_update = run_news_update_fn
         self._load_earnings_analyses = load_earnings_analyses_fn
+
+    def _bars_are_stale(self, ctx: RunContext) -> bool:
+        """True when a large share of the universe still lacks the previous
+        session's bar after the Alpaca repair (or has no bars at all)."""
+        universe = set(self.config.trading.universe)
+        stale = getattr(self.market, "stale_symbols", None)
+        stale = stale if isinstance(stale, set) else set()
+        lacking = (stale & universe) | (universe - set(ctx.symbols_bars))
+        if not universe or len(lacking) < _STALE_BARS_SHARE * len(universe):
+            return False
+        logger.error(
+            "Daily bars STALE: %d/%d symbols lack the previous session's bar "
+            "(e.g. %s)", len(lacking), len(universe), ", ".join(sorted(lacking)[:10]),
+        )
+        return True
 
     def run(self, ctx: RunContext) -> RunContext:
         logger.info("=== Stage: MorningResearch ===")
@@ -340,6 +370,8 @@ class MorningResearchStage:
             analyses_map, ta_result = tech_future.result()
             analyses = list(analyses_map.values())
             data_status["tech"] = "ok" if analyses else "empty"
+            if analyses and self._bars_are_stale(ctx):
+                data_status["tech"] = "stale"
             if ta_result:
                 self.db.insert_agent_log(
                     agent_name="tech_analyst", run_id=ctx.run_id,
@@ -423,12 +455,8 @@ class DecisionStage:
         sweeper = getattr(pipeline, "_sweeper", None)
         sweeper = sweeper() if callable(sweeper) else None
         if isinstance(sweeper, CashSweeper):
-            positions, parked = sweeper.split_positions(positions)
-            if parked is not None:
-                import math as _math
-                mv = parked.market_value
-                if isinstance(mv, (int, float)) and _math.isfinite(mv) and mv > 0:
-                    cash = cash + mv
+            cash = cash + sweeper.parked_value(positions)
+            positions, _parked = sweeper.split_positions(positions)
         # Core beta sleeve: hidden as a position, credited as fundable cash,
         # described in one line so the PM knows the deployment gap it sees
         # is the SINGLE-NAME gap and that SPY is not its to trade.
@@ -540,9 +568,9 @@ class DecisionStage:
         for accessor in ("_sweeper", "_core_beta"):
             fn = getattr(pipeline, accessor, None)
             obj = fn() if callable(fn) else None
-            sym = getattr(obj, "symbol", None) if obj is not None else None
-            if isinstance(sym, str) and sym:
-                reserved.add(sym.upper())
+            syms = getattr(obj, "symbols", None) if obj is not None else None
+            if isinstance(syms, tuple):
+                reserved.update(s.upper() for s in syms)
         if reserved:
             kept = []
             for target in portfolio_decision.targets:
@@ -706,7 +734,7 @@ class RiskStage:
             )
 
         degraded = [k for k, v in data_status.items() if v not in ("ok", "empty")]
-        if len(degraded) >= 2:
+        if _is_data_degraded(data_status):
             from src.risk.rules import RiskViolation as _RV
             rule_violations.append(_RV(
                 rule="data_degraded",
@@ -1013,6 +1041,7 @@ class ExecutionStage:
         # `available_cash`. Waits for the fill and refreshes ctx.
         # isinstance guard: stage tests stub `pipeline` with MagicMock.
         if buy_decisions:
+            funding_started = time.monotonic()
             from src.execution.cash_sweep import CashSweeper
             sweeper = getattr(pipeline, "_sweeper", None)
             sweeper = sweeper() if callable(sweeper) else None
@@ -1063,6 +1092,15 @@ class ExecutionStage:
                     positions = ctx.positions
                     cash = ctx.cash
                     total_value = ctx.total_value
+            # price_map was read before the funding wait. After a slow fill
+            # (up to minutes) a limit priced off it may miss, so re-quote.
+            if time.monotonic() - funding_started > _FUNDING_WAIT_STALE_PRICE_S:
+                for d in buy_decisions:
+                    if d.symbol not in price_map:
+                        continue   # the BUY loop fetches a live quote anyway
+                    live_price = pipeline.broker.get_latest_price(d.symbol)
+                    if live_price and live_price > 0:
+                        price_map[d.symbol] = live_price
 
         available_cash = cash
         pending_entry_stops: list[dict] = []

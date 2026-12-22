@@ -86,6 +86,9 @@ class NewsAnalystAgent(BaseAgent):
         previous_narrative: dict | None = kwargs.get("previous_narrative")
         session: str = kwargs.get("session", "morning")
         prior_session_report: dict | None = kwargs.get("prior_session_report")
+        lookback = kwargs.get("lookback_hours")
+        if not isinstance(lookback, int) or lookback <= 0:
+            lookback = 24
 
         universe_text = ", ".join(universe) if universe else "N/A"
 
@@ -116,7 +119,7 @@ State changes captured earlier:
 
         # Previous macro narrative section (evolves slowly across days)
         if previous_narrative:
-            narrative_section = f"""## Previous Macro Narrative (update if needed; copy still-current tracker values verbatim — never write "Unchanged"; drop resolved situations; ≤ ~25 tracker entries)
+            narrative_section = f"""## Previous Macro Narrative (update if needed; copy still-current tracker values verbatim — never write "Unchanged"; rewrite any that give an instruction or imply a holding; drop resolved situations; ≤ ~25 tracker entries)
 
 ```json
 {json.dumps(previous_narrative, indent=2)}
@@ -168,7 +171,7 @@ State changes captured earlier:
 {prior_section}
 {narrative_section}
 
-## General News (last 24 hours)
+## General News (last {lookback} hours)
 
 {news_text}
 
@@ -276,7 +279,8 @@ Analyze all the above and produce your intelligence report as JSON."""
                 stock_mentions: dict | None = None,
                 previous_narrative: dict | None = None,
                 session: str = "morning",
-                prior_session_report: dict | None = None) -> tuple[NewsIntelligenceReport | None, AgentResult]:
+                prior_session_report: dict | None = None,
+                lookback_hours: int | None = None) -> tuple[NewsIntelligenceReport | None, AgentResult]:
         result = self.run(
             news_text=news_text,
             universe=universe or [],
@@ -284,6 +288,7 @@ Analyze all the above and produce your intelligence report as JSON."""
             previous_narrative=previous_narrative,
             session=session,
             prior_session_report=prior_session_report,
+            lookback_hours=lookback_hours,
         )
         parsed = result.parse_json()
         if parsed is None:

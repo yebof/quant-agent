@@ -28,9 +28,11 @@ from pathlib import Path
 from pydantic import ValidationError
 
 from src.agents.base import BaseAgent
+from src.agents.macro_analyst import as_of_suffix, render_vix_lines
 from src.models import (
     NewsIntelligenceReport, Position, PositionAction, PositionReview,
 )
+from src.util.entry_reasoning import exit_condition_line, split_entry_reasoning
 
 logger = logging.getLogger(__name__)
 
@@ -194,16 +196,25 @@ class PositionReviewerAgent(BaseAgent):
                 lines.append(
                     f"  Reference target: ${tp:.2f} (soft — you manage exit)"
                 )
-            entry_reasoning = (ctx.get("reasoning") or "").strip()
-            if entry_reasoning:
-                lines.append(f"  Entry thesis: {entry_reasoning[:220]}")
+            # trade_context holds today's BUYs only; for older holdings the
+            # pipeline passes the last BUY row's text in position_facts.
+            entry_date = pf.get("entry_date")
+            entry_reasoning = ctx.get("reasoning")
+            bought = ""
+            if not entry_reasoning:
+                entry_reasoning = pf.get("entry_reasoning")
+                bought = f" (bought {entry_date})" if entry_date else ""
+            invalid_if, thesis = split_entry_reasoning(entry_reasoning)
+            if thesis or invalid_if:
+                lines.append(f"  Entry thesis{bought}: {thesis[:220]}")
+                lines.append("  " + exit_condition_line(invalid_if, entry_date))
             else:
                 # audit round 2 #4: make the absence explicit — a missing
                 # thesis line must read as "data unavailable", not "this
                 # position has no thesis / no thesis_invalid_if condition".
                 lines.append(
-                    "  Entry thesis: (unavailable — position opened before "
-                    "today; judge integrity via Metrics, tech trail, and "
+                    "  Entry thesis: (unavailable — no BUY record for this "
+                    "position; judge integrity via Metrics, tech trail, and "
                     "memory sections, do not invent one)"
                 )
             metric_bits: list[str] = []
@@ -246,7 +257,6 @@ class PositionReviewerAgent(BaseAgent):
         positions_text = "\n".join(positions_lines) if positions_lines else "No open positions."
 
         # Macro block — full regime, not just raw numbers.
-        vix = macro_summary.get("vix", {}) or {}
         hy = macro_summary.get("credit_spread", {}) or {}
         infl = macro_summary.get("inflation", {}) or {}
         if macro_analysis:
@@ -438,12 +448,22 @@ class PositionReviewerAgent(BaseAgent):
         # 2026-07-16 audit found grades said 97% "correct" while 53% of
         # exits ran ≥5% higher within 20 days.
         reality = trade_grade_summary.get("post_exit_reality") if trade_grade_summary else None
-        if reality and reality.get("n"):
+        broker_stops = (reality or {}).get("broker_stops") or {}
+        if reality and (reality.get("n") or broker_stops.get("n")):
             worst_lines = "; ".join(
-                f"{w['symbol']} exited {w['date']} → {w['move_pct']:+.1f}% since"
+                f"{w['symbol']}{' (' + w['kind'] + ')' if w.get('kind') else ''} exited {w['date']} → {w['move_pct']:+.1f}% since"
                 for w in (reality.get("worst") or [])
             )
-            frac = reality["n_higher_5pct"] / reality["n"]
+            # Broker stops are not our sell decisions: they never tilt this.
+            frac = reality["n_higher_5pct"] / reality["n"] if reality["n"] else 0
+            broker_stop_line = ""
+            if broker_stops.get("n"):
+                broker_stop_line = (
+                    f"Broker stop fills (rule exits, not SELL decisions): "
+                    f"{broker_stops['n']}; ran ≥5% higher after exit: "
+                    f"{broker_stops['n_higher_5pct']}; avg move since exit: "
+                    f"{broker_stops['avg_move_pct']:+.1f}%\n"
+                )
             reality_note = ""
             if frac >= 0.5:
                 reality_note = (
@@ -456,6 +476,7 @@ class PositionReviewerAgent(BaseAgent):
                 f"Exits in window: {reality['n']}; ran ≥5% higher after exit: "
                 f"{reality['n_higher_5pct']}; avg move since exit: "
                 f"{reality['avg_move_pct']:+.1f}%\n"
+                f"{broker_stop_line}"
                 f"Biggest post-exit runs: {worst_lines}\n"
                 f"{reality_note}\n"
             ).rstrip() + "\n"
@@ -553,8 +574,8 @@ class PositionReviewerAgent(BaseAgent):
 
 ### Macro
 {macro_regime_line}
-- VIX: {_fmt_or_na(vix.get('current'))} (trend: {_fmt_or_na(vix.get('trend'))})
-- HY OAS: {_fmt_or_na(hy.get('current_bps'), 'bps')} (30d Δ: {_fmt_or_na(hy.get('change_30d_bps'), 'bps')})
+{render_vix_lines(macro_summary)}
+- HY OAS: {_fmt_or_na(hy.get('current_bps'), 'bps')}{as_of_suffix('credit_spread', hy, hy.get('current_bps'))} (30d Δ: {_fmt_or_na(hy.get('change_30d_bps'), 'bps')})
 - Core CPI YoY: {_fmt_or_na(infl.get('core_cpi_yoy'), '%')}
 
 {trajectory_section}

@@ -6,6 +6,7 @@ live-shape DB and produces non-empty output". Full-coverage testing of
 a reporting script is overkill — this catches schema drift.
 """
 
+import os
 import subprocess
 import sys
 import importlib.util
@@ -123,9 +124,14 @@ def test_weekly_review_shows_numbers_when_data_present(tmp_path):
     result = subprocess.run(
         [sys.executable, str(SCRIPT), "--db", str(db_path), "--days", "30"],
         capture_output=True, text=True, timeout=20,
+        # No network in tests: the SPY fetch must fail fast and be reported
+        # as withheld, not scored on NAV.
+        env={**os.environ, "HTTPS_PROXY": "http://127.0.0.1:9",
+             "HTTP_PROXY": "http://127.0.0.1:9"},
     )
     assert result.returncode == 0
     out = result.stdout
+    assert "hit rates withheld" in out
 
     # Performance numbers
     assert "$105,000" in out or "$105,000.00" in out
@@ -139,6 +145,47 @@ def test_weekly_review_shows_numbers_when_data_present(tmp_path):
     # LLM cost
     assert "evening_analyst" in out
     assert "1,234" in out
+
+
+def test_weekly_review_calibration_scores_spy(tmp_path, monkeypatch, capsys):
+    module = _load_weekly_review_module()
+    monkeypatch.setattr(module, "_spy_closes", lambda _s: [
+        (date(2026, 12, 14), 100.0), (date(2026, 12, 15), 98.73)])
+    db = Database(str(tmp_path / "c.db"))
+    db.initialize()
+    db.insert_daily_pnl("2026-12-15", 100_000.0, -230.0, -0.23)
+    db.conn.execute(
+        "INSERT INTO insights (date, tomorrow_outlook, lessons, risk_rating, "
+        "tomorrow_bias, tomorrow_conviction) VALUES "
+        "('2026-12-14', '', '', 'low', 'neutral', 'low')")
+    module.report_outlook_calibration(db.conn, date(2026, 12, 1))
+    out = capsys.readouterr().out
+    assert "SPY -1.27%" in out and "neutral 0/1" in out
+
+
+def test_weekly_review_performance_uses_official_closes(tmp_path, capsys):
+    module = _load_weekly_review_module()
+    db = Database(str(tmp_path / "p.db"))
+    db.initialize()
+    db.insert_daily_pnl("2026-10-19", 106_000.0, 10.0, 0.01, equity_close=106_000.0)
+    db.insert_daily_pnl("2026-10-20", 105_649.82, -350.18, -0.33, equity_close=106_055.33)
+    module.report_performance(db.conn, date(2026, 10, 1))
+    out = capsys.readouterr().out
+    assert "Winning days:    2   Losing days: 0" in out
+    assert "Best day:  2026-10-20 +0.05%" in out
+
+
+def test_weekly_review_first_day_of_window_uses_official_close(tmp_path, capsys):
+    """The window's oldest row needs the close of the day before the window."""
+    module = _load_weekly_review_module()
+    db = Database(str(tmp_path / "w.db"))
+    db.initialize()
+    db.insert_daily_pnl("2026-10-19", 106_000.0, 10.0, 0.01, equity_close=106_000.0)
+    db.insert_daily_pnl("2026-10-20", 105_649.82, -350.18, -0.33, equity_close=106_055.33)
+    module.report_performance(db.conn, date(2026, 10, 20))
+    out = capsys.readouterr().out
+    assert "Days traded:     1" in out
+    assert "Winning days:    1   Losing days: 0" in out
 
 
 def test_weekly_review_fails_cleanly_on_missing_db(tmp_path):

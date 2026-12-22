@@ -60,7 +60,8 @@ ETFS = {"SPY", "QQQ", "IWM", "DIA", "XLF", "XLE", "XLV", "XLI", "XLP",
         "SH", "SDS", "PSQ", "SQQQ",
         # 2026-09-24 universe expansion: macro / international / thematic
         "GLD", "TLT", "IBIT", "EFA", "EEM", "FXI", "INDA", "EWJ", "XBI", "URA",
-        "SGOV"}
+        # cash-sweep vehicles
+        "SGOV", "BOXX"}
 
 
 # Financial-table numerics: `$1,234`, bare comma thousands `1,234,567`,
@@ -87,6 +88,7 @@ _STATEMENT_CAPTION_RE = re.compile(
 # `$` would match the end of the slice and read the year stub as a page
 # number.
 _PAGE_NUMBER_LINE_RE = re.compile(r"(?m)^\d{1,3}$")
+_SHORT_PAGE_NUMBER_LINE_RE = re.compile(r"(?m)^\d{1,2}$")
 # Text before a statement heading on its own line that still makes it a
 # heading ("Item 1.", "UNAUDITED", "Johnson & Johnson and subsidiaries"),
 # as opposed to a prose mention ("… recognized in our consolidated
@@ -97,8 +99,56 @@ _PROSE_PREFIX_TAIL_RE = re.compile(
     r"(?i)\b(?:the|our|its|their|in|on|of|to|within|from|into|and|or|"
     r"related|selected|accompanying)$"
 )
+# Zero-width characters some filers put in every empty table cell (DE's 10-K:
+# 16,503 of them). str.strip() keeps them, so each one survived as a line.
+_ZERO_WIDTH_RE = re.compile("[\u200b\u2060\ufeff]")
+# Income-statement headings, matched on whitespace-free text because inline
+# tags split them inside words ("CONSOLIDATED S|TATEMENTS OF OPERATIONS",
+# "STATEMENTS|OF|CONSOLIDATED|INCOM|E").
+_STATEMENT_HEADING_RE = re.compile(
+    r"(?i)(?:(?:condensed)?consolidated(?:condensed)?statements?of|"
+    r"statements?ofconsolidated)(?:net)?(?:operations?|income|earnings)"
+)
+# Other titles of the primary statement: "Consolidated Income Statement" (COP,
+# MS), "Income Statements" (MSFT), "Statement of Operations" (GE), "Statement
+# of Results of Operations" (CAT), "Statement of Comprehensive Income" (WMB). Prose and subsidiary statements
+# use these words too, so they count only as a captioned heading line, and only
+# when no heading above validates.
+_ALT_STATEMENT_HEADING_RE = re.compile(
+    r"(?i)(?:consolidated)?incomestatements?|"
+    r"statements?of(?:net|resultsof)?(?:operations|income|earnings)|"
+    r"consolidatedstatements?ofcomprehensive(?:income|earnings)"
+)
 # Per-section body cap in the structured output.
 _SECTION_MAX_CHARS = 12000
+
+
+@dataclass(frozen=True)
+class _Span:
+    """A located heading, with the start()/end() of a regex match."""
+    s: int
+    e: int
+
+    def start(self) -> int:
+        return self.s
+
+    def end(self) -> int:
+        return self.e
+
+
+def _statement_headings(
+    text: str, pattern: "re.Pattern[str]" = _STATEMENT_HEADING_RE,
+) -> list[_Span]:
+    """Statement headings in ``text``, at their original offsets."""
+    index = [i for i, ch in enumerate(text) if not ch.isspace()]
+    compact = "".join(text[i] for i in index)
+    spans = []
+    for m in pattern.finditer(compact):
+        end = index[m.end() - 1] + 1
+        if end < len(text) and text[end].isalnum():
+            continue        # "...of incomes", "...of earningsX"
+        spans.append(_Span(index[m.start()], end))
+    return spans
 
 
 def _whole_lines(text: str, start: int, length: int) -> str:
@@ -113,7 +163,7 @@ def _whole_lines(text: str, start: int, length: int) -> str:
     return text[start:cut] if cut != -1 else ""
 
 
-def _on_own_line(text: str, m: "re.Match[str]") -> bool:
+def _on_own_line(text: str, m: _Span) -> bool:
     """True when a heading match reads as a heading line rather than a
     mention inside a sentence (see _HEADING_PREFIX_MAX_CHARS)."""
     line_start = text.rfind("\n", 0, m.start()) + 1
@@ -509,7 +559,7 @@ class EarningsDataProvider:
         for tag in soup(["script", "style", "meta", "link"]):
             tag.decompose()
 
-        text = soup.get_text(separator="\n")
+        text = _ZERO_WIDTH_RE.sub("", soup.get_text(separator="\n"))
         lines = [line.strip() for line in text.splitlines()]
         text = "\n".join(line for line in lines if line)
         text = re.sub(r"\n{3,}", "\n\n", text)
@@ -645,8 +695,9 @@ class EarningsDataProvider:
             line, followed by a caption such as "(Unaudited)" / "(in
             millions …)" / "Three Months Ended" and no TOC page number) are
             tried first in document order, then the other own-line
-            headings, then mid-sentence prose mentions — each of the last
-            two by numeric density in the text after it (up to the next
+            headings, then captioned headings under a less common title
+            (_ALT_STATEMENT_HEADING_RE), then mid-sentence prose mentions —
+            own-line headings and prose by numeric density in the text after it (up to the next
             same-title heading, ≤3K chars). The first whose (capped) body carries
             ≥ _MIN_FIN_NUMERIC_TOKENS numerics wins. None → the section is
             omitted and `_extract_text` substitutes the dense region.
@@ -660,9 +711,7 @@ class EarningsDataProvider:
         the document, and stops sitting right on a same-title heading).
         """
         patterns = [
-            ("financial_statements", re.compile(
-                r"(?im)(?:condensed\s+)?consolidated\s+statements?\s+of\s+(?:operations?|income|earnings)\b"
-            )),
+            ("financial_statements", None),     # see _statement_headings
             ("mdna", re.compile(
                 # [\u2019'] accepts both ASCII apostrophe and the curly
                 # quote U+2019 that SEC HTML filings commonly use.
@@ -727,8 +776,8 @@ class EarningsDataProvider:
 
         found: dict[str, str] = {}
         for label, pat in patterns:
-            matches = list(pat.finditer(text))
-            if not matches:
+            matches = list(pat.finditer(text)) if pat else _statement_headings(text)
+            if not matches and pat:
                 continue
             same_starts = [m.start() for m in matches]
             # Stop-pattern matches begin at the line start, which can sit a
@@ -750,10 +799,10 @@ class EarningsDataProvider:
                 # Statements of Operations for …") by density — notes
                 # tables are dense too, so they only win when nothing that
                 # looks like a heading validates.
-                def _is_statement_heading(m):
+                def _is_statement_heading(m, page_ref=_PAGE_NUMBER_LINE_RE):
                     head = text[m.end():m.end() + 300]
                     return (bool(_STATEMENT_CAPTION_RE.search(head))
-                            and not _PAGE_NUMBER_LINE_RE.search(
+                            and not page_ref.search(
                                 _whole_lines(text, m.end(), 200)))
                 own_line = [m for m in matches if _on_own_line(text, m)]
                 tier1 = [m for m in own_line if _is_statement_heading(m)]
@@ -761,7 +810,12 @@ class EarningsDataProvider:
                                key=lambda m: -_density(m))  # stable
                 tier3 = sorted((m for m in matches if m not in own_line),
                                key=lambda m: -_density(m))
-                ranked = tier1 + tier2 + tier3
+                # A 3-digit line here is far more often a figure (GE: insurance
+                # revenue 778) than a page reference.
+                alt = [m for m in _statement_headings(text, _ALT_STATEMENT_HEADING_RE)
+                       if _on_own_line(text, m)
+                       and _is_statement_heading(m, _SHORT_PAGE_NUMBER_LINE_RE)]
+                ranked = tier1 + tier2 + alt + tier3
                 for m in ranked:
                     body = _body_from(m, same_starts)
                     # Validate what will actually be sent (the capped head),

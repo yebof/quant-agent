@@ -226,7 +226,8 @@ class NewsDataProvider:
         self._alpaca_secret_key = alpaca_secret_key or None
         self._alpaca_news_client = None
 
-    def fetch_news(self, lookback_hours_override: int | None = None) -> list[NewsItem]:
+    def fetch_news(self, lookback_hours_override: int | None = None,
+                   min_lookback_hours: int | None = None) -> list[NewsItem]:
         """Fetch recent news from all RSS feeds.
 
         Default lookback is 24h, fine for Tue-Fri morning runs. On Monday
@@ -236,16 +237,18 @@ class NewsDataProvider:
         Monday-aware path: if today is Monday, automatically extend the
         lookback to cover the gap. The caller can also override via
         `lookback_hours_override` for hand-tuning / replay scenarios.
+
+        `min_lookback_hours` raises the default, never lowers it: the
+        pipeline passes the time since the last evening run, which is longer
+        than 24h / 72h after a market holiday.
         """
         if lookback_hours_override is not None:
             effective_lookback = lookback_hours_override
         else:
             today = et_now()
             # weekday(): Monday=0 .. Sunday=6. Monday morning needs to
-            # cover Fri close → Mon morning ≈ 72h. Tue after a Mon
-            # holiday would also benefit but holiday awareness lives in
-            # broker.is_trading_day; that's overkill here — Monday is
-            # the 95% case.
+            # cover Fri close → Mon morning ≈ 72h. Market holidays come in
+            # through `min_lookback_hours`.
             if today.weekday() == 0:  # Monday
                 effective_lookback = max(self.lookback_hours, 72)
                 logger.info(
@@ -255,6 +258,10 @@ class NewsDataProvider:
                 )
             else:
                 effective_lookback = self.lookback_hours
+            if min_lookback_hours is not None and min_lookback_hours > effective_lookback:
+                logger.info("fetch_news: extending lookback from %dh to %dh to reach "
+                            "the last evening run", effective_lookback, min_lookback_hours)
+                effective_lookback = min_lookback_hours
         self.last_lookback_hours = effective_lookback
         cutoff = datetime.now(timezone.utc) - timedelta(hours=effective_lookback)
         all_items: list[NewsItem] = []

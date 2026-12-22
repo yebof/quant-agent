@@ -1,6 +1,7 @@
 import logging
+import time
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeout
-from datetime import timedelta
+from datetime import date, timedelta
 
 import pandas as pd
 import yfinance as yf
@@ -14,6 +15,11 @@ _VALUATION_TIMEOUT_S = 10  # per-symbol ceiling on yfinance .info hang
 _DOWNLOAD_TIMEOUT_S = 30   # per-call ceiling on yf.download() hang — same risk as .info,
                             # without this a network stall hangs the whole session window
                             # until the launchd outer kill (~20min) fires.
+# Freshness repair (2026-10-22: the previous session's bar was NaN for all 156
+# symbols, and the universe was analysed on closes two sessions old).
+_FRESH_WINDOW_ROWS = 20    # a dropped row this recent sits inside MA20 / ATR14 / RSI14
+_REPAIR_BUDGET_S = 120.0   # per process. A full-universe repair takes ~35s; this only
+                           # stops a hanging Alpaca from outliving the wrapper.
 
 # Keyed by the canonical sector name used everywhere else (yfinance + MacroSectorGuidance enum).
 SECTOR_ETFS = {
@@ -34,22 +40,71 @@ SECTOR_ETFS = {
 class MarketDataProvider:
     def __init__(self, fallback_bars=None):
         """
-        fallback_bars: optional callable `(symbol, lookback_days) -> list[OHLCV]`
+        fallback_bars: optional callable `(symbol, lookback_days) -> list[OHLCV]`,
+        accepting `include_today=True` when a caller asks get_ohlcv for it.
         Used when yfinance returns empty (rate limit, outage, transient gap).
         Pipeline typically wires this to `broker.get_bars` so Alpaca data
         keeps TA alive when yfinance flakes.
         """
         self._fallback_bars = fallback_bars
+        self._previous_session_fn = None
+        self._previous_session: tuple | None = None   # (today, date | None)
+        self._repair_spent_s = 0.0
+        # Symbols whose last get_ohlcv lacks the newest completed session.
+        self.stale_symbols: set[str] = set()
 
     def set_fallback_bars(self, fn) -> None:
+        """`fn` must return split- AND dividend-adjusted bars: yfinance's are,
+        and callers cannot tell which source answered."""
         self._fallback_bars = fn
 
-    def _try_fallback(self, symbol: str, lookback_days: int, reason: str) -> list:
+    def set_previous_session_fn(self, fn) -> None:
+        """Optional `() -> date | None`: last trading day before today. Lets
+        get_ohlcv notice a newest row that is absent rather than NaN."""
+        self._previous_session_fn = fn
+
+    def _expected_newest(self, today):
+        """Last completed session, looked up once per day (None = unknown)."""
+        if self._previous_session is None or self._previous_session[0] != today:
+            value = None
+            if self._previous_session_fn is not None:
+                try:
+                    value = self._previous_session_fn()
+                except Exception as e:  # noqa: BLE001
+                    logger.warning("previous-session lookup failed: %s", e)
+            self._previous_session = (today, value if isinstance(value, date) else None)
+        return self._previous_session[1]
+
+    def _repair_recent_gap(self, symbol: str, lookback_days: int,
+                           bars: list, missing: set,
+                           include_today: bool = False) -> list:
+        """Replace `bars` with the fallback series when it has a session that
+        yfinance lacks. The whole series is swapped, never spliced, so prices
+        and volumes stay on one basis. One attempt; otherwise the clean
+        yfinance bars stand."""
+        if self._repair_spent_s >= _REPAIR_BUDGET_S:
+            logger.warning("bar repair budget spent — %s keeps its gap", symbol)
+            return bars
+        started = time.monotonic()
+        alt = self._try_fallback(
+            symbol, lookback_days, reason="yfinance recent bar missing",
+            include_today=include_today,
+        )
+        self._repair_spent_s += time.monotonic() - started
+        # Shorter history would distort MA50; an older last bar is no repair.
+        if (len(alt) >= len(bars) and alt and alt[-1].date >= bars[-1].date
+                and missing & {b.date for b in alt}):
+            return alt
+        return bars
+
+    def _try_fallback(self, symbol: str, lookback_days: int, reason: str,
+                      include_today: bool = False) -> list:
         """Route through the Alpaca fallback source; [] when unavailable."""
         if self._fallback_bars is None:
             return []
         try:
-            bars = self._fallback_bars(symbol, lookback_days) or []
+            extra = {"include_today": True} if include_today else {}
+            bars = self._fallback_bars(symbol, lookback_days, **extra) or []
             if bars:
                 logger.info("%s for %s, fallback source returned %d bars",
                             reason, symbol, len(bars))
@@ -60,6 +115,14 @@ class MarketDataProvider:
             # fallback is deterministic (delisted symbol, outage); retrying
             # the identical request cannot help. The all-NaN case is handled
             # in get_ohlcv after the dropna scrub, where it belongs.
+            if bars:
+                # When this answers alone (yfinance empty), nothing else
+                # checks its last bar. After a repair get_ohlcv re-marks.
+                expected = self._expected_newest(et_today())
+                if expected is not None and bars[-1].date < expected:
+                    self.stale_symbols.add(symbol)
+                else:
+                    self.stale_symbols.discard(symbol)
             return bars
         except Exception as e:  # noqa: BLE001
             logger.warning("fallback_bars failed for %s: %s", symbol, e)
@@ -104,9 +167,18 @@ class MarketDataProvider:
                 out.append((d, v))
         return out
 
-    def get_ohlcv(self, symbol: str, lookback_days: int = 120) -> list[OHLCV]:
-        end = et_today()  # yfinance end (exclusive) — use ET to match US-market sessions
-        start = end - timedelta(days=lookback_days)
+    def get_ohlcv(self, symbol: str, lookback_days: int = 120, *,
+                  include_today: bool = False) -> list[OHLCV]:
+        """Daily bars, oldest first, through the last session BEFORE today.
+
+        `include_today=True` adds today's bar. Pass it only after the session
+        close: indicators, the pre-filter and the ex-dividend stop logic must
+        never see a partial bar, hence the default.
+        """
+        today = et_today()  # ET to match US-market sessions
+        start = today - timedelta(days=lookback_days)
+        # yfinance `end` is exclusive.
+        end = today + timedelta(days=1) if include_today else today
 
         def _download():
             return yf.download(symbol, start=str(start), end=str(end), progress=False)
@@ -121,7 +193,8 @@ class MarketDataProvider:
             logger.warning("yfinance download crashed for %s: %s", symbol, e)
         if df is None or df.empty:
             # yfinance returned nothing — try fallback before giving up.
-            return self._try_fallback(symbol, lookback_days, reason="yfinance empty")
+            return self._try_fallback(symbol, lookback_days, reason="yfinance empty",
+                                      include_today=include_today)
         # yfinance may return MultiIndex columns for single ticker
         if isinstance(df.columns, pd.MultiIndex):
             df.columns = df.columns.get_level_values(0)
@@ -140,7 +213,8 @@ class MarketDataProvider:
             # isn't empty) — same degraded feed as "empty", so route it to
             # the Alpaca fallback too. Single attempt, no recursion.
             logger.warning("yfinance returned only NaN rows for %s — trying fallback", symbol)
-            return self._try_fallback(symbol, lookback_days, reason="yfinance all-NaN")
+            return self._try_fallback(symbol, lookback_days, reason="yfinance all-NaN",
+                                      include_today=include_today)
         if len(clean_df) < len(df):
             logger.warning(
                 "yfinance returned %d row(s) with NaN OHLCV for %s — dropped; "
@@ -159,6 +233,24 @@ class MarketDataProvider:
                     volume=int(row["Volume"]),
                 )
             )
+        if not bars:
+            return bars
+        clean_dates = {b.date for b in bars}
+        missing = {i.date() for i in df.index[-_FRESH_WINDOW_ROWS:]} - clean_dates
+        expected = self._expected_newest(today)
+        if expected is not None:
+            # A NaN row dated on a market holiday is not a missing session.
+            newest = today if include_today else expected
+            missing = {d for d in missing if d <= newest}
+            if expected > bars[-1].date:
+                missing.add(expected)
+        if missing:
+            bars = self._repair_recent_gap(symbol, lookback_days, bars, missing,
+                                           include_today=include_today)
+        if missing and bars[-1].date < max(missing):
+            self.stale_symbols.add(symbol)
+        else:
+            self.stale_symbols.discard(symbol)
         return bars
 
     def get_upcoming_ex_dividend(self, symbol: str) -> dict:
