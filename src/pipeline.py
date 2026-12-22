@@ -97,6 +97,9 @@ logger = logging.getLogger(__name__)
 # querying a SELL order that may not exist.
 _WAL_SELL_SENTINEL = "__WAL_PENDING__"
 
+# Tech pre-filter: a 5-session move this large is always worth a rating.
+_PREFILTER_MOVE_5D = 0.08
+
 HARD_BLOCK_RULES = {
     "max_daily_loss_pct",
     "max_total_position_pct",
@@ -815,10 +818,16 @@ class TradingPipeline:
             last_close = bars[-1].close
             band_width = indicators.bb_upper - indicators.bb_lower
             if band_width > 0:
-                if abs(last_close - indicators.bb_upper) / band_width < 0.1:
+                # One-sided: a close beyond the band is a stronger signal than
+                # one near it. abs() used to drop breakouts (MRVL 2026-12-18).
+                if last_close >= indicators.bb_upper - 0.1 * band_width:
                     return True
-                if abs(last_close - indicators.bb_lower) / band_width < 0.1:
+                if last_close <= indicators.bb_lower + 0.1 * band_width:
                     return True
+        if bars and len(bars) >= 6 and bars[-6].close > 0:
+            move_5d = bars[-1].close / bars[-6].close - 1
+            if abs(move_5d) >= _PREFILTER_MOVE_5D:
+                return True
         if indicators.macd_hist is not None:
             if indicators.atr_14 and indicators.atr_14 > 0:
                 if abs(indicators.macd_hist) < 0.2 * indicators.atr_14:
